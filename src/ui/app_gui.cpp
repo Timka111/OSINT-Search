@@ -183,6 +183,65 @@ void AppGui::ReleasePreviewTexture() {
     }
 }
 
+bool AppGui::ApplyLoadedImage(image::LoadedImage img) {
+    ReleasePreviewTexture();
+
+    int pw = 0;
+    int ph = 0;
+    std::vector<uint8_t> preview_rgba;
+    image::BuildPreviewRgba(img, 2048, pw, ph, preview_rgba);
+
+    if (!d3d_device_ || pw <= 0 || ph <= 0 || preview_rgba.empty()) {
+        image_load_error_ = "Ошибка подготовки превью изображения";
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(pw);
+    desc.Height = static_cast<UINT>(ph);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA sub{};
+    sub.pSysMem = preview_rgba.data();
+    sub.SysMemPitch = static_cast<UINT>(pw * 4);
+
+    ID3D11Texture2D* tex = nullptr;
+    HRESULT hr_tex = d3d_device_->CreateTexture2D(&desc, &sub, &tex);
+    if (FAILED(hr_tex) || !tex) {
+        image_load_error_ = "DirectX CreateTexture2D error";
+        PushLog(LogLevel::Err, "PHOTO", image_load_error_);
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = desc.Format;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MipLevels = 1;
+    HRESULT hr_srv = d3d_device_->CreateShaderResourceView(tex, &srv_desc, &image_srv_);
+    tex->Release();
+    if (FAILED(hr_srv) || !image_srv_) {
+        image_load_error_ = "DirectX CreateShaderResourceView error";
+        PushLog(LogLevel::Err, "PHOTO", image_load_error_);
+        return false;
+    }
+
+    loaded_image_ = std::move(img);
+    if (!loaded_image_.file_path.empty()) {
+        std::snprintf(image_path_buf_, sizeof(image_path_buf_), "%s", loaded_image_.file_path.c_str());
+    }
+    crop_rect_ = {0.0f, 0.0f, 1.0f, 1.0f};
+    image_load_error_.clear();
+    PushLog(LogLevel::Sys, "PHOTO",
+            "Loaded image: " + loaded_image_.file_name + " (" +
+            std::to_string(loaded_image_.width) + "x" + std::to_string(loaded_image_.height) + ")");
+    return true;
+}
+
 bool AppGui::LoadPreviewImage(const std::string& utf8_path) {
     image::LoadedImage img;
     std::string err;
@@ -191,41 +250,69 @@ bool AppGui::LoadPreviewImage(const std::string& utf8_path) {
         PushLog(LogLevel::Err, "PHOTO", err);
         return false;
     }
+    return ApplyLoadedImage(std::move(img));
+}
 
-    ReleasePreviewTexture();
-    if (d3d_device_ && img.width > 0 && img.height > 0) {
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = static_cast<UINT>(img.width);
-        desc.Height = static_cast<UINT>(img.height);
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+void AppGui::QueueDroppedFile(const std::string& utf8_path) {
+    pending_dropped_path_ = utf8_path;
+}
 
-        D3D11_SUBRESOURCE_DATA sub{};
-        sub.pSysMem = img.rgba.data();
-        sub.SysMemPitch = static_cast<UINT>(img.width * 4);
-
-        ID3D11Texture2D* tex = nullptr;
-        if (SUCCEEDED(d3d_device_->CreateTexture2D(&desc, &sub, &tex)) && tex) {
-            D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
-            srv_desc.Format = desc.Format;
-            srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            srv_desc.Texture2D.MipLevels = 1;
-            d3d_device_->CreateShaderResourceView(tex, &srv_desc, &image_srv_);
-            tex->Release();
+void AppGui::ProcessPendingActions() {
+    if (!pending_dropped_path_.empty()) {
+        std::string path = std::move(pending_dropped_path_);
+        pending_dropped_path_.clear();
+        if (LoadPreviewImage(path)) {
+            active_tab_ = NavTab::PhotoIntel;
+            status_toast_ = "Фото загружено";
+            toast_timer_ = 2.0f;
         }
     }
 
-    loaded_image_ = std::move(img);
-    crop_rect_ = {0.0f, 0.0f, 1.0f, 1.0f};
-    image_load_error_.clear();
-    PushLog(LogLevel::Sys, "PHOTO",
-            "Loaded image: " + loaded_image_.file_name + " (" +
-            std::to_string(loaded_image_.width) + "x" + std::to_string(loaded_image_.height) + ")");
-    return true;
+    if (pending_dialog_ == PendingDialog::None) return;
+    const PendingDialog dlg = pending_dialog_;
+    pending_dialog_ = PendingDialog::None;
+
+    if (dlg == PendingDialog::OpenImage) {
+        std::string path = image::PromptOpenImageFile(hwnd_);
+        if (!path.empty()) {
+            if (LoadPreviewImage(path)) {
+                status_toast_ = "Фото загружено";
+                toast_timer_ = 2.0f;
+            }
+        }
+    } else if (dlg == PendingDialog::SaveCrop) {
+        if (!loaded_image_.rgba.empty()) {
+            std::string dst = image::PromptSaveCropFile(hwnd_, "fragment_" + loaded_image_.file_name + ".png");
+            if (!dst.empty()) {
+                std::string err;
+                if (image::SaveCroppedPngToFile(loaded_image_, crop_rect_, dst, &err)) {
+                    status_toast_ = "Фрагмент сохранен";
+                    toast_timer_ = 2.0f;
+                    PushLog(LogLevel::Sys, "PHOTO", "Saved crop -> " + dst);
+                } else {
+                    PushLog(LogLevel::Err, "PHOTO", err);
+                }
+            }
+        }
+    } else if (dlg == PendingDialog::SelectFolder) {
+        std::string folder = image::PromptSelectFolder(hwnd_);
+        if (!folder.empty()) {
+            std::snprintf(local_folder_buf_, sizeof(local_folder_buf_), "%s", folder.c_str());
+        }
+    } else if (dlg == PendingDialog::ExportReport) {
+        ScanSession snap = SnapshotDisplayedSession();
+        if (!snap.target.empty()) {
+            std::string err;
+            std::string saved = report::PromptAndExportReport(hwnd_, snap, &err);
+            if (!saved.empty()) {
+                PushLog(LogLevel::Sys, "EXPORT", "Saved dossier -> " + saved);
+                status_toast_ = "Отчет сохранен";
+                toast_timer_ = 2.5f;
+            } else if (!err.empty()) {
+                PushLog(LogLevel::Err, "EXPORT", err);
+            }
+        }
+    }
 }
 
 void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
@@ -681,15 +768,7 @@ void AppGui::RenderTopHud(float time_sec) {
             status_toast_ = "Сначала выполните поиск";
             toast_timer_ = 2.0f;
         } else {
-            std::string err;
-            std::string saved = report::PromptAndExportReport(hwnd_, snap, &err);
-            if (!saved.empty()) {
-                PushLog(LogLevel::Sys, "EXPORT", "Saved dossier -> " + saved);
-                status_toast_ = "Отчет сохранен";
-                toast_timer_ = 2.5f;
-            } else if (!err.empty()) {
-                PushLog(LogLevel::Err, "EXPORT", err);
-            }
+            pending_dialog_ = PendingDialog::ExportReport;
         }
     }
 
@@ -1415,9 +1494,19 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
     DrawSectionHeader("06", "PHOTO OSINT & PARTIAL IMAGE / CROP SEARCH", mono_font_);
 
     if (ImGui::Button("Выбрать фото...")) {
-        std::string path = image::PromptOpenImageFile(hwnd_);
-        if (!path.empty()) {
-            LoadPreviewImage(path);
+        pending_dialog_ = PendingDialog::OpenImage;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Из буфера (Ctrl+V)")) {
+        image::LoadedImage clip_img;
+        std::string err;
+        if (image::LoadImageFromClipboard(hwnd_, clip_img, &err)) {
+            if (ApplyLoadedImage(std::move(clip_img))) {
+                status_toast_ = "Изображение вставлено";
+                toast_timer_ = 2.0f;
+            }
+        } else {
+            image_load_error_ = err;
         }
     }
     ImGui::SameLine();
@@ -1427,30 +1516,32 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
     ImGui::SameLine();
     if (ImGui::Button("Сохранить фрагмент PNG")) {
         if (!loaded_image_.rgba.empty()) {
-            std::string dst = image::PromptSaveCropFile(hwnd_, "fragment_" + loaded_image_.file_name + ".png");
-            if (!dst.empty()) {
-                std::string err;
-                if (image::SaveCroppedPngToFile(loaded_image_, crop_rect_, dst, &err)) {
-                    status_toast_ = "Фрагмент сохранен";
-                    toast_timer_ = 2.0f;
-                    PushLog(LogLevel::Sys, "PHOTO", "Saved crop -> " + dst);
-                } else {
-                    PushLog(LogLevel::Err, "PHOTO", err);
-                }
-            }
+            pending_dialog_ = PendingDialog::SaveCrop;
         }
     }
     ImGui::SameLine();
     ImGui::Checkbox("Обратный поиск (Yandex/Google/Bing/TinEye)", &reverse_upload_enabled_);
 
+    if (!ImGui::GetIO().WantTextInput && ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V, false)) {
+        image::LoadedImage clip_img;
+        std::string err;
+        if (image::LoadImageFromClipboard(hwnd_, clip_img, &err)) {
+            ApplyLoadedImage(std::move(clip_img));
+        }
+    }
+
     ImGui::SetNextItemWidth(340.0f * ui_scale_);
-    ImGui::InputTextWithHint("##LOCAL_DIR", "Папка для локального поиска фрагмента (необязательно)...", local_folder_buf_, sizeof(local_folder_buf_));
+    bool load_path_enter = ImGui::InputTextWithHint("##IMG_PATH_IN", "Путь к фото (или перетащите файл в окно)...", image_path_buf_, sizeof(image_path_buf_), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if (ImGui::Button("Загрузить") || load_path_enter) {
+        LoadPreviewImage(image_path_buf_);
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240.0f * ui_scale_);
+    ImGui::InputTextWithHint("##LOCAL_DIR", "Папка для локального поиска...", local_folder_buf_, sizeof(local_folder_buf_));
     ImGui::SameLine();
     if (ImGui::Button("Обзор папки...")) {
-        std::string folder = image::PromptSelectFolder(hwnd_);
-        if (!folder.empty()) {
-            std::snprintf(local_folder_buf_, sizeof(local_folder_buf_), "%s", folder.c_str());
-        }
+        pending_dialog_ = PendingDialog::SelectFolder;
     }
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.55f, 0.36f, 0.90f));

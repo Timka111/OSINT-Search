@@ -10,6 +10,9 @@
 #include <gdiplus.h>
 #include <commdlg.h>
 #include <shlobj.h>
+#include <shobjidl.h>
+#include <shellapi.h>
+#include <wincodec.h>
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +39,141 @@ struct GdiPlusGuard {
 void EnsureGdiPlus() {
     static GdiPlusGuard guard;
     (void)guard;
+}
+
+std::string CleanPathString(std::string_view raw) {
+    std::string s = utils::Trim(raw);
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+        s = utils::Trim(s.substr(1, s.size() - 2));
+    }
+    return s;
+}
+
+bool LoadWithWic(const std::wstring& wpath, LoadedImage& out) {
+    bool com_inited = false;
+    HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (hr_com == S_OK || hr_com == S_FALSE) {
+        com_inited = true;
+    }
+
+    IWICImagingFactory* factory = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* converter = nullptr;
+
+    auto cleanup = [&]() {
+        if (converter) converter->Release();
+        if (frame) frame->Release();
+        if (decoder) decoder->Release();
+        if (factory) factory->Release();
+        if (com_inited) CoUninitialize();
+    };
+
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory,
+        nullptr,
+        CLSCTX_INPROC_SERVER,
+        IID_IWICImagingFactory,
+        reinterpret_cast<void**>(&factory));
+    if (FAILED(hr) || !factory) {
+        cleanup();
+        return false;
+    }
+
+    hr = factory->CreateDecoderFromFilename(
+        wpath.c_str(),
+        nullptr,
+        GENERIC_READ,
+        WICDecodeMetadataCacheOnLoad,
+        &decoder);
+    if (FAILED(hr) || !decoder) {
+        cleanup();
+        return false;
+    }
+
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr) || !frame) {
+        cleanup();
+        return false;
+    }
+
+    UINT w = 0, h = 0;
+    hr = frame->GetSize(&w, &h);
+    if (FAILED(hr) || w == 0 || h == 0 || w > 16000 || h > 16000) {
+        cleanup();
+        return false;
+    }
+
+    hr = factory->CreateFormatConverter(&converter);
+    if (FAILED(hr) || !converter) {
+        cleanup();
+        return false;
+    }
+
+    hr = converter->Initialize(
+        frame,
+        GUID_WICPixelFormat32bppRGBA,
+        WICBitmapDitherTypeNone,
+        nullptr,
+        0.0f,
+        WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) {
+        cleanup();
+        return false;
+    }
+
+    const UINT stride = w * 4;
+    const UINT buf_size = stride * h;
+    std::vector<uint8_t> pixels(buf_size);
+    hr = converter->CopyPixels(nullptr, stride, buf_size, pixels.data());
+    if (FAILED(hr)) {
+        cleanup();
+        return false;
+    }
+
+    out.width = static_cast<int>(w);
+    out.height = static_cast<int>(h);
+    out.rgba = std::move(pixels);
+    cleanup();
+    return true;
+}
+
+bool LoadWithGdiPlus(const std::wstring& wpath, LoadedImage& out) {
+    EnsureGdiPlus();
+    Gdiplus::Bitmap bmp(wpath.c_str());
+    if (bmp.GetLastStatus() != Gdiplus::Ok) {
+        return false;
+    }
+
+    const UINT w = bmp.GetWidth();
+    const UINT h = bmp.GetHeight();
+    if (w == 0 || h == 0 || w > 16000 || h > 16000) {
+        return false;
+    }
+
+    Gdiplus::Rect rect(0, 0, static_cast<INT>(w), static_cast<INT>(h));
+    Gdiplus::BitmapData bd{};
+    if (bmp.LockBits(&rect, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
+        return false;
+    }
+
+    out.width = static_cast<int>(w);
+    out.height = static_cast<int>(h);
+    out.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+
+    for (UINT y = 0; y < h; ++y) {
+        const uint8_t* src = static_cast<const uint8_t*>(bd.Scan0) + static_cast<std::ptrdiff_t>(y) * bd.Stride;
+        uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * w * 4;
+        for (UINT x = 0; x < w; ++x) {
+            dst[x * 4 + 0] = src[x * 4 + 2];
+            dst[x * 4 + 1] = src[x * 4 + 1];
+            dst[x * 4 + 2] = src[x * 4 + 0];
+            dst[x * 4 + 3] = src[x * 4 + 3];
+        }
+    }
+
+    bmp.UnlockBits(&bd);
+    return true;
 }
 
 bool GetEncoderClsid(const wchar_t* format, CLSID* clsid) {
@@ -318,55 +456,157 @@ std::string UploadTempImageForReverseSearch(const std::vector<uint8_t>& png_byte
 }
 
 bool LoadImageRgba(std::string_view utf8_path, LoadedImage& out, std::string* err_out) {
-    EnsureGdiPlus();
-    std::wstring wpath = utils::Utf8ToWide(utf8_path);
+    std::string cleaned = CleanPathString(utf8_path);
+    std::wstring wpath = utils::Utf8ToWide(cleaned);
+    if (wpath.empty()) {
+        if (err_out) *err_out = "Пустой путь к файлу";
+        return false;
+    }
+
     std::filesystem::path fsp(wpath);
     std::error_code ec;
-    if (!std::filesystem::exists(fsp, ec)) {
-        if (err_out) *err_out = "Файл не найден";
+    if (!std::filesystem::exists(fsp, ec) || std::filesystem::is_directory(fsp, ec)) {
+        if (err_out) *err_out = "Файл не найден: " + cleaned;
         return false;
     }
 
-    Gdiplus::Bitmap bmp(wpath.c_str());
-    if (bmp.GetLastStatus() != Gdiplus::Ok) {
-        if (err_out) *err_out = "Не удалось декодировать изображение (поддерживаются PNG/JPG/BMP/GIF/TIFF)";
-        return false;
-    }
+    LoadedImage tmp;
+    tmp.file_path = cleaned;
+    tmp.file_name = utils::WideToUtf8(fsp.filename().wstring());
+    tmp.file_size_bytes = static_cast<size_t>(std::filesystem::file_size(fsp, ec));
 
-    const UINT w = bmp.GetWidth();
-    const UINT h = bmp.GetHeight();
-    if (w == 0 || h == 0 || w > 16000 || h > 16000) {
-        if (err_out) *err_out = "Некорректный размер изображения";
-        return false;
-    }
-
-    Gdiplus::Rect rect(0, 0, static_cast<INT>(w), static_cast<INT>(h));
-    Gdiplus::BitmapData bd{};
-    if (bmp.LockBits(&rect, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
-        if (err_out) *err_out = "Ошибка чтения пикселей изображения";
-        return false;
-    }
-
-    out.file_path = std::string(utf8_path);
-    out.file_name = utils::WideToUtf8(fsp.filename().wstring());
-    out.file_size_bytes = static_cast<size_t>(std::filesystem::file_size(fsp, ec));
-    out.width = static_cast<int>(w);
-    out.height = static_cast<int>(h);
-    out.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
-
-    for (UINT y = 0; y < h; ++y) {
-        const uint8_t* src = static_cast<const uint8_t*>(bd.Scan0) + static_cast<std::ptrdiff_t>(y) * bd.Stride;
-        uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * w * 4;
-        for (UINT x = 0; x < w; ++x) {
-            dst[x * 4 + 0] = src[x * 4 + 2];
-            dst[x * 4 + 1] = src[x * 4 + 1];
-            dst[x * 4 + 2] = src[x * 4 + 0];
-            dst[x * 4 + 3] = src[x * 4 + 3];
+    if (!LoadWithWic(wpath, tmp)) {
+        if (!LoadWithGdiPlus(wpath, tmp)) {
+            if (err_out) *err_out = "Не удалось декодировать изображение (поддерживаются PNG/JPG/WEBP/BMP/GIF/TIFF)";
+            return false;
         }
     }
 
-    bmp.UnlockBits(&bd);
+    out = std::move(tmp);
     return true;
+}
+
+bool LoadImageFromClipboard(HWND owner, LoadedImage& out, std::string* err_out) {
+    EnsureGdiPlus();
+    if (!OpenClipboard(owner)) {
+        if (err_out) *err_out = "Не удалось открыть буфер обмена";
+        return false;
+    }
+
+    if (IsClipboardFormatAvailable(CF_HDROP)) {
+        HANDLE hDrop = GetClipboardData(CF_HDROP);
+        std::string dropped_path;
+        if (hDrop) {
+            UINT cnt = DragQueryFileW(static_cast<HDROP>(hDrop), 0xFFFFFFFF, nullptr, 0);
+            if (cnt > 0) {
+                UINT len = DragQueryFileW(static_cast<HDROP>(hDrop), 0, nullptr, 0);
+                std::wstring wpath(len + 1, L'\0');
+                DragQueryFileW(static_cast<HDROP>(hDrop), 0, wpath.data(), len + 1);
+                while (!wpath.empty() && wpath.back() == L'\0') wpath.pop_back();
+                dropped_path = utils::WideToUtf8(wpath);
+            }
+        }
+        CloseClipboard();
+        if (!dropped_path.empty()) {
+            return LoadImageRgba(dropped_path, out, err_out);
+        }
+        if (err_out) *err_out = "Не удалось прочитать путь файла из буфера";
+        return false;
+    }
+
+    if (IsClipboardFormatAvailable(CF_BITMAP)) {
+        HBITMAP hBmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
+        bool ok = false;
+        if (hBmp) {
+            Gdiplus::Bitmap bmp(hBmp, nullptr);
+            if (bmp.GetLastStatus() == Gdiplus::Ok) {
+                const UINT w = bmp.GetWidth();
+                const UINT h = bmp.GetHeight();
+                if (w > 0 && h > 0 && w <= 16000 && h <= 16000) {
+                    Gdiplus::Rect rect(0, 0, static_cast<INT>(w), static_cast<INT>(h));
+                    Gdiplus::BitmapData bd{};
+                    if (bmp.LockBits(&rect, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
+                        out = LoadedImage{};
+                        out.file_name = "clipboard_image.png";
+                        out.file_path = "";
+                        out.width = static_cast<int>(w);
+                        out.height = static_cast<int>(h);
+                        out.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+                        for (UINT y = 0; y < h; ++y) {
+                            const uint8_t* src = static_cast<const uint8_t*>(bd.Scan0) + static_cast<std::ptrdiff_t>(y) * bd.Stride;
+                            uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * w * 4;
+                            for (UINT x = 0; x < w; ++x) {
+                                dst[x * 4 + 0] = src[x * 4 + 2];
+                                dst[x * 4 + 1] = src[x * 4 + 1];
+                                dst[x * 4 + 2] = src[x * 4 + 0];
+                                dst[x * 4 + 3] = 255;
+                            }
+                        }
+                        out.file_size_bytes = out.rgba.size();
+                        bmp.UnlockBits(&bd);
+                        ok = true;
+                    }
+                }
+            }
+        }
+        CloseClipboard();
+        if (!ok && err_out) *err_out = "Не удалось прочитать изображение из буфера обмена";
+        return ok;
+    }
+
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        HANDLE hText = GetClipboardData(CF_UNICODETEXT);
+        std::string txt;
+        if (hText) {
+            const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(hText));
+            if (ptr) {
+                txt = utils::WideToUtf8(ptr);
+                GlobalUnlock(hText);
+            }
+        }
+        CloseClipboard();
+        if (!txt.empty()) {
+            return LoadImageRgba(txt, out, err_out);
+        }
+    } else {
+        CloseClipboard();
+    }
+
+    if (err_out) *err_out = "В буфере обмена нет изображения или пути к файлу";
+    return false;
+}
+
+void BuildPreviewRgba(const LoadedImage& img, int max_dim, int& out_w, int& out_h, std::vector<uint8_t>& out_rgba) {
+    if (img.width <= 0 || img.height <= 0 || img.rgba.empty()) {
+        out_w = 0;
+        out_h = 0;
+        out_rgba.clear();
+        return;
+    }
+    if (img.width <= max_dim && img.height <= max_dim) {
+        out_w = img.width;
+        out_h = img.height;
+        out_rgba = img.rgba;
+        return;
+    }
+
+    const float scale = static_cast<float>(max_dim) / static_cast<float>(std::max(img.width, img.height));
+    out_w = std::max(1, static_cast<int>(std::round(img.width * scale)));
+    out_h = std::max(1, static_cast<int>(std::round(img.height * scale)));
+    out_rgba.resize(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4);
+
+    for (int y = 0; y < out_h; ++y) {
+        int sy = std::clamp((y * img.height) / out_h, 0, img.height - 1);
+        for (int x = 0; x < out_w; ++x) {
+            int sx = std::clamp((x * img.width) / out_w, 0, img.width - 1);
+            size_t si = static_cast<size_t>((sy * img.width + sx) * 4);
+            size_t di = static_cast<size_t>((y * out_w + x) * 4);
+            out_rgba[di + 0] = img.rgba[si + 0];
+            out_rgba[di + 1] = img.rgba[si + 1];
+            out_rgba[di + 2] = img.rgba[si + 2];
+            out_rgba[di + 3] = img.rgba[si + 3];
+        }
+    }
 }
 
 std::vector<uint8_t> EncodeRgbaRegionToPng(
@@ -451,9 +691,10 @@ std::vector<FragmentMatch> SearchFragmentInFolder(
     std::string_view folder_utf8,
     const std::atomic<bool>* cancel_flag) {
     std::vector<FragmentMatch> matches;
-    if (folder_utf8.empty() || template_img.rgba.empty()) return matches;
+    std::string clean_folder = CleanPathString(folder_utf8);
+    if (clean_folder.empty() || template_img.rgba.empty()) return matches;
 
-    std::filesystem::path dir(utils::Utf8ToWide(folder_utf8));
+    std::filesystem::path dir(utils::Utf8ToWide(clean_folder));
     std::error_code ec;
     if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) return matches;
 
@@ -463,13 +704,12 @@ std::vector<FragmentMatch> SearchFragmentInFolder(
     const float aspect = static_cast<float>(rw) / static_cast<float>(std::max(1, rh));
     const int base_tw = std::clamp(static_cast<int>(std::round(40.0f * std::sqrt(aspect))), 12, 80);
     const int base_th = std::clamp(static_cast<int>(std::round(static_cast<float>(base_tw) / std::max(0.2f, aspect))), 12, 80);
-    std::vector<float> tpl_gray = BuildGrayDownscaled(template_img.rgba.data(), template_img.width, template_img.height, rx, ry, rw, rh, base_tw, base_th);
 
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (cancel_flag && cancel_flag->load()) break;
         if (!entry.is_regular_file(ec)) continue;
         std::string ext = utils::ToLowerAscii(utils::WideToUtf8(entry.path().extension().wstring()));
-        if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".bmp" && ext != ".gif") continue;
+        if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".webp" && ext != ".bmp" && ext != ".gif") continue;
 
         LoadedImage cand;
         if (!LoadImageRgba(utils::WideToUtf8(entry.path().wstring()), cand)) continue;
@@ -549,18 +789,20 @@ ImageIntel AnalyzeAndReverseSearchImage(
     }
     out.dhash_hex = ComputeDHashRgba(img.rgba.data(), img.width, img.height, rx, ry, rw, rh);
 
-    std::wstring wpath = utils::Utf8ToWide(img.file_path);
-    std::filesystem::path fsp(wpath);
-    std::error_code ec;
-    if (std::filesystem::exists(fsp, ec)) {
-        Gdiplus::Bitmap bmp(wpath.c_str());
-        if (bmp.GetLastStatus() == Gdiplus::Ok) {
-            ExtractExifFromBitmap(bmp, out);
-        }
-        std::ifstream ifs(fsp, std::ios::binary);
-        if (ifs) {
-            std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            ExtractPngTextChunks(raw, out);
+    if (!img.file_path.empty()) {
+        std::wstring wpath = utils::Utf8ToWide(img.file_path);
+        std::filesystem::path fsp(wpath);
+        std::error_code ec;
+        if (std::filesystem::exists(fsp, ec)) {
+            Gdiplus::Bitmap bmp(wpath.c_str());
+            if (bmp.GetLastStatus() == Gdiplus::Ok) {
+                ExtractExifFromBitmap(bmp, out);
+            }
+            std::ifstream ifs(fsp, std::ios::binary);
+            if (ifs) {
+                std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                ExtractPngTextChunks(raw, out);
+            }
         }
     }
 
@@ -619,15 +861,46 @@ bool SaveCroppedPngToFile(
 }
 
 std::string PromptOpenImageFile(HWND owner) {
-    wchar_t file_buf[MAX_PATH]{};
+    IFileOpenDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog, reinterpret_cast<void**>(&dlg));
+    if (SUCCEEDED(hr) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dlg->GetOptions(&opts))) {
+            dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+        }
+        static const COMDLG_FILTERSPEC filters[] = {
+            {L"Images (*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif;*.tif)", L"*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic"},
+            {L"All Files (*.*)", L"*.*"}
+        };
+        dlg->SetFileTypes(2, filters);
+        dlg->SetFileTypeIndex(1);
+        dlg->SetTitle(L"Выберите изображение для анализа");
+
+        std::string result;
+        if (SUCCEEDED(dlg->Show(owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    result = utils::WideToUtf8(path);
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+        return result;
+    }
+
+    wchar_t file_buf[1024]{};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
     ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrFilter = L"Images (*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif)\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff\0All Files (*.*)\0*.*\0\0";
+    ofn.nMaxFile = sizeof(file_buf) / sizeof(wchar_t);
+    ofn.lpstrFilter = L"Images (*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif;*.tif)\0*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif;*.tif;*.tiff\0All Files (*.*)\0*.*\0\0";
     ofn.nFilterIndex = 1;
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return {};
     return utils::WideToUtf8(file_buf);
 }
@@ -646,12 +919,37 @@ std::string PromptSaveCropFile(HWND owner, std::string_view default_name) {
     ofn.lpstrFilter = L"PNG Image (*.png)\0*.png\0\0";
     ofn.nFilterIndex = 1;
     ofn.lpstrDefExt = L"png";
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return {};
     return utils::WideToUtf8(file_buf);
 }
 
 std::string PromptSelectFolder(HWND owner) {
+    IFileOpenDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog, reinterpret_cast<void**>(&dlg));
+    if (SUCCEEDED(hr) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dlg->GetOptions(&opts))) {
+            dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        }
+        dlg->SetTitle(L"Выберите папку с изображениями для поиска фрагмента");
+
+        std::string result;
+        if (SUCCEEDED(dlg->Show(owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    result = utils::WideToUtf8(path);
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+        return result;
+    }
+
     BROWSEINFOW bi{};
     bi.hwndOwner = owner;
     bi.lpszTitle = L"Выберите папку с изображениями для поиска фрагмента";

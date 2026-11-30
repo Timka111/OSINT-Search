@@ -69,8 +69,18 @@ public:
     ~AppGui();
 
     void RenderFrame(float time_sec, float display_w, float display_h);
+    void ProcessPendingActions();
+    void QueueDroppedFile(const std::string& utf8_path);
 
 private:
+    enum class PendingDialog {
+        None = 0,
+        OpenImage,
+        SaveCrop,
+        SelectFolder,
+        ExportReport
+    };
+
     void StartScan(TargetKind forced_kind, const std::string& raw_target);
     void StartImageScan(bool upload_reverse_search, const std::string& local_folder);
     void AbortTask(int task_id);
@@ -79,6 +89,7 @@ private:
     void PushLog(LogLevel level, const std::string& module, const std::string& msg);
 
     bool LoadPreviewImage(const std::string& utf8_path);
+    bool ApplyLoadedImage(image::LoadedImage img);
     void ReleasePreviewTexture();
 
     ScanSession SnapshotDisplayedSession();
@@ -115,7 +126,10 @@ private:
     NavTab active_tab_ = NavTab::FullRecon;
     char input_buf_[512]{};
     char user_filter_buf_[128]{};
+    char image_path_buf_[512]{};
     char local_folder_buf_[512]{};
+    PendingDialog pending_dialog_ = PendingDialog::None;
+    std::string pending_dropped_path_;
     bool reverse_upload_enabled_ = true;
     int selected_category_idx_ = 0;
     int selected_hit_idx_ = -1;

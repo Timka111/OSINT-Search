@@ -32,6 +32,7 @@ void TestCryptoAndUtils() {
     assert(utils::DetectTargetKind("torvalds") == TargetKind::Username);
     assert(utils::DetectTargetKind("@durov") == TargetKind::Username);
     assert(utils::DetectTargetKind("C:\\photos\\test.png") == TargetKind::Image);
+    assert(utils::DetectTargetKind("\"C:\\photos\\test.webp\"") == TargetKind::Image);
 
     const std::string html =
         "<html><head><title>Test &amp; Title</title>"
@@ -145,8 +146,14 @@ void TestImageAndCropMatcher() {
     assert(image::SaveCroppedPngToFile(scene, {0.0f, 0.0f, 1.0f, 1.0f}, utils::WideToUtf8(scene_path.wstring())));
 
     image::LoadedImage loaded;
-    assert(image::LoadImageRgba(utils::WideToUtf8(scene_path.wstring()), loaded));
+    std::string quoted_path = "\"" + utils::WideToUtf8(scene_path.wstring()) + "\"";
+    assert(image::LoadImageRgba(quoted_path, loaded));
     assert(loaded.width == 64 && loaded.height == 64);
+
+    int pw = 0, ph = 0;
+    std::vector<uint8_t> prgba;
+    image::BuildPreviewRgba(loaded, 32, pw, ph, prgba);
+    assert(pw == 32 && ph == 32 && prgba.size() == 32 * 32 * 4);
 
     image::CropRectNorm crop{20.0f / 64.0f, 20.0f / 64.0f, 44.0f / 64.0f, 44.0f / 64.0f};
     auto matches = image::SearchFragmentInFolder(loaded, crop, utils::WideToUtf8(tmp_dir.wstring()));

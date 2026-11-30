@@ -276,6 +276,9 @@ std::string SanitizeSingleLine(std::string_view text, size_t max_len) {
 
 TargetKind DetectTargetKind(std::string_view input) {
     std::string s = Trim(input);
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+        s = Trim(s.substr(1, s.size() - 2));
+    }
     if (s.empty()) return TargetKind::Username;
 
     if (s.find('@') != std::string::npos && s.find(' ') == std::string::npos) {
@@ -302,11 +305,13 @@ TargetKind DetectTargetKind(std::string_view input) {
     }
 
     std::string lower = ToLowerAscii(s);
-    if (lower.rfind(".png") == lower.size() - 4 ||
-        lower.rfind(".jpg") == lower.size() - 4 ||
-        lower.rfind(".bmp") == lower.size() - 4 ||
-        (lower.size() > 5 && lower.rfind(".jpeg") == lower.size() - 5) ||
-        (lower.size() > 5 && lower.rfind(".webp") == lower.size() - 5)) {
+    auto ends_with = [&](std::string_view suffix) {
+        return lower.size() >= suffix.size() &&
+               lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    if (ends_with(".png") || ends_with(".jpg") || ends_with(".jpeg") ||
+        ends_with(".bmp") || ends_with(".webp") || ends_with(".gif") ||
+        ends_with(".tif") || ends_with(".tiff") || ends_with(".heic")) {
         if (lower.rfind("http://", 0) != 0 && lower.rfind("https://", 0) != 0) {
             return TargetKind::Image;
         }

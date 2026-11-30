@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <tchar.h>
 
 #include <chrono>
@@ -38,6 +39,7 @@ bool g_SwapChainOccluded = false;
 UINT g_ResizeWidth = 0;
 UINT g_ResizeHeight = 0;
 ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
+osint::ui::AppGui* g_pAppGui = nullptr;
 
 void CreateRenderTarget() {
     ID3D11Texture2D* pBackBuffer = nullptr;
@@ -120,6 +122,20 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return true;
 
     switch (msg) {
+        case WM_DROPFILES: {
+            HDROP hDrop = reinterpret_cast<HDROP>(wParam);
+            if (hDrop && g_pAppGui) {
+                UINT len = DragQueryFileW(hDrop, 0, nullptr, 0);
+                if (len > 0) {
+                    std::wstring wpath(len + 1, L'\0');
+                    DragQueryFileW(hDrop, 0, wpath.data(), len + 1);
+                    while (!wpath.empty() && wpath.back() == L'\0') wpath.pop_back();
+                    g_pAppGui->QueueDroppedFile(osint::utils::WideToUtf8(wpath));
+                }
+                DragFinish(hDrop);
+            }
+            return 0;
+        }
         case WM_SIZE:
             if (wParam == SIZE_MINIMIZED) return 0;
             g_ResizeWidth = static_cast<UINT>(LOWORD(lParam));
@@ -152,7 +168,7 @@ std::string FindSystemFont(std::initializer_list<const wchar_t*> candidates) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     ImGui_ImplWin32_EnableDpiAwareness();
 
     WNDCLASSEXW wc{};
@@ -195,6 +211,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     ShowWindow(hwnd, SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
+    DragAcceptFiles(hwnd, TRUE);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -233,6 +250,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     {
         osint::ui::AppGui app(hwnd, g_pd3dDevice, dpi_scale, ui_font, mono_font, mono_big_font);
+        g_pAppGui = &app;
         const auto start_tp = std::chrono::steady_clock::now();
 
         bool done = false;
@@ -273,7 +291,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
             HRESULT hr = g_pSwapChain->Present(1, 0);
             g_SwapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);
+
+            app.ProcessPendingActions();
         }
+        g_pAppGui = nullptr;
     }
 
     ImGui_ImplDX11_Shutdown();

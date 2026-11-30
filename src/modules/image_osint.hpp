@@ -30,6 +30,8 @@ struct CropRectNorm {
 };
 
 bool LoadImageRgba(std::string_view utf8_path, LoadedImage& out, std::string* err_out = nullptr);
+bool LoadImageFromClipboard(HWND owner, LoadedImage& out, std::string* err_out = nullptr);
+void BuildPreviewRgba(const LoadedImage& img, int max_dim, int& out_w, int& out_h, std::vector<uint8_t>& out_rgba);
 
 std::vector<uint8_t> EncodeRgbaRegionToPng(
     const LoadedImage& img,

@@ -42,6 +42,8 @@ target_link_libraries(osint_core PUBLIC
     shell32
     gdiplus
     ole32
+    windowscodecs
+    uuid
 )
 
 if (MINGW)
