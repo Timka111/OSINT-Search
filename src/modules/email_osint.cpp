@@ -683,7 +683,7 @@ EmailIntel AnalyzeEmail(
     } else if (IsFreeWebmailDomain(out.domain)) {
         out.domain_category = "Публичный почтовый провайдер";
     } else if (IsEduOrGovDomain(out.domain)) {
-        out.domain_category = "Академический / Государственный домен";
+        out.domain_category = "Домен .edu / .gov";
     } else {
         out.domain_category = "Корпоративный / Собственный домен";
     }
