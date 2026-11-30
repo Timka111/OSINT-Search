@@ -485,20 +485,23 @@ void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
                         " | Phones found: " + std::to_string(tg.extracted_phones.size()) +
                         " | Emails: " + std::to_string(tg.extracted_emails.size()));
             } else if (kind == TargetKind::Email) {
-                task->total.store(4);
+                task->total.store(6);
                 {
                     std::lock_guard<std::mutex> lock(task->mtx);
-                    task->phase = "DNS MX/SPF/DMARC/DKIM & BREACH CHECK";
+                    task->phase = "DNS / BREACHES / STEALERS / PGP / GRAVATAR";
                 }
                 EmailIntel em = email::AnalyzeEmail(target, cfg, &task->cancel);
-                task->done.store(4);
+                task->done.store(6);
                 {
                     std::lock_guard<std::mutex> lock(task->mtx);
                     task->session.has_email = true;
                     task->session.email = em;
                 }
                 PushLog(em.syntax_valid ? LogLevel::Hit : LogLevel::Err, "EMAIL",
-                        "#" + std::to_string(task->id) + " " + em.email + " | " + em.provider_hint);
+                        "#" + std::to_string(task->id) + " " + em.email + " | " + em.provider_hint +
+                        " | Breaches: " + std::to_string(em.breaches.size()) +
+                        " | PGP: " + std::to_string(em.pgp_keys.size()) +
+                        (em.stealer_intel_found ? " | STEALER HIT" : ""));
             } else if (kind == TargetKind::DomainOrIp) {
                 task->total.store(5);
                 {
@@ -654,11 +657,30 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         const auto& e = s.email;
         leaves.push_back({e.domain, "MAIL DOMAIN", "", {}, colors::NeonCyan, 16.0f, false});
         leaves.push_back({e.provider_hint, "PROVIDER", "", {}, colors::NeonAmber, 15.0f, false});
+        if (!e.inferred_name_hint.empty()) {
+            leaves.push_back({e.inferred_name_hint, "NAME HINT", "", {}, colors::NeonCyan, 15.0f, false});
+        }
         if (e.gravatar_found) {
-            leaves.push_back({"Gravatar: " + e.gravatar_name, "VERIFIED PROFILE", e.gravatar_url, {}, colors::NeonGreen, 17.0f, false});
+            const std::string g_title = e.gravatar_name.empty() ? e.gravatar_username : e.gravatar_name;
+            leaves.push_back({"Gravatar: " + g_title, "VERIFIED PROFILE", e.gravatar_url, {}, colors::NeonGreen, 17.0f, false});
+        }
+        for (const auto& [acc_lbl, acc_url] : e.gravatar_accounts) {
+            leaves.push_back({acc_lbl, "LINKED PROFILE", acc_url, {}, colors::NeonGreen, 15.0f, false});
+        }
+        for (const auto& [wf_lbl, wf_url] : e.webfinger_links) {
+            leaves.push_back({wf_lbl, "WEBFINGER", wf_url, {}, colors::NeonCyan, 14.0f, false});
         }
         for (const auto& gh : e.github_accounts) {
             leaves.push_back({"GitHub: " + gh, "PUBLIC USER", "", {}, colors::NeonGreen, 16.0f, false});
+        }
+        if (e.proton_account_found) {
+            leaves.push_back({"Proton Account", e.proton_key_created, "", {}, colors::NeonGreen, 15.0f, false});
+        }
+        for (size_t i = 0; i < std::min<size_t>(e.pgp_keys.size(), 4); ++i) {
+            leaves.push_back({"PGP " + e.pgp_keys[i].key_id, e.pgp_keys[i].keyserver, "", {}, colors::NeonPurple, 14.0f, false});
+        }
+        for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 8); ++i) {
+            leaves.push_back({e.breaches[i].source, "BREACH (" + e.breaches[i].date + ")", "", {}, colors::NeonRed, 14.0f, false});
         }
         if (e.stealer_intel_found) {
             leaves.push_back({"Stealer Logs Match", e.stealer_intel_summary, "", {}, colors::NeonRed, 16.0f, false});
@@ -1058,7 +1080,7 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
         ImGui::Spacing();
         ImGui::BulletText("Phone Intel: выбор страны поиска (BY, RU, UA, KZ и 120+ стран), коды DEF/ABC, форматы и локальные площадки.");
         ImGui::BulletText("Username Hunter: параллельный поиск по %zu+ площадкам и JSON API.", platforms_.size());
-        ImGui::BulletText("Email & Hash: MX/SPF/DMARC/DKIM, MD5/SHA256, Gravatar, GitHub и проверка по базе инфостиллеров Cavalier.");
+        ImGui::BulletText("Email & Hash: MX/SPF/DMARC/DKIM/BIMI, базы утечек (XposedOrNot + LeakCheck + Cavalier), PGP-ключи, Gravatar/WebFinger и дорки.");
         ImGui::BulletText("Net / WHOIS: DNS, мульти-провайдер GeoIP/ASN, WHOIS порт 43, RDAP и поддомены из CT-логов crt.sh.");
         ImGui::BulletText("Photo / Crop: EXIF/GPS/dHash анализ, выделение части фото для обратного поиска (Yandex, Google Lens, Bing, TinEye) и поиск фрагмента в папке.");
         ImGui::EndChild();
@@ -1376,10 +1398,12 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
 
 void AppGui::RenderTabEmail(const ScanSession& s) {
     if (active_tab_ == NavTab::EmailIntel) {
-        DrawSectionHeader("04", "EMAIL OSINT (DNS MX/SPF/DMARC/DKIM, GRAVATAR, BREACHES)", mono_font_);
+        DrawSectionHeader("04", "EMAIL OSINT (DNS, BREACHES, STEALERS, PGP & LINKED ACCOUNTS)", mono_font_);
         static char email_buf[160] = "octocat@github.com";
-        ImGui::SetNextItemWidth(320.0f * ui_scale_);
+        ImGui::SetNextItemWidth(275.0f * ui_scale_);
         bool go = ImGui::InputTextWithHint("##EMAIL_IN", "user@domain.com", email_buf, sizeof(email_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        RenderCountryCombo("##EMAIL_COUNTRY", settings_.country, 155.0f * ui_scale_);
         ImGui::SameLine();
         if (ImGui::Button("Analyze Email") || go) {
             std::snprintf(input_buf_, sizeof(input_buf_), "%s", email_buf);
@@ -1389,7 +1413,7 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
     }
 
     if (!s.has_email) {
-        ImGui::TextColored(colors::TextMuted, "Введите e-mail адрес для проверки MX/SPF/DMARC/DKIM, хешей, баз утечек и Gravatar.");
+        ImGui::TextColored(colors::TextMuted, "Введите e-mail адрес для проверки MX/SPF/DMARC/DKIM/BIMI, баз утечек (XposedOrNot + LeakCheck + Cavalier), PGP-ключей и Gravatar.");
         return;
     }
 
@@ -1403,10 +1427,40 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
     ImGui::SameLine();
     DrawStatusPill(e.syntax_valid ? "VALID SYNTAX" : "INVALID", e.syntax_valid ? colors::NeonGreen : colors::NeonRed);
     ImGui::SameLine();
-    DrawStatusPill(e.is_disposable ? "DISPOSABLE MAIL" : "STANDARD DOMAIN",
+    DrawStatusPill(e.is_disposable ? "DISPOSABLE" : (e.domain_category.empty() ? "STANDARD" : e.domain_category.c_str()),
                    e.is_disposable ? colors::NeonRed : colors::NeonCyan);
+    if (e.is_role_account) {
+        ImGui::SameLine();
+        DrawStatusPill("ROLE / SERVICE", colors::NeonAmber);
+    }
+    if (e.proton_account_found) {
+        ImGui::SameLine();
+        DrawStatusPill("PROTON ACTIVE", colors::NeonGreen);
+    }
+    if (e.pgp_vks_verified) {
+        ImGui::SameLine();
+        DrawStatusPill("PGP VERIFIED", colors::NeonGreen);
+    }
+    if (e.breach_checked) {
+        const std::string br_lbl = "BREACHES: " + std::to_string(e.breaches.size());
+        ImGui::SameLine();
+        DrawStatusPill(br_lbl.c_str(), e.breaches.empty() ? colors::NeonGreen : colors::NeonAmber);
+    }
+    if (e.stealer_intel_found) {
+        ImGui::SameLine();
+        DrawStatusPill("STEALER HIT", colors::NeonRed);
+    }
 
     ImGui::Separator();
+
+    auto join_vec = [](const std::vector<std::string>& v, const char* sep) {
+        std::string res;
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i > 0) res += sep;
+            res += v[i];
+        }
+        return res;
+    };
 
     if (ImGui::BeginTable("##EMAIL_TBL", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("Параметр", ImGuiTableColumnFlags_WidthFixed, 175.0f * ui_scale_);
@@ -1414,33 +1468,82 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
         ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthFixed, 68.0f * ui_scale_);
 
         KeyValueRow("Провайдер", e.provider_hint, status_toast_, toast_timer_, 201, &colors::NeonCyan);
+        if (!e.canonical_email.empty() && e.canonical_email != e.email) {
+            KeyValueRow("Канонический e-mail", e.canonical_email, status_toast_, toast_timer_, 210, &colors::NeonAmber);
+        }
+        if (!e.inferred_name_hint.empty()) {
+            KeyValueRow("Имя / Маркер (эвр.)", e.inferred_name_hint, status_toast_, toast_timer_, 211, &colors::NeonGreen);
+        }
         KeyValueRow("MD5 Hash", e.md5_hash, status_toast_, toast_timer_, 202);
         KeyValueRow("SHA256 Hash", e.sha256_hash, status_toast_, toast_timer_, 203);
+        if (!e.domain_ipv4.empty()) {
+            KeyValueRow("IP домена (A)", join_vec(e.domain_ipv4, ", "), status_toast_, toast_timer_, 212);
+        }
+        KeyValueRow("MX Records", join_vec(e.mx_records, "\n"), status_toast_, toast_timer_, 206);
         KeyValueRow("SPF Record", e.spf_record, status_toast_, toast_timer_, 204);
         KeyValueRow("DMARC Record", e.dmarc_record, status_toast_, toast_timer_, 205);
+        KeyValueRow("DKIM Selectors", join_vec(e.dkim_selectors, ", "), status_toast_, toast_timer_, 208);
 
-        std::string dkim_joined;
-        for (size_t i = 0; i < e.dkim_selectors.size(); ++i) {
-            if (i > 0) dkim_joined += ", ";
-            dkim_joined += e.dkim_selectors[i];
-        }
-        KeyValueRow("DKIM Selectors", dkim_joined, status_toast_, toast_timer_, 208);
+        std::string auth_ext = std::string("BIMI: ") + (e.has_bimi ? "Yes" : "No") +
+                               " | MTA-STS: " + (e.has_mta_sts ? "Yes" : "No");
+        KeyValueRow("BIMI / MTA-STS", auth_ext, status_toast_, toast_timer_, 213);
 
-        std::string mx_joined;
-        for (size_t i = 0; i < e.mx_records.size(); ++i) {
-            if (i > 0) mx_joined += "\n";
-            mx_joined += e.mx_records[i];
+        if (e.proton_account_found) {
+            KeyValueRow("Proton Mail HKP",
+                        "Активный ящик | Дата ключа: " + (e.proton_key_created.empty() ? "—" : e.proton_key_created),
+                        status_toast_, toast_timer_, 214, &colors::NeonGreen);
         }
-        KeyValueRow("MX Records", mx_joined, status_toast_, toast_timer_, 206);
-        KeyValueRow("Gravatar",
-                    e.gravatar_found ? (e.gravatar_name + " | " + e.gravatar_url + " | " + e.gravatar_bio) : "Не найден",
-                    status_toast_, toast_timer_, 207,
-                    e.gravatar_found ? &colors::NeonGreen : &colors::TextMuted);
+
         if (e.stealer_intel_checked) {
             KeyValueRow("Cavalier Stealer DB", e.stealer_intel_summary, status_toast_, toast_timer_, 209,
                         e.stealer_intel_found ? &colors::NeonRed : &colors::NeonGreen);
         }
         ImGui::EndTable();
+    }
+
+    if (e.gravatar_found || !e.webfinger_links.empty()) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextColored(colors::NeonGreen, "ПРОФИЛИ GRAVATAR / WEBFINGER:");
+        if (e.gravatar_found) {
+            std::string g_summary = e.gravatar_name.empty() ? e.gravatar_username : e.gravatar_name;
+            if (!e.gravatar_username.empty() && e.gravatar_name != e.gravatar_username) {
+                g_summary += " (@" + e.gravatar_username + ")";
+            }
+            if (!e.gravatar_job.empty()) g_summary += " | " + e.gravatar_job;
+            if (!e.gravatar_location.empty()) g_summary += " | " + e.gravatar_location;
+            ImGui::TextWrapped("%s", g_summary.c_str());
+            if (!e.gravatar_bio.empty()) {
+                ImGui::TextColored(colors::TextMuted, "Bio: %s", e.gravatar_bio.c_str());
+            }
+            ImGui::TextColored(colors::NeonCyan, "%s", e.gravatar_url.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Open Gravatar")) {
+                utils::OpenUrlInBrowser(e.gravatar_url);
+            }
+        }
+        for (size_t i = 0; i < e.gravatar_accounts.size(); ++i) {
+            ImGui::PushID(static_cast<int>(9100 + i));
+            ImGui::BulletText("%s -> %s", e.gravatar_accounts[i].first.c_str(), e.gravatar_accounts[i].second.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Open")) {
+                utils::OpenUrlInBrowser(e.gravatar_accounts[i].second);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Copy")) {
+                CopyToClipboard(e.gravatar_accounts[i].second, status_toast_, toast_timer_);
+            }
+            ImGui::PopID();
+        }
+        for (size_t i = 0; i < e.webfinger_links.size(); ++i) {
+            ImGui::PushID(static_cast<int>(9150 + i));
+            ImGui::BulletText("WebFinger [%s]: %s", e.webfinger_links[i].first.c_str(), e.webfinger_links[i].second.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Open")) {
+                utils::OpenUrlInBrowser(e.webfinger_links[i].second);
+            }
+            ImGui::PopID();
+        }
     }
 
     if (!e.github_accounts.empty()) {
@@ -1451,17 +1554,117 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
         }
     }
 
-    ImGui::Spacing();
-    if (!e.local_part.empty()) {
-        std::string pivot_btn = "Проверить ник \"" + e.local_part + "\" в User Hunter";
-        if (ImGui::Button(pivot_btn.c_str())) {
-            std::snprintf(input_buf_, sizeof(input_buf_), "%s", e.local_part.c_str());
-            active_tab_ = NavTab::UserHunter;
-            StartScan(TargetKind::Username, e.local_part);
+    if (e.breach_checked) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextColored(e.breaches.empty() ? colors::NeonGreen : colors::NeonAmber,
+                           "БАЗЫ УТЕЧЕК (XposedOrNot + LeakCheck): найдено %zu | Записей LeakCheck: %d%s",
+                           e.breaches.size(),
+                           e.leakcheck_count,
+                           e.risk_label.empty() ? "" : (" | Risk: " + e.risk_label + " (" + std::to_string(e.risk_score) + "/100)").c_str());
+        if (!e.exposed_fields.empty()) {
+            ImGui::TextColored(colors::NeonCyan, "Утекшие поля: %s", join_vec(e.exposed_fields, ", ").c_str());
+        }
+        if (!e.breaches.empty()) {
+            const float tbl_h = std::min(220.0f, 38.0f + static_cast<float>(e.breaches.size()) * 26.0f) * ui_scale_;
+            if (ImGui::BeginTable("##EMAIL_BREACHES", 4,
+                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+                    ImVec2(0.0f, tbl_h))) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("Источник утечки", ImGuiTableColumnFlags_WidthFixed, 175.0f * ui_scale_);
+                ImGui::TableSetupColumn("Дата", ImGuiTableColumnFlags_WidthFixed, 85.0f * ui_scale_);
+                ImGui::TableSetupColumn("Скомпрометированные поля", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Примечание", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableHeadersRow();
+                for (const auto& br : e.breaches) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(colors::NeonAmber, "%s", br.source.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(colors::TextMuted, "%s", br.date.empty() ? "—" : br.date.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(br.exposed_data.empty() ? "—" : br.exposed_data.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(br.details.empty() ? "—" : br.details.c_str());
+                }
+                ImGui::EndTable();
+            }
         }
     }
-    ImGui::SameLine();
+
+    if (!e.stealer_entries.empty()) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextColored(colors::NeonRed, "ЖУРНАЛЫ ИНФОСТИЛЛЕРОВ CAVALIER (%zu):", e.stealer_entries.size());
+        const float st_h = std::min(165.0f, 38.0f + static_cast<float>(e.stealer_entries.size()) * 26.0f) * ui_scale_;
+        if (ImGui::BeginTable("##EMAIL_STEALERS", 5,
+                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+                ImVec2(0.0f, st_h))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Дата", ImGuiTableColumnFlags_WidthFixed, 92.0f * ui_scale_);
+            ImGui::TableSetupColumn("ПК / Пользователь", ImGuiTableColumnFlags_WidthFixed, 165.0f * ui_scale_);
+            ImGui::TableSetupColumn("ОС", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Антивирус", ImGuiTableColumnFlags_WidthFixed, 145.0f * ui_scale_);
+            ImGui::TableSetupColumn("Сервисы", ImGuiTableColumnFlags_WidthFixed, 100.0f * ui_scale_);
+            ImGui::TableHeadersRow();
+            for (const auto& st : e.stealer_entries) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextColored(colors::NeonRed, "%s", st.date_compromised.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(st.computer_name.empty() ? "—" : st.computer_name.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(st.operating_system.empty() ? "—" : st.operating_system.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(st.antiviruses.empty() ? "—" : join_vec(st.antiviruses, ", ").c_str());
+                ImGui::TableNextColumn();
+                ImGui::Text("%d corp / %d usr", st.corporate_services, st.user_services);
+            }
+            ImGui::EndTable();
+        }
+    }
+
+    if (!e.pgp_keys.empty()) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextColored(colors::NeonCyan, "ПУБЛИЧНЫЕ PGP-КЛЮЧИ (%zu):", e.pgp_keys.size());
+        for (size_t i = 0; i < e.pgp_keys.size(); ++i) {
+            const auto& k = e.pgp_keys[i];
+            ImGui::BulletText("[%s] ID: %s | Создан: %s",
+                              k.keyserver.c_str(),
+                              k.key_id.c_str(),
+                              k.created_date.empty() ? "—" : k.created_date.c_str());
+            for (size_t u = 0; u < k.uids.size(); ++u) {
+                ImGui::PushID(static_cast<int>(9200 + i * 20 + u));
+                ImGui::Indent(18.0f * ui_scale_);
+                ImGui::TextColored(colors::NeonGreen, "UID: %s", k.uids[u].c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Copy")) {
+                    CopyToClipboard(k.uids[u], status_toast_, toast_timer_);
+                }
+                ImGui::Unindent(18.0f * ui_scale_);
+                ImGui::PopID();
+            }
+        }
+    }
+
+    ImGui::Spacing();
+    if (!e.candidate_usernames.empty()) {
+        ImGui::TextColored(colors::NeonCyan, "ВАРИАНТЫ НИКНЕЙМОВ ИЗ ЛОГИНА / ПРОФИЛЕЙ:");
+        for (size_t i = 0; i < e.candidate_usernames.size(); ++i) {
+            if (i > 0 && i % 4 != 0) ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(9300 + i));
+            std::string btn = "Hunt @" + e.candidate_usernames[i];
+            if (ImGui::SmallButton(btn.c_str())) {
+                std::snprintf(input_buf_, sizeof(input_buf_), "%s", e.candidate_usernames[i].c_str());
+                active_tab_ = NavTab::UserHunter;
+                StartScan(TargetKind::Username, e.candidate_usernames[i]);
+            }
+            ImGui::PopID();
+        }
+    }
     if (!e.domain.empty()) {
+        ImGui::Spacing();
         std::string dom_btn = "Проверить домен \"" + e.domain + "\" (WHOIS/DNS)";
         if (ImGui::Button(dom_btn.c_str())) {
             std::snprintf(input_buf_, sizeof(input_buf_), "%s", e.domain.c_str());

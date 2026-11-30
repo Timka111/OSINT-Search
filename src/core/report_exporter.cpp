@@ -87,23 +87,65 @@ std::string RenderJson(const ScanSession& session) {
 
     if (session.has_email) {
         const auto& e = session.email;
+        nlohmann::json jbreaches = nlohmann::json::array();
+        for (const auto& b : e.breaches) {
+            jbreaches.push_back({
+                {"source", b.source},
+                {"date", b.date},
+                {"exposed_data", b.exposed_data},
+                {"details", b.details}
+            });
+        }
+        nlohmann::json jpgp = nlohmann::json::array();
+        for (const auto& k : e.pgp_keys) {
+            jpgp.push_back({
+                {"keyserver", k.keyserver},
+                {"key_id", k.key_id},
+                {"created_date", k.created_date},
+                {"uids", k.uids}
+            });
+        }
+        nlohmann::json jgrav_acc = nlohmann::json::array();
+        for (const auto& [lbl, url] : e.gravatar_accounts) {
+            jgrav_acc.push_back({{"label", lbl}, {"url", url}});
+        }
         root["email_intel"] = {
             {"email", e.email},
+            {"canonical_email", e.canonical_email},
+            {"domain_category", e.domain_category},
             {"syntax_valid", e.syntax_valid},
             {"is_disposable", e.is_disposable},
+            {"is_role_account", e.is_role_account},
             {"provider_hint", e.provider_hint},
+            {"inferred_name_hint", e.inferred_name_hint},
+            {"candidate_usernames", e.candidate_usernames},
             {"md5", e.md5_hash},
             {"sha256", e.sha256_hash},
+            {"domain_ipv4", e.domain_ipv4},
             {"mx_records", e.mx_records},
             {"spf_record", e.spf_record},
             {"dmarc_record", e.dmarc_record},
             {"dkim_selectors", e.dkim_selectors},
+            {"has_bimi", e.has_bimi},
+            {"has_mta_sts", e.has_mta_sts},
             {"gravatar_found", e.gravatar_found},
             {"gravatar_url", e.gravatar_url},
+            {"gravatar_username", e.gravatar_username},
             {"gravatar_name", e.gravatar_name},
             {"gravatar_bio", e.gravatar_bio},
+            {"gravatar_job", e.gravatar_job},
+            {"gravatar_accounts", jgrav_acc},
+            {"risk_label", e.risk_label},
+            {"risk_score", e.risk_score},
+            {"leakcheck_count", e.leakcheck_count},
+            {"exposed_fields", e.exposed_fields},
+            {"breaches", jbreaches},
             {"stealer_intel_found", e.stealer_intel_found},
             {"stealer_intel_summary", e.stealer_intel_summary},
+            {"pgp_vks_verified", e.pgp_vks_verified},
+            {"proton_account_found", e.proton_account_found},
+            {"proton_key_created", e.proton_key_created},
+            {"pgp_keys", jpgp},
             {"github_accounts", e.github_accounts}
         };
     }
@@ -247,18 +289,57 @@ std::string RenderMarkdown(const ScanSession& session) {
     if (session.has_email) {
         const auto& e = session.email;
         os << "## Email Intelligence\n\n";
-        os << "- **Address:** `" << e.email << "`\n";
-        os << "- **Provider:** " << e.provider_hint << "\n";
-        os << "- **Disposable:** " << (e.is_disposable ? "YES" : "NO") << "\n";
+        os << "- **Address:** `" << e.email << "`";
+        if (!e.canonical_email.empty() && e.canonical_email != e.email) {
+            os << " (Canonical: `" << e.canonical_email << "`)";
+        }
+        os << "\n";
+        os << "- **Provider / Category:** " << e.provider_hint << " (" << e.domain_category << ")\n";
+        os << "- **Disposable:** " << (e.is_disposable ? "YES" : "NO")
+           << " | **Role Account:** " << (e.is_role_account ? "YES" : "NO") << "\n";
+        if (!e.inferred_name_hint.empty()) {
+            os << "- **Name Hint:** " << e.inferred_name_hint << "\n";
+        }
         os << "- **MD5:** `" << e.md5_hash << "`\n";
         os << "- **SHA256:** `" << e.sha256_hash << "`\n";
         os << "- **SPF:** `" << (e.spf_record.empty() ? "None" : e.spf_record) << "`\n";
         os << "- **DMARC:** `" << (e.dmarc_record.empty() ? "None" : e.dmarc_record) << "`\n";
+        if (e.proton_account_found) {
+            os << "- **Proton Mail Key:** Active (`" << e.proton_key_created << "`)\n";
+        }
+        if (e.pgp_vks_verified) {
+            os << "- **OpenPGP VKS:** Verified key published\n";
+        }
+        if (e.breach_checked) {
+            os << "- **Breaches Found:** " << e.breaches.size()
+               << (e.risk_label.empty() ? "" : (" (Risk: " + e.risk_label + " " + std::to_string(e.risk_score) + ")"))
+               << "\n";
+            if (!e.exposed_fields.empty()) {
+                os << "- **Exposed Fields:** ";
+                for (size_t i = 0; i < e.exposed_fields.size(); ++i) {
+                    if (i > 0) os << ", ";
+                    os << "`" << e.exposed_fields[i] << "`";
+                }
+                os << "\n";
+            }
+            for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 25); ++i) {
+                os << "  - " << e.breaches[i].source;
+                if (!e.breaches[i].date.empty()) os << " (" << e.breaches[i].date << ")";
+                if (!e.breaches[i].exposed_data.empty()) os << " — " << e.breaches[i].exposed_data;
+                os << "\n";
+            }
+        }
         if (e.stealer_intel_checked) {
             os << "- **Cavalier Intel:** " << e.stealer_intel_summary << "\n";
         }
         if (e.gravatar_found) {
             os << "- **Gravatar:** [" << e.gravatar_name << "](" << e.gravatar_url << ") — " << e.gravatar_bio << "\n";
+            for (const auto& [acc_lbl, acc_url] : e.gravatar_accounts) {
+                os << "  - Linked Account: [" << acc_lbl << "](" << acc_url << ")\n";
+            }
+        }
+        for (const auto& k : e.pgp_keys) {
+            os << "- **PGP Key (`" << k.keyserver << "`):** `" << k.key_id << "` (" << k.created_date << ")\n";
         }
         os << "\n";
     }
@@ -399,11 +480,25 @@ std::string RenderHtml(const ScanSession& session) {
         const auto& e = session.email;
         os << "<div class=\"card\"><h2>EMAIL INTELLIGENCE</h2><table>";
         os << "<tr><th>Email</th><td>" << HtmlEscape(e.email) << "</td></tr>";
-        os << "<tr><th>Provider</th><td>" << HtmlEscape(e.provider_hint) << "</td></tr>";
+        if (!e.canonical_email.empty() && e.canonical_email != e.email) {
+            os << "<tr><th>Canonical</th><td>" << HtmlEscape(e.canonical_email) << "</td></tr>";
+        }
+        os << "<tr><th>Provider</th><td>" << HtmlEscape(e.provider_hint + " (" + e.domain_category + ")") << "</td></tr>";
+        if (!e.inferred_name_hint.empty()) {
+            os << "<tr><th>Name Hint</th><td>" << HtmlEscape(e.inferred_name_hint) << "</td></tr>";
+        }
         os << "<tr><th>MD5</th><td>" << HtmlEscape(e.md5_hash) << "</td></tr>";
         os << "<tr><th>SHA256</th><td>" << HtmlEscape(e.sha256_hash) << "</td></tr>";
         os << "<tr><th>SPF</th><td>" << HtmlEscape(e.spf_record.empty() ? "None" : e.spf_record) << "</td></tr>";
         os << "<tr><th>DMARC</th><td>" << HtmlEscape(e.dmarc_record.empty() ? "None" : e.dmarc_record) << "</td></tr>";
+        if (e.proton_account_found) {
+            os << "<tr><th>Proton Mail Key</th><td>Active (" << HtmlEscape(e.proton_key_created) << ")</td></tr>";
+        }
+        if (e.breach_checked) {
+            os << "<tr><th>Breaches (XposedOrNot + LeakCheck)</th><td>" << e.breaches.size()
+               << (e.risk_label.empty() ? "" : (" | Risk: " + HtmlEscape(e.risk_label) + " (" + std::to_string(e.risk_score) + "/100)"))
+               << "</td></tr>";
+        }
         if (e.stealer_intel_checked) {
             os << "<tr><th>Cavalier Intel</th><td>" << HtmlEscape(e.stealer_intel_summary) << "</td></tr>";
         }
@@ -411,7 +506,24 @@ std::string RenderHtml(const ScanSession& session) {
             os << "<tr><th>Gravatar</th><td><a href=\"" << HtmlEscape(e.gravatar_url) << "\">"
                << HtmlEscape(e.gravatar_name) << "</a> — " << HtmlEscape(e.gravatar_bio) << "</td></tr>";
         }
-        os << "</table></div>\n";
+        os << "</table>";
+        if (!e.breaches.empty()) {
+            os << "<p><b>Breaches:</b> ";
+            for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 30); ++i) {
+                if (i > 0) os << ", ";
+                os << HtmlEscape(e.breaches[i].source);
+                if (!e.breaches[i].date.empty()) os << " (" << HtmlEscape(e.breaches[i].date) << ")";
+            }
+            os << "</p>";
+        }
+        if (!e.gravatar_accounts.empty()) {
+            os << "<p><b>Linked Profiles:</b> ";
+            for (const auto& [lbl, url] : e.gravatar_accounts) {
+                os << "<a href=\"" << HtmlEscape(url) << "\" target=\"_blank\">[" << HtmlEscape(lbl) << "]</a> &nbsp; ";
+            }
+            os << "</p>";
+        }
+        os << "</div>\n";
     }
 
     if (session.has_network) {

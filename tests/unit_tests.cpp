@@ -294,6 +294,95 @@ void TestTelegramOsint() {
     std::cout << "[PASS] TestTelegramOsint\n";
 }
 
+void TestEmailOsint() {
+    EmailIntel em;
+    const std::string grav_json = R"({
+        "entry": [{
+            "profileUrl": "https://gravatar.com/jdoe",
+            "preferredUsername": "jdoe",
+            "displayName": "John Doe",
+            "aboutMe": "Software Engineer",
+            "currentLocation": "Minsk",
+            "job_title": "Lead Dev",
+            "company": "Acme",
+            "accounts": [
+                {"name": "X", "username": "jdoe_x", "url": "https://x.com/jdoe_x"},
+                {"name": "GitHub", "username": "jdoe_gh", "url": "https://github.com/jdoe_gh"}
+            ]
+        }]
+    })";
+    email::ParseGravatarJson(grav_json, "205e460b479e2e5b48aec07710c08d50", em);
+    assert(em.gravatar_found);
+    assert(em.gravatar_username == "jdoe");
+    assert(em.gravatar_job == "Lead Dev @ Acme");
+    assert(em.gravatar_accounts.size() == 2);
+
+    const std::string xon_json = R"({
+        "BreachMetrics": {"risk": [{"risk_label": "High", "risk_score": 82}]},
+        "ExposedBreaches": {"breaches_details": [
+            {"breach": "Adobe", "domain": "adobe.com", "xposed_date": "2013", "xposed_data": "Emails;Passwords", "details": "Leak dump"}
+        ]}
+    })";
+    email::ParseXposedOrNotAnalyticsJson(xon_json, em);
+    assert(em.breach_checked);
+    assert(em.risk_label == "High");
+    assert(em.risk_score == 82);
+    assert(em.breaches.size() == 1);
+
+    const std::string lc_json = R"({
+        "success": true,
+        "found": 2,
+        "fields": ["password", "phone", "username"],
+        "sources": [
+            {"name": "Adobe", "date": "2013-10"},
+            {"name": "Canva", "date": "2019-05"}
+        ]
+    })";
+    email::ParseLeakCheckJson(lc_json, em);
+    assert(em.leakcheck_count == 2);
+    assert(em.exposed_fields.size() == 3);
+    assert(em.breaches.size() == 3 || em.breaches.size() == 2);
+
+    const std::string hr_json = R"({
+        "message": "Found",
+        "stealers": [{
+            "date_compromised": "2026-10-12T10:00:00.000Z",
+            "computer_name": "DESKTOP-XYZ",
+            "operating_system": "Windows 11",
+            "ip": "1.2.3.4",
+            "total_corporate_services": 1,
+            "total_user_services": 45,
+            "antiviruses": ["Windows Defender"]
+        }]
+    })";
+    email::ParseHudsonRockJson(hr_json, em);
+    assert(em.stealer_intel_checked);
+    assert(em.stealer_intel_found);
+    assert(em.stealer_entries.size() == 1);
+    assert(em.stealer_entries[0].date_compromised == "2026-10-12");
+
+    const std::string hkp_proton =
+        "info:1:1\n"
+        "pub:c4bc9337cc23a0ba855a3ef32ee753bbba66ee76:22::1651613687::\n"
+        "uid:security@proton.me <security@proton.me>:1651613687::\n";
+    email::ParseHkpIndex(hkp_proton, "Proton HKP", "security@proton.me", em, true);
+    assert(em.proton_account_found);
+    assert(!em.proton_key_created.empty());
+    assert(em.pgp_keys.size() == 1);
+    assert(em.pgp_keys[0].uids.size() == 1);
+
+    const std::string wf_json = R"({
+        "subject": "acct:alice@example.org",
+        "links": [
+            {"rel": "http://webfinger.net/rel/profile-page", "href": "https://example.org/@alice"}
+        ]
+    })";
+    email::ParseWebFingerJson(wf_json, em);
+    assert(em.webfinger_links.size() == 1);
+
+    std::cout << "[PASS] TestEmailOsint\n";
+}
+
 void TestConcurrentTasks() {
     AppSettings cfg;
     cfg.threads = 4;
@@ -343,11 +432,18 @@ void RunLiveSmokeTest() {
     }
     assert(confirmed >= 1);
 
-    std::cout << "[LIVE] Testing Email OSINT (DNS MX/SPF/DKIM + Gravatar + Cavalier)...\n";
+    std::cout << "[LIVE] Testing Email OSINT (DNS, Breaches, Stealers, PGP, Gravatar)...\n";
     auto em = email::AnalyzeEmail("octocat@github.com", settings, nullptr);
     assert(em.syntax_valid);
     assert(!em.mx_records.empty());
-    std::cout << "  - Email provider: " << em.provider_hint << ", Cavalier=" << em.stealer_intel_summary << "\n";
+    assert(!em.candidate_usernames.empty());
+    assert(!em.osint_links.empty());
+    assert(em.breach_checked || em.stealer_intel_checked);
+    std::cout << "  - octocat@github.com provider=" << em.provider_hint
+              << " breaches=" << em.breaches.size()
+              << " risk=" << (em.risk_label.empty() ? "N/A" : em.risk_label)
+              << " pgp=" << em.pgp_keys.size()
+              << " Cavalier=" << em.stealer_intel_summary << "\n";
 
     std::cout << "[LIVE] Testing Domain/IP OSINT (8.8.8.8)...\n";
     auto net_ip = network::AnalyzeDomainOrIp("8.8.8.8", settings, nullptr);
@@ -364,11 +460,13 @@ void RunLiveSmokeTest() {
 }
 
 int main(int argc, char** argv) {
+    std::cout << std::unitbuf;
     TestCryptoAndUtils();
     TestPhoneOsint();
     TestUsernameEvaluation();
     TestImageAndCropMatcher();
     TestTelegramOsint();
+    TestEmailOsint();
     TestReportExporter();
 
     if (argc > 1 && std::string(argv[1]) == "--live") {

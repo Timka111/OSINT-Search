@@ -99,32 +99,82 @@ struct UsernameHit {
     std::string error_detail;
 };
 
+struct EmailBreachRecord {
+    std::string source;
+    std::string date;
+    std::string exposed_data;
+    std::string details;
+};
+
+struct EmailPgpKeyInfo {
+    std::string keyserver;
+    std::string key_id;
+    std::string created_date;
+    std::vector<std::string> uids;
+};
+
+struct EmailStealerEntry {
+    std::string date_compromised;
+    std::string computer_name;
+    std::string operating_system;
+    std::string ip;
+    std::vector<std::string> antiviruses;
+    int corporate_services = 0;
+    int user_services = 0;
+};
+
 struct EmailIntel {
     std::string email;
     std::string local_part;
     std::string domain;
+    std::string canonical_email;
+    std::string domain_category;
     bool syntax_valid = false;
     bool is_disposable = false;
+    bool is_role_account = false;
     std::string provider_hint;
+    std::string inferred_name_hint;
+    std::vector<std::string> candidate_usernames;
 
     std::string md5_hash;
+    std::string canonical_md5;
     std::string sha256_hash;
 
+    std::vector<std::string> domain_ipv4;
     std::vector<std::string> mx_records;
     std::string spf_record;
     std::string dmarc_record;
     std::vector<std::string> dkim_selectors;
+    bool has_bimi = false;
+    bool has_mta_sts = false;
 
     bool gravatar_found = false;
     std::string gravatar_url;
+    std::string gravatar_username;
     std::string gravatar_name;
     std::string gravatar_bio;
     std::string gravatar_location;
+    std::string gravatar_job;
+    std::vector<std::pair<std::string, std::string>> gravatar_accounts;
+
+    bool breach_checked = false;
+    std::string risk_label;
+    int risk_score = 0;
+    int leakcheck_count = 0;
+    std::vector<std::string> exposed_fields;
+    std::vector<EmailBreachRecord> breaches;
 
     bool stealer_intel_checked = false;
     bool stealer_intel_found = false;
     std::string stealer_intel_summary;
+    std::vector<EmailStealerEntry> stealer_entries;
 
+    bool pgp_vks_verified = false;
+    bool proton_account_found = false;
+    std::string proton_key_created;
+    std::vector<EmailPgpKeyInfo> pgp_keys;
+
+    std::vector<std::pair<std::string, std::string>> webfinger_links;
     std::vector<std::string> github_accounts;
     std::vector<std::pair<std::string, std::string>> osint_links;
 };
