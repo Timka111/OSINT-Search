@@ -80,6 +80,45 @@ void KeyValueRow(const char* label, const std::string& value, std::string& toast
     }
 }
 
+bool RenderCountryCombo(const char* id, SearchCountry& country, float width) {
+    static constexpr SearchCountry kCountries[] = {
+        SearchCountry::Auto,
+        SearchCountry::Russia,
+        SearchCountry::Belarus,
+        SearchCountry::Ukraine,
+        SearchCountry::Kazakhstan,
+        SearchCountry::Uzbekistan,
+        SearchCountry::Azerbaijan,
+        SearchCountry::Armenia,
+        SearchCountry::Georgia,
+        SearchCountry::Kyrgyzstan,
+        SearchCountry::Moldova,
+        SearchCountry::Poland,
+        SearchCountry::Germany,
+        SearchCountry::Turkey,
+        SearchCountry::UK,
+        SearchCountry::USA,
+    };
+    bool changed = false;
+    const std::string preview = utils::SearchCountryLabel(country);
+    ImGui::SetNextItemWidth(width);
+    if (ImGui::BeginCombo(id, preview.c_str())) {
+        for (SearchCountry c : kCountries) {
+            const bool selected = (c == country);
+            const std::string lbl = utils::SearchCountryLabel(c);
+            if (ImGui::Selectable(lbl.c_str(), selected)) {
+                if (country != c) {
+                    country = c;
+                    changed = true;
+                }
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    return changed;
+}
+
 }
 
 AppGui::AppGui(HWND hwnd, ID3D11Device* d3d_device, float ui_scale, ImFont* ui_font, ImFont* mono_font, ImFont* mono_big_font)
@@ -357,7 +396,8 @@ void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
     }
 
     PushLog(LogLevel::Sys, "TASK#" + std::to_string(task->id),
-            "Started [" + target + "] (" + utils::TargetKindLabel(kind) + ")");
+            "Started [" + target + "] (" + utils::TargetKindLabel(kind) +
+            (settings_.country != SearchCountry::Auto ? (" | Region: " + utils::SearchCountryLabel(settings_.country)) : "") + ")");
 
     const AppSettings cfg = settings_;
     const auto platforms_snapshot = platforms_;
@@ -371,7 +411,7 @@ void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
                     task->phase = "ANALYZING NUMBER PLAN & PREFIXES";
                 }
                 task->total.store(1);
-                PhoneIntel p = phone::AnalyzePhoneNumber(target);
+                PhoneIntel p = phone::AnalyzePhoneNumber(target, cfg.country);
                 task->done.store(1);
                 {
                     std::lock_guard<std::mutex> lock(task->mtx);
@@ -773,7 +813,7 @@ void AppGui::RenderTopHud(float time_sec) {
     ImGui::SameLine(355.0f * ui_scale_);
     ImGui::BeginGroup();
     const float avail_w = ImGui::GetContentRegionAvail().x;
-    const float btns_w = 365.0f * ui_scale_;
+    const float btns_w = (is_busy ? 625.0f : 525.0f) * ui_scale_;
     ImGui::SetNextItemWidth(std::max(140.0f * ui_scale_, avail_w - btns_w));
     bool enter_pressed = ImGui::InputTextWithHint(
         "##GLOBAL_TARGET",
@@ -785,6 +825,12 @@ void AppGui::RenderTopHud(float time_sec) {
     ImGui::SameLine();
     const TargetKind detected = utils::DetectTargetKind(input_buf_);
     DrawStatusPill(utils::TargetKindLabel(detected).c_str(), colors::NeonCyan);
+
+    ImGui::SameLine();
+    RenderCountryCombo("##HUD_COUNTRY", settings_.country, 150.0f * ui_scale_);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Страна поиска (локальные номера без кода и региональные площадки)");
+    }
 
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.55f, 0.36f, 0.85f));
@@ -937,6 +983,7 @@ void AppGui::RenderSidebar() {
     ImGui::TextWrapped("%s", snap.target.empty() ? "<none>" : snap.target.c_str());
     ImGui::TextColored(colors::TextMuted, "Sources: %zu", platforms_.size());
     ImGui::TextColored(colors::NeonGreen, "Hits: %d (+%d prob)", confirmed, probable);
+    ImGui::TextColored(colors::TextMuted, "Region: %s", utils::SearchCountryLabel(settings_.country).c_str());
     ImGui::TextColored(colors::TextMuted, "History: %zu scans", history_.size());
     ImGui::TextColored(colors::TextMuted, "Running: %zu tasks", CountRunningTasks());
     ImGui::TextColored(colors::TextMuted, "Threads: %d", settings_.threads);
@@ -976,6 +1023,8 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
     struct Preset { const char* label; const char* value; TargetKind kind; };
     constexpr Preset presets[] = {
         {"Phone RU (+7 916)", "+7 (916) 555-01-99", TargetKind::Phone},
+        {"Phone BY (+375)", "+375 (29) 555-01-44", TargetKind::Phone},
+        {"Phone UA (+380)", "+380 (67) 555-01-44", TargetKind::Phone},
         {"Phone KZ (+7 701)", "+7 701 555 01 44", TargetKind::Phone},
         {"Username (torvalds)", "torvalds", TargetKind::Username},
         {"Username (durov)", "durov", TargetKind::Username},
@@ -1007,7 +1056,7 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
         ImGui::TextColored(colors::NeonGreen, ">> SYSTEM READY FOR OSINT COLLECTION");
         if (mono_big_font_) ImGui::PopFont();
         ImGui::Spacing();
-        ImGui::BulletText("Phone Intel: 120+ стран, полная сетка DEF/ABC РФ (900-999 + города) и СНГ, форматы и поисковые переходы.");
+        ImGui::BulletText("Phone Intel: выбор страны поиска (BY, RU, UA, KZ и 120+ стран), коды DEF/ABC, форматы и локальные площадки.");
         ImGui::BulletText("Username Hunter: параллельный поиск по %zu+ площадкам и JSON API.", platforms_.size());
         ImGui::BulletText("Email & Hash: MX/SPF/DMARC/DKIM, MD5/SHA256, Gravatar, GitHub и проверка по базе инфостиллеров Cavalier.");
         ImGui::BulletText("Net / WHOIS: DNS, мульти-провайдер GeoIP/ASN, WHOIS порт 43, RDAP и поддомены из CT-логов crt.sh.");
@@ -1143,8 +1192,10 @@ void AppGui::RenderTabPhone(const ScanSession& s) {
     DrawSectionHeader("02", "PHONE NUMBER INTELLIGENCE (DEF / ABC / E.164)", mono_font_);
 
     static char phone_buf[128] = "+7 (999) 123-45-67";
-    ImGui::SetNextItemWidth(320.0f * ui_scale_);
-    bool go = ImGui::InputTextWithHint("##PHONE_IN", "+7..., 8999..., +375...", phone_buf, sizeof(phone_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SetNextItemWidth(275.0f * ui_scale_);
+    bool go = ImGui::InputTextWithHint("##PHONE_IN", "+7..., +375..., +380..., 29 123...", phone_buf, sizeof(phone_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    RenderCountryCombo("##PHONE_COUNTRY", settings_.country, 165.0f * ui_scale_);
     ImGui::SameLine();
     if (ImGui::Button("Analyze Phone") || go) {
         std::snprintf(input_buf_, sizeof(input_buf_), "%s", phone_buf);
@@ -1777,8 +1828,10 @@ void AppGui::RenderTabTelegram(const ScanSession& s, bool scanning) {
     if (active_tab_ == NavTab::TelegramRecon) {
         DrawSectionHeader("07", "TELEGRAM RECON (BIO, POSTS & EXTRACTED CONTACTS)", mono_font_);
         static char tg_buf[160] = "@durov";
-        ImGui::SetNextItemWidth(300.0f * ui_scale_);
+        ImGui::SetNextItemWidth(275.0f * ui_scale_);
         bool go = ImGui::InputTextWithHint("##TG_IN", "@username или https://t.me/...", tg_buf, sizeof(tg_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        RenderCountryCombo("##TG_COUNTRY", settings_.country, 155.0f * ui_scale_);
         ImGui::SameLine();
         if (ImGui::Button(scanning ? "Сканирование..." : "Scan Telegram") || go) {
             std::snprintf(input_buf_, sizeof(input_buf_), "%s", tg_buf);
@@ -2028,6 +2081,7 @@ void AppGui::RenderTabHistoryConfig() {
     ImGui::TextColored(colors::NeonCyan, "ENGINE & VISUAL SETTINGS");
     ImGui::Separator();
 
+    RenderCountryCombo("Search Country##CFG_COUNTRY", settings_.country, 210.0f * ui_scale_);
     ImGui::SliderInt("Worker Threads", &settings_.threads, 1, 24);
     ImGui::SliderInt("HTTP Timeout (ms)", &settings_.timeout_ms, 2000, 15000);
     ImGui::Checkbox("Matrix Rain Backdrop", &settings_.enable_matrix_bg);

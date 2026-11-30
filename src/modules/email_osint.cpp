@@ -195,9 +195,13 @@ EmailIntel AnalyzeEmail(
     }
 
     const std::string q_email = utils::UrlEncode("\"" + out.email + "\"");
+    const std::string gl = utils::SearchCountryGoogleGl(settings.country);
+    const std::string gl_param = gl.empty() ? "" : ("&gl=" + gl);
+    const std::string ya_dom = utils::SearchCountryYandexDomain(settings.country);
+
     out.osint_links.emplace_back("Gravatar Avatar Check", "https://www.gravatar.com/avatar/" + out.md5_hash + "?d=404");
-    out.osint_links.emplace_back("Google Dork", "https://www.google.com/search?q=" + q_email);
-    out.osint_links.emplace_back("Yandex Search", "https://yandex.ru/search/?text=" + q_email);
+    out.osint_links.emplace_back("Google Dork", "https://www.google.com/search?q=" + q_email + gl_param);
+    out.osint_links.emplace_back("Yandex (" + ya_dom + ")", "https://" + ya_dom + "/search/?text=" + q_email);
     out.osint_links.emplace_back("GitHub Code Search", "https://github.com/search?q=" + q_email + "&type=code");
     out.osint_links.emplace_back("DuckDuckGo Search", "https://duckduckgo.com/?q=" + q_email);
     out.osint_links.emplace_back("HaveIBeenPwned", "https://haveibeenpwned.com/unifiedsearch/" + utils::UrlEncode(out.email));

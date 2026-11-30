@@ -358,7 +358,12 @@ void ApplyBelarusRules(std::string_view p2, PhoneIntel& out) {
     else if (p2 == "33") out.operator_name = "МТС Беларусь";
     else if (p2 == "44") out.operator_name = "A1 Беларусь";
     else if (p2 == "25") out.operator_name = "life:) Беларусь";
-    else if (p2 == "17") { out.operator_name = "Белтелеком"; out.region = "Минск"; out.line_type = "Fixed-Line"; }
+    else if (p2 == "17") { out.operator_name = "Белтелеком"; out.region = "Минск и Минская обл."; out.line_type = "Fixed-Line"; }
+    else if (p2 == "15") { out.operator_name = "Белтелеком"; out.region = "Гродно и область"; out.line_type = "Fixed-Line"; }
+    else if (p2 == "16") { out.operator_name = "Белтелеком"; out.region = "Брест и область"; out.line_type = "Fixed-Line"; }
+    else if (p2 == "21") { out.operator_name = "Белтелеком"; out.region = "Витебск и область"; out.line_type = "Fixed-Line"; }
+    else if (p2 == "22") { out.operator_name = "Белтелеком"; out.region = "Могилёв и область"; out.line_type = "Fixed-Line"; }
+    else if (p2 == "23") { out.operator_name = "Белтелеком"; out.region = "Гомель и область"; out.line_type = "Fixed-Line"; }
     else out.operator_name = "Оператор Беларуси";
     if (out.region.empty()) out.region = "Беларусь";
 }
@@ -368,7 +373,14 @@ void ApplyUkraineRules(std::string_view p2, PhoneIntel& out) {
     if (p2 == "50" || p2 == "66" || p2 == "95" || p2 == "99") out.operator_name = "Vodafone Ukraine";
     else if (p2 == "67" || p2 == "68" || p2 == "96" || p2 == "97" || p2 == "98") out.operator_name = "Kyivstar";
     else if (p2 == "63" || p2 == "73" || p2 == "93") out.operator_name = "lifecell";
+    else if (p2 == "91") out.operator_name = "ТриМоб (3Mob)";
+    else if (p2 == "92") out.operator_name = "PEOPLEnet";
+    else if (p2 == "94") out.operator_name = "Интертелеком";
     else if (p2 == "44") { out.operator_name = "Укртелеком"; out.region = "Киев"; out.line_type = "Fixed-Line"; }
+    else if (p2 == "32") { out.operator_name = "Укртелеком"; out.region = "Львов"; out.line_type = "Fixed-Line"; }
+    else if (p2 == "48") { out.operator_name = "Укртелеком"; out.region = "Одесса"; out.line_type = "Fixed-Line"; }
+    else if (p2 == "56") { out.operator_name = "Укртелеком"; out.region = "Днепр"; out.line_type = "Fixed-Line"; }
+    else if (p2 == "57") { out.operator_name = "Укртелеком"; out.region = "Харьков"; out.line_type = "Fixed-Line"; }
     else out.operator_name = "Оператор Украины";
     if (out.region.empty()) out.region = "Украина";
 }
@@ -428,9 +440,169 @@ std::string FormatInternationalPretty(std::string_view digits, std::string_view 
     return "+" + std::string(digits);
 }
 
+std::string NormalizeWithRegionHint(std::string digits, bool had_plus, SearchCountry hint, bool& applied_hint) {
+    applied_hint = false;
+    if (had_plus) return digits;
+
+    if (hint == SearchCountry::Auto) {
+        if (digits.size() == 11 && digits.front() == '8') {
+            digits[0] = '7';
+        } else if (digits.size() == 10 && digits.front() == '9') {
+            digits = "7" + digits;
+            applied_hint = true;
+        }
+        return digits;
+    }
+
+    switch (hint) {
+        case SearchCountry::Russia:
+        case SearchCountry::Kazakhstan:
+            if (digits.size() == 11 && digits.front() == '8') {
+                digits[0] = '7';
+            } else if (digits.size() == 10) {
+                digits = "7" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Belarus:
+            if (digits.size() == 11 && digits.rfind("80", 0) == 0) {
+                digits = "375" + digits.substr(2);
+                applied_hint = true;
+            } else if (digits.size() == 10 && digits.front() == '0') {
+                digits = "375" + digits.substr(1);
+                applied_hint = true;
+            } else if (digits.size() == 9) {
+                digits = "375" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Ukraine:
+            if (digits.size() == 10 && digits.front() == '0') {
+                digits = "380" + digits.substr(1);
+                applied_hint = true;
+            } else if (digits.size() == 9) {
+                digits = "380" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Uzbekistan:
+            if (digits.size() == 9) {
+                digits = "998" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Azerbaijan:
+            if (digits.size() == 10 && digits.front() == '0') {
+                digits = "994" + digits.substr(1);
+                applied_hint = true;
+            } else if (digits.size() == 9) {
+                digits = "994" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Armenia:
+            if (digits.size() == 9 && digits.front() == '0') {
+                digits = "374" + digits.substr(1);
+                applied_hint = true;
+            } else if (digits.size() == 8) {
+                digits = "374" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Georgia:
+            if (digits.size() == 10 && digits.front() == '0') {
+                digits = "995" + digits.substr(1);
+                applied_hint = true;
+            } else if (digits.size() == 9) {
+                digits = "995" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Kyrgyzstan:
+            if (digits.size() == 10 && digits.front() == '0') {
+                digits = "996" + digits.substr(1);
+                applied_hint = true;
+            } else if (digits.size() == 9) {
+                digits = "996" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Moldova:
+            if (digits.size() == 9 && digits.front() == '0') {
+                digits = "373" + digits.substr(1);
+                applied_hint = true;
+            } else if (digits.size() == 8) {
+                digits = "373" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Poland:
+            if (digits.size() == 9) {
+                digits = "48" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Germany:
+            if (digits.size() >= 10 && digits.size() <= 12 && digits.front() == '0') {
+                digits = "49" + digits.substr(1);
+                applied_hint = true;
+            } else if (digits.size() >= 10 && digits.size() <= 11 && digits.rfind("49", 0) != 0) {
+                digits = "49" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Turkey:
+            if (digits.size() == 11 && digits.front() == '0') {
+                digits = "90" + digits.substr(1);
+                applied_hint = true;
+            } else if (digits.size() == 10) {
+                digits = "90" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::UK:
+            if (digits.size() == 11 && digits.front() == '0') {
+                digits = "44" + digits.substr(1);
+                applied_hint = true;
+            } else if (digits.size() == 10) {
+                digits = "44" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::USA:
+            if (digits.size() == 10) {
+                digits = "1" + digits;
+                applied_hint = true;
+            }
+            break;
+        case SearchCountry::Auto:
+            break;
+    }
+    return digits;
 }
 
-PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
+SearchCountry ResolvePivotCountry(SearchCountry hint, std::string_view iso) {
+    if (hint != SearchCountry::Auto) return hint;
+    if (iso == "BY") return SearchCountry::Belarus;
+    if (iso == "UA") return SearchCountry::Ukraine;
+    if (iso == "KZ") return SearchCountry::Kazakhstan;
+    if (iso == "UZ") return SearchCountry::Uzbekistan;
+    if (iso == "AZ") return SearchCountry::Azerbaijan;
+    if (iso == "AM") return SearchCountry::Armenia;
+    if (iso == "GE") return SearchCountry::Georgia;
+    if (iso == "KG") return SearchCountry::Kyrgyzstan;
+    if (iso == "MD") return SearchCountry::Moldova;
+    if (iso == "PL") return SearchCountry::Poland;
+    if (iso == "DE") return SearchCountry::Germany;
+    if (iso == "TR") return SearchCountry::Turkey;
+    if (iso == "GB") return SearchCountry::UK;
+    if (iso == "US/CA") return SearchCountry::USA;
+    return SearchCountry::Russia;
+}
+
+}
+
+PhoneIntel AnalyzePhoneNumber(std::string_view raw_input, SearchCountry region_hint) {
     PhoneIntel out;
     out.raw_input = utils::Trim(raw_input);
     std::string digits = utils::DigitsOnly(out.raw_input);
@@ -441,16 +613,8 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
     }
 
     const bool had_plus = (!out.raw_input.empty() && out.raw_input.front() == '+');
-
-    bool assumed_ru_10 = false;
-    if (!had_plus) {
-        if (digits.size() == 11 && digits.front() == '8') {
-            digits[0] = '7';
-        } else if (digits.size() == 10 && digits.front() == '9') {
-            digits = "7" + digits;
-            assumed_ru_10 = true;
-        }
-    }
+    bool applied_hint = false;
+    digits = NormalizeWithRegionHint(std::move(digits), had_plus, region_hint, applied_hint);
 
     out.normalized_e164 = "+" + digits;
     out.is_possible = (digits.size() >= 8 && digits.size() <= 15);
@@ -521,9 +685,9 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
             if (out.line_type == "Mobile" || out.line_type == "Mobile / MVNO") {
                 out.notes = "Оператор определен по первичной емкости DEF. Учитывайте возможный перенос номера (MNP).";
             }
-            if (assumed_ru_10) {
+            if (applied_hint) {
                 out.notes += (out.notes.empty() ? "" : " ") +
-                             std::string("Введен 10-значный номер без кода: автоматически применен префикс +7.");
+                             std::string("Применен выбранный региональный префикс.");
             }
         }
     } else if (matched && std::string_view(matched->code) == "375" && digits.size() >= 5) {
@@ -556,14 +720,33 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
         dork += "+OR+" + utils::UrlEncode("\"" + out.national_format + "\"");
     }
 
+    const SearchCountry pivot_country = ResolvePivotCountry(region_hint, out.country_iso);
+    const std::string gl = utils::SearchCountryGoogleGl(pivot_country);
+    const std::string gl_param = gl.empty() ? "" : ("&gl=" + gl);
+    const std::string ya_dom = utils::SearchCountryYandexDomain(pivot_country);
+
     out.osint_links.emplace_back("Telegram (t.me/+...)", "https://t.me/+" + digits);
     out.osint_links.emplace_back("WhatsApp (wa.me/...)", "https://wa.me/" + digits);
     out.osint_links.emplace_back("Viber (chat link)", "https://vb.me/" + digits);
-    out.osint_links.emplace_back("Google Dork", "https://www.google.com/search?q=" + dork);
-    out.osint_links.emplace_back("Yandex Search", "https://yandex.ru/search/?text=" + dork);
+    out.osint_links.emplace_back("Google Dork", "https://www.google.com/search?q=" + dork + gl_param);
+    out.osint_links.emplace_back("Yandex (" + ya_dom + ")", "https://" + ya_dom + "/search/?text=" + dork);
     out.osint_links.emplace_back("DuckDuckGo Search", "https://duckduckgo.com/?q=" + dork);
-    out.osint_links.emplace_back("Bing Search", "https://www.bing.com/search?q=" + dork);
-    out.osint_links.emplace_back("Avito / Classifieds Dork", "https://www.google.com/search?q=site:avito.ru+OR+site:youla.ru+" + dork);
+
+    if (pivot_country == SearchCountry::Belarus) {
+        out.osint_links.emplace_back("Kufar / Onliner (BY)", "https://www.google.com/search?gl=by&q=(site:kufar.by+OR+site:onliner.by+OR+site:av.by)+(" + dork + ")");
+    } else if (pivot_country == SearchCountry::Ukraine) {
+        out.osint_links.emplace_back("OLX / Prom (UA)", "https://www.google.com/search?gl=ua&q=(site:olx.ua+OR+site:prom.ua)+(" + dork + ")");
+    } else if (pivot_country == SearchCountry::Kazakhstan) {
+        out.osint_links.emplace_back("OLX / Kolesa (KZ)", "https://www.google.com/search?gl=kz&q=(site:olx.kz+OR+site:kolesa.kz+OR+site:krisha.kz)+(" + dork + ")");
+    } else if (pivot_country == SearchCountry::Uzbekistan) {
+        out.osint_links.emplace_back("OLX (UZ)", "https://www.google.com/search?gl=uz&q=site:olx.uz+(" + dork + ")");
+    } else if (pivot_country == SearchCountry::Poland) {
+        out.osint_links.emplace_back("OLX / Allegro (PL)", "https://www.google.com/search?gl=pl&q=(site:olx.pl+OR+site:allegro.pl)+(" + dork + ")");
+    } else if (pivot_country == SearchCountry::Germany) {
+        out.osint_links.emplace_back("Kleinanzeigen (DE)", "https://www.google.com/search?gl=de&q=site:kleinanzeigen.de+(" + dork + ")");
+    } else {
+        out.osint_links.emplace_back("Avito / Youla (RU)", "https://www.google.com/search?gl=ru&q=(site:avito.ru+OR+site:youla.ru)+(" + dork + ")");
+    }
 
     return out;
 }

@@ -8,6 +8,9 @@
 #include "modules/telegram_osint.hpp"
 #include "modules/username_osint.hpp"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -70,6 +73,61 @@ void TestPhoneOsint() {
     auto by = phone::AnalyzePhoneNumber("+375 29 123 45 67");
     assert(by.valid_format);
     assert(by.country_iso == "BY");
+
+    auto by_local = phone::AnalyzePhoneNumber("29 123-45-67", SearchCountry::Belarus);
+    assert(by_local.valid_format);
+    assert(by_local.normalized_e164 == "+375291234567");
+    assert(by_local.country_iso == "BY");
+    bool has_kufar = false;
+    for (const auto& l : by_local.osint_links) {
+        if (l.second.find("kufar.by") != std::string::npos) has_kufar = true;
+    }
+    assert(has_kufar);
+
+    auto by_80 = phone::AnalyzePhoneNumber("80291234567", SearchCountry::Belarus);
+    assert(by_80.valid_format);
+    assert(by_80.normalized_e164 == "+375291234567");
+    assert(by_80.country_iso == "BY");
+    assert(by_80.operator_name == "МТС / A1 (velcom)");
+
+    auto by_minsk = phone::AnalyzePhoneNumber("17 200-00-00", SearchCountry::Belarus);
+    assert(by_minsk.valid_format);
+    assert(by_minsk.normalized_e164 == "+375172000000");
+    assert(by_minsk.country_iso == "BY");
+    assert(by_minsk.line_type == "Fixed-Line");
+    assert(by_minsk.region == "Минск и Минская обл.");
+
+    auto ua_local = phone::AnalyzePhoneNumber("067 123-45-67", SearchCountry::Ukraine);
+    assert(ua_local.valid_format);
+    assert(ua_local.normalized_e164 == "+380671234567");
+    assert(ua_local.country_iso == "UA");
+    assert(ua_local.operator_name == "Kyivstar");
+    bool has_olx_ua = false;
+    for (const auto& l : ua_local.osint_links) {
+        if (l.second.find("olx.ua") != std::string::npos) has_olx_ua = true;
+    }
+    assert(has_olx_ua);
+
+    auto kz_local = phone::AnalyzePhoneNumber("701 123-45-67", SearchCountry::Kazakhstan);
+    assert(kz_local.valid_format);
+    assert(kz_local.normalized_e164 == "+77011234567");
+    assert(kz_local.country_iso == "KZ");
+    assert(kz_local.operator_name == "Kcell / Activ");
+    bool has_olx_kz = false;
+    for (const auto& l : kz_local.osint_links) {
+        if (l.second.find("olx.kz") != std::string::npos) has_olx_kz = true;
+    }
+    assert(has_olx_kz);
+
+    auto de_local = phone::AnalyzePhoneNumber("0151 12345678", SearchCountry::Germany);
+    assert(de_local.valid_format);
+    assert(de_local.normalized_e164 == "+4915112345678");
+    assert(de_local.country_iso == "DE");
+    bool has_klein = false;
+    for (const auto& l : de_local.osint_links) {
+        if (l.second.find("kleinanzeigen.de") != std::string::npos) has_klein = true;
+    }
+    assert(has_klein);
 
     auto us = phone::AnalyzePhoneNumber("+1 202 555 0144");
     assert(us.valid_format);
@@ -219,6 +277,20 @@ void TestTelegramOsint() {
     assert(tg.extracted_mentions.size() == 1 && tg.extracted_mentions[0] == "@backup_mgr");
     assert(tg.recent_posts.size() == 1);
     assert(!tg.osint_links.empty());
+
+    auto tg_by = telegram::ParseTelegramHtml("test_chan", prof_html, chan_html, SearchCountry::Belarus);
+    bool tg_has_by_site = false;
+    bool tg_has_yandex_by = false;
+    bool tg_has_375_dork = false;
+    for (const auto& l : tg_by.osint_links) {
+        if (l.second.find("kufar.by") != std::string::npos) tg_has_by_site = true;
+        if (l.second.find("yandex.by") != std::string::npos) tg_has_yandex_by = true;
+        if (l.second.find("8029") != std::string::npos) tg_has_375_dork = true;
+    }
+    assert(tg_has_by_site);
+    assert(tg_has_yandex_by);
+    assert(tg_has_375_dork);
+
     std::cout << "[PASS] TestTelegramOsint\n";
 }
 

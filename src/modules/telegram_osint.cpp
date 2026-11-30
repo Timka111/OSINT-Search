@@ -204,7 +204,8 @@ std::string NormalizeTelegramUsername(std::string_view raw_input) {
 TelegramIntel ParseTelegramHtml(
     std::string_view username,
     std::string_view profile_html,
-    std::string_view channel_html) {
+    std::string_view channel_html,
+    SearchCountry country) {
     TelegramIntel out;
     out.username = std::string(username);
     out.profile_url = "https://t.me/" + out.username;
@@ -271,13 +272,34 @@ TelegramIntel ParseTelegramHtml(
 
     const std::string q_at = utils::UrlEncode("\"@" + out.username + "\"");
     const std::string q_tme = utils::UrlEncode("\"t.me/" + out.username + "\"");
-    const std::string q_phone = utils::UrlEncode("(\"+7\" OR \"89\" OR \"whatsapp\" OR \"viber\" OR \"тел\" OR \"phone\")");
 
-    out.osint_links.emplace_back("Google: @username + Телефон", "https://www.google.com/search?q=" + q_at + "+" + q_phone);
-    out.osint_links.emplace_back("Google: t.me/username + Телефон", "https://www.google.com/search?q=" + q_tme + "+" + q_phone);
-    out.osint_links.emplace_back("Yandex: @username + Телефон", "https://yandex.ru/search/?text=" + q_at + "+" + q_phone);
+    std::string phone_mask = "(\"+7\" OR \"89\" OR \"whatsapp\" OR \"viber\" OR \"тел\" OR \"phone\")";
+    std::string sites_mask = "(site:avito.ru OR site:hh.ru OR site:habr.com OR site:vk.com)";
+    if (country == SearchCountry::Belarus) {
+        phone_mask = "(\"+375\" OR \"8029\" OR \"8033\" OR \"8044\" OR \"viber\" OR \"тел\")";
+        sites_mask = "(site:kufar.by OR site:onliner.by OR site:rabota.by OR site:vk.com)";
+    } else if (country == SearchCountry::Ukraine) {
+        phone_mask = "(\"+380\" OR \"067\" OR \"050\" OR \"093\" OR \"viber\" OR \"тел\")";
+        sites_mask = "(site:olx.ua OR site:work.ua OR site:rabota.ua OR site:prom.ua)";
+    } else if (country == SearchCountry::Kazakhstan) {
+        phone_mask = "(\"+77\" OR \"8701\" OR \"8707\" OR \"whatsapp\" OR \"тел\")";
+        sites_mask = "(site:olx.kz OR site:kolesa.kz OR site:hh.kz)";
+    } else if (country == SearchCountry::Uzbekistan) {
+        phone_mask = "(\"+998\" OR \"90\" OR \"99\" OR \"telegram\" OR \"тел\")";
+        sites_mask = "(site:olx.uz OR site:hh.uz)";
+    }
+
+    const std::string q_phone = utils::UrlEncode(phone_mask);
+    const std::string q_sites = utils::UrlEncode(sites_mask);
+    const std::string gl = utils::SearchCountryGoogleGl(country);
+    const std::string gl_param = gl.empty() ? "" : ("&gl=" + gl);
+    const std::string ya_dom = utils::SearchCountryYandexDomain(country);
+
+    out.osint_links.emplace_back("Google: @username + Телефон", "https://www.google.com/search?q=" + q_at + "+" + q_phone + gl_param);
+    out.osint_links.emplace_back("Google: t.me/username + Телефон", "https://www.google.com/search?q=" + q_tme + "+" + q_phone + gl_param);
+    out.osint_links.emplace_back("Yandex (" + ya_dom + "): @ + Тел", "https://" + ya_dom + "/search/?text=" + q_at + "+" + q_phone);
     out.osint_links.emplace_back("DuckDuckGo: @username + Phone", "https://duckduckgo.com/?q=" + q_at + "+phone+OR+whatsapp");
-    out.osint_links.emplace_back("Google: Объявления/Резюме", "https://www.google.com/search?q=(" + q_at + "+OR+" + q_tme + ")+(site:avito.ru+OR+site:hh.ru+OR+site:habr.com+OR+site:vk.com)");
+    out.osint_links.emplace_back("Google: Объявления/Резюме", "https://www.google.com/search?q=(" + q_at + "+OR+" + q_tme + ")+" + q_sites + gl_param);
     out.osint_links.emplace_back("Открыть t.me/" + out.username, out.profile_url);
     out.osint_links.emplace_back("TGStat", "https://tgstat.ru/channel/@" + out.username);
 
@@ -311,7 +333,7 @@ TelegramIntel AnalyzeTelegramProfile(
         }
     }
 
-    return ParseTelegramHtml(user, prof_resp.body, chan_body);
+    return ParseTelegramHtml(user, prof_resp.body, chan_body, settings.country);
 }
 
 }
