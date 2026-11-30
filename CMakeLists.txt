@@ -5,7 +5,6 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Dear ImGui static library
 set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
 add_library(imgui_dx11 STATIC
     "${IMGUI_DIR}/imgui.cpp"
@@ -20,7 +19,6 @@ target_include_directories(imgui_dx11 PUBLIC
     "${IMGUI_DIR}/backends"
 )
 
-# Core OSINT library (reused by both GUI app and unit tests)
 add_library(osint_core STATIC
     src/core/crypto_utils.cpp
     src/core/http_client.cpp
@@ -29,6 +27,7 @@ add_library(osint_core STATIC
     src/modules/username_osint.cpp
     src/modules/email_osint.cpp
     src/modules/domain_ip_osint.cpp
+    src/modules/image_osint.cpp
 )
 target_include_directories(osint_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -41,13 +40,14 @@ target_link_libraries(osint_core PUBLIC
     bcrypt
     comdlg32
     shell32
+    gdiplus
+    ole32
 )
 
 if (MINGW)
     target_compile_options(osint_core PRIVATE -Wall -Wextra)
 endif()
 
-# Compile Windows resource file using relative paths in build dir (avoids MinGW windres issues on non-ASCII/space paths)
 set(APP_RC_OBJ "")
 if (MINGW)
     find_program(WINDRES_EXE windres)
@@ -59,12 +59,11 @@ if (MINGW)
             COMMAND "${WINDRES_EXE}" res_tmp/app.rc -I res_tmp -O coff -o app_rc.o
             WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/app.rc" "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.ico" "${CMAKE_CURRENT_SOURCE_DIR}/assets/app.manifest"
-            COMMENT "Compiling Windows resources (icon + DPI/UTF-8 manifest)"
+            COMMENT "Compiling Windows resources"
         )
     endif()
 endif()
 
-# GUI Application
 add_executable(OSINT-Search WIN32
     src/main.cpp
     src/ui/cyber_theme.cpp
@@ -101,7 +100,6 @@ elseif (MSVC)
     target_compile_options(OSINT-Search PRIVATE /utf-8 /W4)
 endif()
 
-# Unit & Integration Tests
 enable_testing()
 add_executable(osint_tests tests/unit_tests.cpp)
 target_link_libraries(osint_tests PRIVATE osint_core)

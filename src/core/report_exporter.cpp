@@ -32,7 +32,7 @@ std::string HtmlEscape(std::string_view s) {
     return out;
 }
 
-} // namespace
+}
 
 std::string RenderJson(const ScanSession& session) {
     nlohmann::json root;
@@ -97,10 +97,13 @@ std::string RenderJson(const ScanSession& session) {
             {"mx_records", e.mx_records},
             {"spf_record", e.spf_record},
             {"dmarc_record", e.dmarc_record},
+            {"dkim_selectors", e.dkim_selectors},
             {"gravatar_found", e.gravatar_found},
             {"gravatar_url", e.gravatar_url},
             {"gravatar_name", e.gravatar_name},
             {"gravatar_bio", e.gravatar_bio},
+            {"stealer_intel_found", e.stealer_intel_found},
+            {"stealer_intel_summary", e.stealer_intel_summary},
             {"github_accounts", e.github_accounts}
         };
     }
@@ -118,6 +121,7 @@ std::string RenderJson(const ScanSession& session) {
             {"mx", n.mx_records},
             {"ns", n.ns_records},
             {"txt", n.txt_records},
+            {"subdomains", n.subdomains},
             {"geo", {
                 {"ok", n.geo_ok},
                 {"ip", n.geo_ip},
@@ -136,10 +140,48 @@ std::string RenderJson(const ScanSession& session) {
                 {"creation_date", n.creation_date},
                 {"expiry_date", n.expiry_date}
             }},
+            {"rdap", {
+                {"name", n.rdap_name},
+                {"handle", n.rdap_handle},
+                {"country", n.rdap_country}
+            }},
             {"http_status", n.http_status},
             {"http_server", n.http_server},
             {"page_title", n.page_title},
             {"security_headers", jsec}
+        };
+    }
+
+    if (session.has_image) {
+        const auto& im = session.image;
+        nlohmann::json jmatches = nlohmann::json::array();
+        for (const auto& m : im.local_matches) {
+            jmatches.push_back({
+                {"file", m.file_path},
+                {"x", m.match_x},
+                {"y", m.match_y},
+                {"w", m.match_w},
+                {"h", m.match_h},
+                {"similarity_pct", m.similarity_pct}
+            });
+        }
+        root["image_intel"] = {
+            {"file_path", im.file_path},
+            {"width", im.width},
+            {"height", im.height},
+            {"is_cropped", im.is_cropped_region},
+            {"md5", im.md5_hash},
+            {"sha256", im.sha256_hash},
+            {"dhash", im.dhash_hex},
+            {"camera_make", im.camera_make},
+            {"camera_model", im.camera_model},
+            {"software", im.software},
+            {"date_taken", im.date_taken},
+            {"has_gps", im.has_gps},
+            {"gps_lat", im.gps_lat},
+            {"gps_lon", im.gps_lon},
+            {"uploaded_url", im.uploaded_url},
+            {"local_matches", jmatches}
         };
     }
 
@@ -195,6 +237,9 @@ std::string RenderMarkdown(const ScanSession& session) {
         os << "- **SHA256:** `" << e.sha256_hash << "`\n";
         os << "- **SPF:** `" << (e.spf_record.empty() ? "None" : e.spf_record) << "`\n";
         os << "- **DMARC:** `" << (e.dmarc_record.empty() ? "None" : e.dmarc_record) << "`\n";
+        if (e.stealer_intel_checked) {
+            os << "- **Cavalier Intel:** " << e.stealer_intel_summary << "\n";
+        }
         if (e.gravatar_found) {
             os << "- **Gravatar:** [" << e.gravatar_name << "](" << e.gravatar_url << ") — " << e.gravatar_bio << "\n";
         }
@@ -211,8 +256,31 @@ std::string RenderMarkdown(const ScanSession& session) {
         if (!n.registrar.empty()) os << "- **Registrar / Org:** " << n.registrar << "\n";
         if (!n.creation_date.empty()) os << "- **Created:** " << n.creation_date << "\n";
         if (!n.expiry_date.empty()) os << "- **Expires:** " << n.expiry_date << "\n";
+        if (!n.subdomains.empty()) {
+            os << "- **Subdomains (CT logs):** " << n.subdomains.size() << "\n";
+        }
         if (!n.whois_raw.empty()) {
             os << "\n### Raw WHOIS\n```text\n" << n.whois_raw << "\n```\n";
+        }
+    }
+
+    if (session.has_image) {
+        const auto& im = session.image;
+        os << "## Photo & Image Forensics\n\n";
+        os << "- **File:** `" << im.file_path << "` (" << im.width << "x" << im.height << ")\n";
+        os << "- **MD5:** `" << im.md5_hash << "`\n";
+        os << "- **dHash:** `" << im.dhash_hex << "`\n";
+        if (!im.camera_make.empty() || !im.camera_model.empty()) {
+            os << "- **Camera:** " << im.camera_make << " " << im.camera_model << "\n";
+        }
+        if (im.has_gps) {
+            os << "- **GPS:** " << im.gps_lat << ", " << im.gps_lon << "\n";
+        }
+        if (!im.uploaded_url.empty()) {
+            os << "- **Reverse Search Source:** " << im.uploaded_url << "\n";
+        }
+        for (const auto& [lbl, url] : im.reverse_links) {
+            os << "- [" << lbl << "](" << url << ")\n";
         }
     }
 
@@ -295,6 +363,9 @@ std::string RenderHtml(const ScanSession& session) {
         os << "<tr><th>SHA256</th><td>" << HtmlEscape(e.sha256_hash) << "</td></tr>";
         os << "<tr><th>SPF</th><td>" << HtmlEscape(e.spf_record.empty() ? "None" : e.spf_record) << "</td></tr>";
         os << "<tr><th>DMARC</th><td>" << HtmlEscape(e.dmarc_record.empty() ? "None" : e.dmarc_record) << "</td></tr>";
+        if (e.stealer_intel_checked) {
+            os << "<tr><th>Cavalier Intel</th><td>" << HtmlEscape(e.stealer_intel_summary) << "</td></tr>";
+        }
         if (e.gravatar_found) {
             os << "<tr><th>Gravatar</th><td><a href=\"" << HtmlEscape(e.gravatar_url) << "\">"
                << HtmlEscape(e.gravatar_name) << "</a> — " << HtmlEscape(e.gravatar_bio) << "</td></tr>";
@@ -317,6 +388,23 @@ std::string RenderHtml(const ScanSession& session) {
             os << "<pre>" << HtmlEscape(n.whois_raw) << "</pre>";
         }
         os << "</div>\n";
+    }
+
+    if (session.has_image) {
+        const auto& im = session.image;
+        os << "<div class=\"card\"><h2>PHOTO / IMAGE FORENSICS</h2><table>";
+        os << "<tr><th>File</th><td>" << HtmlEscape(im.file_path) << "</td></tr>";
+        os << "<tr><th>Dimensions</th><td>" << im.width << " x " << im.height << "</td></tr>";
+        os << "<tr><th>MD5</th><td>" << HtmlEscape(im.md5_hash) << "</td></tr>";
+        os << "<tr><th>dHash</th><td>" << HtmlEscape(im.dhash_hex) << "</td></tr>";
+        if (im.has_gps) {
+            os << "<tr><th>GPS</th><td>" << im.gps_lat << ", " << im.gps_lon << "</td></tr>";
+        }
+        os << "</table><p>";
+        for (const auto& [label, url] : im.reverse_links) {
+            os << "<a href=\"" << HtmlEscape(url) << "\" target=\"_blank\">[" << HtmlEscape(label) << "]</a> &nbsp; ";
+        }
+        os << "</p></div>\n";
     }
 
     os << "</div></body></html>\n";
@@ -389,4 +477,4 @@ std::string PromptAndExportReport(HWND owner, const ScanSession& session, std::s
     return utils::WideToUtf8(out_path.wstring());
 }
 
-} // namespace osint::report
+}

@@ -12,7 +12,8 @@ enum class TargetKind {
     Phone,
     Username,
     Email,
-    DomainOrIp
+    DomainOrIp,
+    Image
 };
 
 enum class MatchStatus {
@@ -56,7 +57,7 @@ struct PlatformSpec {
     std::string category;
     std::string profile_url_template;
     std::string api_url_template;
-    std::string json_kind; // "", "github", "bluesky", "chess", "lichess", "keybase", "gravatar", "huggingface", "codeforces", "pypi", "npm", "reddit"
+    std::string json_kind;
     std::vector<std::string> not_found_markers;
     std::vector<std::string> found_markers;
     bool enabled = true;
@@ -92,12 +93,17 @@ struct EmailIntel {
     std::vector<std::string> mx_records;
     std::string spf_record;
     std::string dmarc_record;
+    std::vector<std::string> dkim_selectors;
 
     bool gravatar_found = false;
     std::string gravatar_url;
     std::string gravatar_name;
     std::string gravatar_bio;
     std::string gravatar_location;
+
+    bool stealer_intel_checked = false;
+    bool stealer_intel_found = false;
+    std::string stealer_intel_summary;
 
     std::vector<std::string> github_accounts;
     std::vector<std::pair<std::string, std::string>> osint_links;
@@ -113,8 +119,8 @@ struct NetworkIntel {
     std::vector<std::string> mx_records;
     std::vector<std::string> ns_records;
     std::vector<std::string> txt_records;
+    std::vector<std::string> subdomains;
 
-    // GeoIP & ASN
     bool geo_ok = false;
     std::string geo_ip;
     std::string country;
@@ -132,18 +138,64 @@ struct NetworkIntel {
     bool is_hosting = false;
     bool is_mobile = false;
 
-    // WHOIS
     std::string whois_server;
     std::string registrar;
     std::string creation_date;
     std::string expiry_date;
     std::string whois_raw;
 
-    // HTTP audit
+    std::string rdap_name;
+    std::string rdap_handle;
+    std::string rdap_country;
+
     int http_status = 0;
     std::string http_server;
     std::string page_title;
+    bool has_robots_txt = false;
+    bool has_security_txt = false;
     std::vector<std::pair<std::string, std::string>> security_headers;
+};
+
+struct FragmentMatch {
+    std::string file_path;
+    std::string file_name;
+    int match_x = 0;
+    int match_y = 0;
+    int match_w = 0;
+    int match_h = 0;
+    double similarity_pct = 0.0;
+};
+
+struct ImageIntel {
+    std::string file_path;
+    std::string file_name;
+    int width = 0;
+    int height = 0;
+    size_t file_size_bytes = 0;
+    bool is_cropped_region = false;
+    int crop_x = 0;
+    int crop_y = 0;
+    int crop_w = 0;
+    int crop_h = 0;
+
+    std::string md5_hash;
+    std::string sha256_hash;
+    std::string dhash_hex;
+
+    std::string camera_make;
+    std::string camera_model;
+    std::string software;
+    std::string date_taken;
+    std::string description;
+    bool has_gps = false;
+    double gps_lat = 0.0;
+    double gps_lon = 0.0;
+    std::vector<std::pair<std::string, std::string>> extra_metadata;
+
+    std::string uploaded_url;
+    std::string upload_error;
+    std::vector<std::pair<std::string, std::string>> reverse_links;
+    std::vector<FragmentMatch> local_matches;
 };
 
 struct LogEntry {
@@ -170,19 +222,23 @@ struct ScanSession {
 
     bool has_network = false;
     NetworkIntel network;
+
+    bool has_image = false;
+    ImageIntel image;
 };
 
 struct AppSettings {
-    int threads = 10;
+    int threads = 12;
     int timeout_ms = 6500;
     bool enable_matrix_bg = true;
     bool enable_scanlines = true;
     bool enable_online_geo = true;
     bool enable_whois = true;
+    bool enable_crt_sh = true;
     bool show_only_hits = false;
     std::string user_agent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 };
 
-} // namespace osint
+}

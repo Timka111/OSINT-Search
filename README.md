@@ -1,43 +1,47 @@
 # OSINT-Search // Cyber Recon Suite v2.0
 
-Учебный модульный проект на **C++20** с оконным интерфейсом в киберпанк/хакерской стилистике (**Dear ImGui + DirectX 11**) для пассивной разведки по открытым источникам (OSINT).
-
-> **Дисклеймер:** инструмент предназначен исключительно для учебных целей, анализа публичных профилей и собственных тестовых данных. Не выполняет обход авторизаций, капч и не обращается к закрытым базам.
+Учебный проект на **C++20** с оконным интерфейсом (**Dear ImGui + DirectX 11**) для комплексного поиска информации по открытым источникам.
 
 ---
 
 ## Возможности
 
-1. **`01 // FULL RECON`** — единая строка поиска с автоматическим определением типа цели (`Phone`, `Username`, `Email`, `Domain/IP`) и быстрыми пресетами.
-2. **`02 // PHONE INTEL`** — локальный движок разбора номеров:
+1. **`01 // FULL RECON`** — единая строка поиска с автоопределением типа цели (`Phone`, `Username`, `Email`, `Domain/IP`, `Image`) и одновременным выполнением нескольких параллельных задач без блокировки интерфейса.
+2. **`02 // PHONE INTEL`** — разбор номеров:
    - нормализация в E.164, международный и национальный формат;
-   - определение страны (90+ кодов), часового пояса, типа линии (`Mobile` / `Fixed-Line` / `Toll-Free`);
-   - детальная база операторов и регионов РФ (МТС, МегаФон, Билайн, t2/Tele2, Yota, Т-Мобайл, СберМобайл и городские коды ABC) и СНГ (KZ, BY, UA, UZ);
-   - генерация быстрых OSINT-переходов (Telegram, WhatsApp, Viber, Google Dork, Yandex, DuckDuckGo).
-3. **`03 // USER HUNTER`** — многопоточный поиск никнейма по **35+ открытым площадкам** и публичным JSON API (GitHub, GitLab, Codeberg, Telegram, VK, Habr, Bluesky, Mastodon, HackerNews, Chess.com, Lichess, Codeforces, HuggingFace, Steam, Keybase, Gravatar и др.) с извлечением метаданных профилей (`OpenGraph`, bio, статистика).
-4. **`04 // EMAIL & HASH`** — проверка синтаксиса, одноразовых доменов, DNS-записей `MX / SPF / DMARC` через Windows `DnsQuery_W`, расчет `MD5 / SHA256`, поиск профиля Gravatar и публичных совпадений GitHub.
-5. **`05 // NET / WHOIS`** — DNS (`A`, `AAAA`, `MX`, `NS`, `TXT`), GeoIP/ASN, нативный TCP WHOIS-клиент (порт 43 с автоматическим переходом по `refer`) и аудит HTTP Security-заголовков (`HSTS`, `CSP`, `X-Frame-Options`).
-6. **`06 // LINK GRAPH`** — интерактивный граф связей найденных объектов с масштабированием, перетаскиванием и переходом по ссылкам.
-7. **Экспорт отчетов** — сохранение досье в **HTML** (в темной кибер-теме), **JSON** и **Markdown**.
+   - 120+ международных кодов стран, полная сетка DEF (900–999) и 65+ городских кодов ABC РФ, а также операторы СНГ (KZ, BY, UA, UZ, AZ, AM, GE, KG);
+   - прямые переходы в Telegram, WhatsApp, Viber и поисковые запросы.
+3. **`03 // USER HUNTER`** — многопоточный поиск никнейма по **70+ открытым площадкам и JSON API** (GitHub, GitLab, Codeberg, Gitea, Dev.to, HackerNews, HuggingFace, DockerHub, Crates.io, RubyGems, npm, StackOverflow, Codeforces, Telegram, VK, OK.ru, Habr, Bluesky, Mastodon, Reddit, Steam, Chess.com, Lichess, Modrinth, Roblox, Mixcloud, Discogs, Duolingo и др.) с извлечением метаданных профилей.
+4. **`04 // EMAIL & HASH`** — проверка синтаксиса, 60+ одноразовых доменов, DNS-записи `MX / SPF / DMARC / DKIM`, расчет `MD5 / SHA256`, профиль Gravatar, поиск публичных аккаунтов GitHub и проверка по Cavalier API.
+5. **`05 // NET / WHOIS`** — DNS (`A`, `AAAA`, `MX`, `NS`, `TXT`), GeoIP/ASN (`ip-api.com` + `ipwho.is`), нативный TCP WHOIS-клиент (порт 43), RDAP JSON, поиск поддоменов в Certificate Transparency (`crt.sh`) и аудит HTTP Security-заголовков.
+6. **`06 // PHOTO / CROP`** — анализ изображений и поиск по части фото:
+   - загрузка `PNG/JPG/BMP/GIF/TIFF` с выделением произвольной области мышью;
+   - извлечение EXIF (камера, ПО, дата, GPS-координаты с ссылками на карты), PNG-тегов и расчет `MD5 / SHA256 / dHash`;
+   - обратный поиск по полному фото или выделенному фрагменту через Yandex Images, Google Lens, Bing Visual Search, TinEye и SauceNAO;
+   - локальный поиск выделенного фрагмента на изображениях в выбранной папке (multi-scale ZNCC).
+7. **`07 // LINK GRAPH` & Экспорт** — интерактивный граф связей и экспорт отчетов в **HTML**, **JSON** и **Markdown**.
 
 ---
 
-## Портативный запуск (без установки зависимостей)
+## Портативный запуск
 
-Готовый автономный исполняемый файл находится в:
+Готовый автономный исполняемый файл:
 - `release/OSINT-Search.exe`
 
-Бинарник скомпилирован со статической линковкой C++/MinGW runtime (`-static -static-libgcc -static-libstdc++`) и использует только встроенные системные библиотеки Windows 10/11 (`WinHTTP`, `DnsAPI`, `WinSock2`, `BCrypt`, `DirectX 11`, `DWM`). Его можно скопировать на любой другой ПК под Windows 10/11 и запускать напрямую.
+Бинарник скомпилирован со статической линковкой C++/MinGW runtime (`-static -static-libgcc -static-libstdc++ -s`) и использует только встроенные системные компоненты Windows 10/11.
 
 ---
 
-## Сборка из исходников (Windows, CMake + MinGW GCC / MSVC)
+## Сборка из исходников
 
 ```powershell
-cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
+.\build.bat
+```
+
+Или вручную через CMake + Ninja:
+
+```powershell
+cmake -S . -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="C:/gcc/bin/g++.exe"
 cmake --build build -j 8
 ctest --test-dir build --output-on-failure
 ```
-
-Собранный исполняемый файл появится в `build/OSINT-Search.exe`.
-При наличии файла `config/platforms.json` рядом с `.exe` приложение автоматически подгрузит пользовательские переопределения и дополнительные площадки.

@@ -1,11 +1,13 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "modules/image_osint.hpp"
 
 #include <imgui.h>
 
 #include <atomic>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -13,6 +15,8 @@
 
 struct HWND__;
 using HWND = HWND__*;
+struct ID3D11Device;
+struct ID3D11ShaderResourceView;
 
 namespace osint::ui {
 
@@ -22,6 +26,7 @@ enum class NavTab {
     UserHunter,
     EmailIntel,
     NetWhois,
+    PhotoIntel,
     LinkGraph,
     HistoryConfig
 };
@@ -42,22 +47,48 @@ struct GraphEdge {
     ImVec4 color{0, 0.9f, 1.0f, 0.4f};
 };
 
+struct ScanTask {
+    int id = 0;
+    std::string target;
+    TargetKind kind = TargetKind::Auto;
+    std::atomic<bool> running{true};
+    std::atomic<bool> cancel{false};
+    std::atomic<size_t> done{0};
+    std::atomic<size_t> total{0};
+    std::atomic<bool> recorded_in_history{false};
+
+    std::mutex mtx;
+    std::string phase;
+    ScanSession session;
+    std::thread worker;
+};
+
 class AppGui {
 public:
-    AppGui(HWND hwnd, float ui_scale, ImFont* ui_font, ImFont* mono_font, ImFont* mono_big_font);
+    AppGui(HWND hwnd, ID3D11Device* d3d_device, float ui_scale, ImFont* ui_font, ImFont* mono_font, ImFont* mono_big_font);
     ~AppGui();
 
     void RenderFrame(float time_sec, float display_w, float display_h);
 
 private:
     void StartScan(TargetKind forced_kind, const std::string& raw_target);
-    void AbortScan();
-    void JoinWorker();
+    void StartImageScan(bool upload_reverse_search, const std::string& local_folder);
+    void AbortTask(int task_id);
+    void AbortAllTasks();
+    void ReapFinishedTasks();
     void PushLog(LogLevel level, const std::string& module, const std::string& msg);
+
+    bool LoadPreviewImage(const std::string& utf8_path);
+    void ReleasePreviewTexture();
+
+    ScanSession SnapshotDisplayedSession();
+    size_t CountRunningTasks() const;
+    std::shared_ptr<ScanTask> FindActiveTask();
 
     void RebuildLinkGraph(const ScanSession& s);
 
     void RenderTopHud(float time_sec);
+    void RenderTaskStrip();
     void RenderSidebar();
     void RenderActiveWorkspace(float time_sec);
     void RenderBottomConsole();
@@ -67,6 +98,7 @@ private:
     void RenderTabUserHunter(const ScanSession& s, bool scanning);
     void RenderTabEmail(const ScanSession& s);
     void RenderTabNetWhois(const ScanSession& s);
+    void RenderTabPhoto(const ScanSession& s, bool scanning);
     void RenderTabLinkGraph(const ScanSession& s, float time_sec);
     void RenderTabHistoryConfig();
 
@@ -74,6 +106,7 @@ private:
     void RenderPivotLinks(const std::vector<std::pair<std::string, std::string>>& links);
 
     HWND hwnd_ = nullptr;
+    ID3D11Device* d3d_device_ = nullptr;
     float ui_scale_ = 1.0f;
     ImFont* ui_font_ = nullptr;
     ImFont* mono_font_ = nullptr;
@@ -82,6 +115,8 @@ private:
     NavTab active_tab_ = NavTab::FullRecon;
     char input_buf_[512]{};
     char user_filter_buf_[128]{};
+    char local_folder_buf_[512]{};
+    bool reverse_upload_enabled_ = true;
     int selected_category_idx_ = 0;
     int selected_hit_idx_ = -1;
     bool show_console_ = true;
@@ -89,7 +124,13 @@ private:
     std::string status_toast_;
     float toast_timer_ = 0.0f;
 
-    // Graph pan/zoom state
+    image::LoadedImage loaded_image_;
+    ID3D11ShaderResourceView* image_srv_ = nullptr;
+    image::CropRectNorm crop_rect_{0.0f, 0.0f, 1.0f, 1.0f};
+    bool dragging_crop_ = false;
+    ImVec2 drag_start_norm_{0.0f, 0.0f};
+    std::string image_load_error_;
+
     ImVec2 graph_pan_{0.0f, 0.0f};
     float graph_zoom_ = 1.0f;
     std::vector<GraphNode> graph_nodes_;
@@ -99,19 +140,15 @@ private:
     AppSettings settings_;
     std::vector<PlatformSpec> platforms_;
 
-    // Background worker synchronization
-    std::mutex data_mutex_;
-    std::thread worker_;
-    std::atomic<bool> scanning_{false};
-    std::atomic<bool> cancel_flag_{false};
-    std::atomic<size_t> progress_done_{0};
-    std::atomic<size_t> progress_total_{0};
-    std::string live_phase_ = "IDLE // AWAITING TARGET";
+    std::vector<std::shared_ptr<ScanTask>> tasks_;
+    int displayed_task_id_ = 0;
+    bool viewing_history_override_ = false;
+    ScanSession history_override_session_;
 
-    ScanSession current_session_;
-    std::vector<ScanSession> history_;
+    std::mutex log_mutex_;
     std::deque<LogEntry> logs_;
+    std::vector<ScanSession> history_;
     int next_session_id_ = 1;
 };
 
-} // namespace osint::ui
+}

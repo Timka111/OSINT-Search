@@ -34,4 +34,4 @@ std::string MatchStatusLabel(MatchStatus status);
 
 bool OpenUrlInBrowser(std::string_view url);
 
-} // namespace osint::utils
+}

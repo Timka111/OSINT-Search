@@ -1,9 +1,12 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace osint {
 
@@ -13,7 +16,7 @@ struct HttpResponse {
     long long latency_ms = 0;
     std::string final_url;
     std::string body;
-    std::map<std::string, std::string> headers; // lowercase header keys
+    std::map<std::string, std::string> headers;
     std::string error_message;
 };
 
@@ -28,4 +31,13 @@ struct HttpRequestOptions {
 
 HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts = {});
 
-} // namespace osint
+HttpResponse HttpPostMultipart(
+    std::string_view url,
+    const std::vector<std::pair<std::string, std::string>>& text_fields,
+    std::string_view file_field_name,
+    std::string_view file_name,
+    std::string_view content_type,
+    const std::vector<uint8_t>& file_bytes,
+    const HttpRequestOptions& opts = {});
+
+}

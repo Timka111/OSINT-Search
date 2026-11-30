@@ -29,4 +29,4 @@ NetworkIntel AnalyzeDomainOrIp(
     const AppSettings& settings,
     const std::atomic<bool>* cancel_flag = nullptr);
 
-} // namespace osint::network
+}

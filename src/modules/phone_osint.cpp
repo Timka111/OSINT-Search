@@ -20,7 +20,6 @@ struct CountryPrefix {
     int max_len;
 };
 
-// Sorted or matched by longest prefix match against normalized international digits (no '+').
 constexpr CountryPrefix kCountries[] = {
     {"1", "US/CA", "США / Канада", "UTC-5 .. UTC-8", 11, 11},
     {"7", "RU", "Россия", "UTC+2 .. UTC+12", 11, 11},
@@ -71,13 +70,24 @@ constexpr CountryPrefix kCountries[] = {
     {"212", "MA", "Марокко", "UTC+1", 12, 12},
     {"213", "DZ", "Алжир", "UTC+1", 12, 12},
     {"216", "TN", "Тунис", "UTC+1", 11, 11},
+    {"218", "LY", "Ливия", "UTC+2", 12, 12},
+    {"220", "GM", "Гамбия", "UTC+0", 10, 10},
+    {"221", "SN", "Сенегал", "UTC+0", 12, 12},
+    {"233", "GH", "Гана", "UTC+0", 12, 12},
     {"234", "NG", "Нигерия", "UTC+1", 13, 13},
+    {"237", "CM", "Камерун", "UTC+1", 12, 12},
+    {"251", "ET", "Эфиопия", "UTC+3", 12, 12},
     {"254", "KE", "Кения", "UTC+3", 12, 12},
+    {"255", "TZ", "Танзания", "UTC+3", 12, 12},
+    {"256", "UG", "Уганда", "UTC+3", 12, 12},
+    {"260", "ZM", "Замбия", "UTC+2", 12, 12},
+    {"263", "ZW", "Зимбабве", "UTC+2", 12, 12},
     {"351", "PT", "Португалия", "UTC+0", 12, 12},
     {"352", "LU", "Люксембург", "UTC+1", 11, 12},
     {"353", "IE", "Ирландия", "UTC+0", 12, 12},
     {"354", "IS", "Исландия", "UTC+0", 10, 10},
     {"355", "AL", "Албания", "UTC+1", 12, 12},
+    {"356", "MT", "Мальта", "UTC+1", 11, 11},
     {"357", "CY", "Кипр", "UTC+2", 11, 11},
     {"358", "FI", "Финляндия", "UTC+2", 11, 12},
     {"359", "BG", "Болгария", "UTC+2", 12, 12},
@@ -88,26 +98,49 @@ constexpr CountryPrefix kCountries[] = {
     {"374", "AM", "Армения", "UTC+4", 11, 11},
     {"375", "BY", "Беларусь", "UTC+3", 12, 12},
     {"376", "AD", "Андорра", "UTC+1", 9, 12},
+    {"377", "MC", "Монако", "UTC+1", 11, 11},
     {"380", "UA", "Украина", "UTC+2", 12, 12},
     {"381", "RS", "Сербия", "UTC+1", 11, 12},
     {"382", "ME", "Черногория", "UTC+1", 11, 12},
     {"385", "HR", "Хорватия", "UTC+1", 11, 12},
     {"386", "SI", "Словения", "UTC+1", 11, 11},
     {"387", "BA", "Босния и Герцеговина", "UTC+1", 11, 11},
+    {"389", "MK", "Северная Македония", "UTC+1", 11, 11},
     {"420", "CZ", "Чехия", "UTC+1", 12, 12},
     {"421", "SK", "Словакия", "UTC+1", 12, 12},
+    {"423", "LI", "Лихтенштейн", "UTC+1", 10, 12},
+    {"502", "GT", "Гватемала", "UTC-6", 11, 11},
+    {"503", "SV", "Сальвадор", "UTC-6", 11, 11},
+    {"504", "HN", "Гондурас", "UTC-6", 11, 11},
+    {"506", "CR", "Коста-Рика", "UTC-6", 11, 11},
+    {"507", "PA", "Панама", "UTC-5", 11, 11},
+    {"591", "BO", "Боливия", "UTC-4", 11, 11},
+    {"593", "EC", "Эквадор", "UTC-5", 12, 12},
+    {"595", "PY", "Парагвай", "UTC-4", 12, 12},
+    {"598", "UY", "Уругвай", "UTC-3", 11, 11},
     {"852", "HK", "Гонконг", "UTC+8", 11, 11},
     {"853", "MO", "Макао", "UTC+8", 11, 11},
     {"855", "KH", "Камбоджа", "UTC+7", 11, 12},
+    {"856", "LA", "Лаос", "UTC+7", 12, 13},
+    {"880", "BD", "Бангладеш", "UTC+6", 13, 13},
     {"886", "TW", "Тайвань", "UTC+8", 12, 12},
+    {"960", "MV", "Мальдивы", "UTC+5", 10, 10},
+    {"961", "LB", "Ливан", "UTC+2", 11, 11},
     {"962", "JO", "Иордания", "UTC+3", 12, 12},
+    {"963", "SY", "Сирия", "UTC+3", 12, 12},
     {"964", "IQ", "Ирак", "UTC+3", 13, 13},
     {"965", "KW", "Кувейт", "UTC+3", 11, 11},
     {"966", "SA", "Саудовская Аравия", "UTC+3", 12, 12},
+    {"967", "YE", "Йемен", "UTC+3", 12, 12},
+    {"968", "OM", "Оман", "UTC+4", 11, 11},
+    {"970", "PS", "Палестина", "UTC+2", 12, 12},
     {"971", "AE", "ОАЭ", "UTC+4", 12, 12},
     {"972", "IL", "Израиль", "UTC+2", 12, 12},
+    {"973", "BH", "Бахрейн", "UTC+3", 11, 11},
     {"974", "QA", "Катар", "UTC+3", 11, 11},
+    {"975", "BT", "Бутан", "UTC+6", 11, 11},
     {"976", "MN", "Монголия", "UTC+8", 11, 11},
+    {"977", "NP", "Непал", "UTC+5:45", 13, 13},
     {"992", "TJ", "Таджикистан", "UTC+5", 12, 12},
     {"993", "TM", "Туркменистан", "UTC+5", 11, 11},
     {"994", "AZ", "Азербайджан", "UTC+4", 12, 12},
@@ -124,13 +157,11 @@ struct PrefixRule {
     const char* tz;
 };
 
-// Detailed DEF / ABC ranges for Russia (+7) and CIS
 constexpr PrefixRule kRuRules[] = {
-    // Toll-free / special
     {"800", "Бесплатная линия 8-800", "Россия (федеральный)", "Toll-Free", "UTC+3 (МСК)"},
     {"804", "Бесплатная линия 8-804", "Россия (федеральный)", "Toll-Free", "UTC+3 (МСК)"},
+    {"809", "Платная инфолиния", "Россия (федеральный)", "Premium-Rate", "UTC+3 (МСК)"},
 
-    // MTS
     {"910", "МТС", "Москва / ЦФО", "Mobile", "UTC+3"},
     {"911", "МТС", "Санкт-Петербург / СЗФО", "Mobile", "UTC+3"},
     {"912", "МТС", "Урал (Екатеринбург / Пермь / Тюмень)", "Mobile", "UTC+5"},
@@ -152,7 +183,6 @@ constexpr PrefixRule kRuRules[] = {
     {"988", "МТС", "ЮФО / Северный Кавказ", "Mobile", "UTC+3"},
     {"989", "МТС", "Москва / ЮФО / Регионы РФ", "Mobile", "UTC+3"},
 
-    // MegaFon
     {"920", "МегаФон", "ЦФО (Воронеж / Нижний Новгород / Тверь)", "Mobile", "UTC+3"},
     {"921", "МегаФон", "Санкт-Петербург и СЗФО", "Mobile", "UTC+3"},
     {"922", "МегаФон", "Урал (Екатеринбург / Челябинск / ХМАО)", "Mobile", "UTC+5"},
@@ -173,7 +203,6 @@ constexpr PrefixRule kRuRules[] = {
     {"938", "МегаФон", "Краснодарский край / Кавказ", "Mobile", "UTC+3"},
     {"939", "МегаФон", "Татарстан / Москва / Урал", "Mobile", "UTC+3 .. UTC+5"},
 
-    // Beeline
     {"903", "Билайн", "Москва / ЦФО / Регионы РФ", "Mobile", "UTC+3"},
     {"905", "Билайн", "Москва / Регионы РФ", "Mobile", "UTC+3"},
     {"906", "Билайн", "Москва / Поволжье / Юг / Регионы РФ", "Mobile", "UTC+3"},
@@ -189,7 +218,6 @@ constexpr PrefixRule kRuRules[] = {
     {"968", "Билайн", "Москва / ЯНАО / Сибирь", "Mobile", "UTC+3 .. UTC+5"},
     {"969", "Билайн", "Москва и область / Регионы", "Mobile", "UTC+3"},
 
-    // Tele2 / t2 & MVNOs
     {"900", "t2 (Tele2)", "Регионы РФ (СЗФО / Юг / Поволжье / Урал)", "Mobile", "UTC+3 .. UTC+5"},
     {"901", "t2 (Tele2) / СберМобайл", "Москва / Регионы РФ", "Mobile", "UTC+3"},
     {"902", "t2 (Tele2) / Мотив", "Урал / Поволжье / Дальний Восток", "Mobile", "UTC+5"},
@@ -199,46 +227,109 @@ constexpr PrefixRule kRuRules[] = {
     {"951", "t2 (Tele2)", "Сибирь / Юг / Урал", "Mobile", "UTC+3 .. UTC+7"},
     {"952", "t2 (Tele2)", "Санкт-Петербург / Юг / Сибирь", "Mobile", "UTC+3 .. UTC+7"},
     {"953", "t2 (Tele2)", "СЗФО / ЦФО / Сибирь", "Mobile", "UTC+3 .. UTC+7"},
+    {"954", "Globalstar / Спутниковая связь", "Федеральный РФ", "Satellite", "UTC+3"},
+    {"955", "Ростелеком / Спецсети", "Федеральный РФ", "Mobile", "UTC+3"},
+    {"956", "Ростелеком / Спецсвязь", "Федеральный РФ", "Mobile", "UTC+3"},
     {"958", "MVNO (Т-Мобайл / ВТБ / СберМобайл / Ростелеком)", "Федеральный РФ", "Mobile / MVNO", "UTC+3"},
+    {"970", "Дата-каналы / Телематика", "Федеральный РФ", "M2M / Data", "UTC+3"},
+    {"971", "Дата-каналы / Телематика", "Федеральный РФ", "M2M / Data", "UTC+3"},
     {"977", "t2 (Tele2)", "Москва и Московская область", "Mobile", "UTC+3"},
+    {"978", "МТС / Волна / Win Mobile", "Республика Крым и Севастополь", "Mobile", "UTC+3"},
+    {"979", "Крымтелеком / Миранда", "Республика Крым", "Mobile", "UTC+3"},
     {"991", "t2 (Tele2) / Ростелеком / Волна", "Регионы РФ", "Mobile", "UTC+3"},
     {"992", "t2 (Tele2) / СберМобайл", "Регионы РФ", "Mobile", "UTC+3 .. UTC+5"},
     {"993", "t2 (Tele2) / Т-Мобайл", "Москва / Регионы РФ", "Mobile", "UTC+3"},
     {"994", "t2 (Tele2) / Газпромбанк Мобайл", "Регионы РФ", "Mobile", "UTC+3"},
     {"995", "Т-Мобайл / Yota / t2", "Москва / Федеральный РФ", "Mobile / MVNO", "UTC+3"},
     {"996", "Yota / t2 / СберМобайл", "Москва / Регионы РФ", "Mobile / MVNO", "UTC+3"},
+    {"997", "ВТБ Мобайл / Корпоративные MVNO", "Федеральный РФ", "Mobile / MVNO", "UTC+3"},
+    {"998", "Региональные MVNO", "Федеральный РФ", "Mobile / MVNO", "UTC+3"},
     {"999", "Yota (Скартел)", "Москва / Федеральный РФ", "Mobile", "UTC+3"},
-    {"978", "МТС / Волна / Win Mobile", "Республика Крым и Севастополь", "Mobile", "UTC+3"},
-    {"979", "Крымтелеком / Миранда", "Республика Крым", "Mobile", "UTC+3"},
 
-    // Fixed-line city codes (ABC)
+    {"301", "Ростелеком", "Улан-Удэ / Бурятия", "Fixed-Line", "UTC+8"},
+    {"302", "Ростелеком", "Чита / Забайкальский край", "Fixed-Line", "UTC+9"},
+    {"341", "Ростелеком", "Ижевск / Удмуртия", "Fixed-Line", "UTC+4"},
+    {"342", "Ростелеком", "Пермь / Пермский край", "Fixed-Line", "UTC+5"},
+    {"343", "Ростелеком", "Екатеринбург / Свердловская обл.", "Fixed-Line", "UTC+5"},
+    {"345", "Ростелеком", "Тюмень и область", "Fixed-Line", "UTC+5"},
+    {"346", "Ростелеком", "ХМАО-Югра", "Fixed-Line", "UTC+5"},
+    {"347", "Башинформсвязь", "Уфа / Башкортостан", "Fixed-Line", "UTC+5"},
+    {"349", "Ростелеком", "ЯНАО (Салехард / Новый Уренгой)", "Fixed-Line", "UTC+5"},
+    {"351", "Ростелеком", "Челябинск и область", "Fixed-Line", "UTC+5"},
+    {"352", "Ростелеком", "Курган и область", "Fixed-Line", "UTC+5"},
+    {"353", "Ростелеком", "Оренбург и область", "Fixed-Line", "UTC+5"},
+    {"365", "Крымтелеком", "Симферополь / Крым", "Fixed-Line", "UTC+3"},
+    {"381", "Ростелеком", "Омск и область", "Fixed-Line", "UTC+6"},
+    {"382", "Ростелеком", "Томск и область", "Fixed-Line", "UTC+7"},
+    {"383", "Ростелеком", "Новосибирск и область", "Fixed-Line", "UTC+7"},
+    {"384", "Ростелеком", "Кемерово / Новокузнецк / Кузбасс", "Fixed-Line", "UTC+7"},
+    {"385", "Ростелеком", "Барнаул / Алтайский край", "Fixed-Line", "UTC+7"},
+    {"390", "Ростелеком", "Абакан / Хакасия", "Fixed-Line", "UTC+7"},
+    {"391", "Ростелеком", "Красноярск и край", "Fixed-Line", "UTC+7"},
+    {"395", "Ростелеком", "Иркутск и область", "Fixed-Line", "UTC+8"},
+    {"401", "Ростелеком", "Калининград и область", "Fixed-Line", "UTC+2"},
+    {"411", "Ростелеком", "Якутск / Саха (Якутия)", "Fixed-Line", "UTC+9"},
+    {"413", "Ростелеком", "Магадан", "Fixed-Line", "UTC+11"},
+    {"415", "Ростелеком", "Петропавловск-Камчатский", "Fixed-Line", "UTC+12"},
+    {"416", "Ростелеком", "Благовещенск / Амурская обл.", "Fixed-Line", "UTC+9"},
+    {"421", "Ростелеком", "Хабаровск и край", "Fixed-Line", "UTC+10"},
+    {"423", "Ростелеком", "Владивосток / Приморский край", "Fixed-Line", "UTC+10"},
+    {"424", "Ростелеком", "Южно-Сахалинск", "Fixed-Line", "UTC+11"},
+    {"471", "Ростелеком", "Курск и область", "Fixed-Line", "UTC+3"},
+    {"472", "Ростелеком", "Белгород и область", "Fixed-Line", "UTC+3"},
+    {"473", "Ростелеком", "Воронеж и область", "Fixed-Line", "UTC+3"},
+    {"474", "Ростелеком", "Липецк и область", "Fixed-Line", "UTC+3"},
+    {"475", "Ростелеком", "Тамбов и область", "Fixed-Line", "UTC+3"},
+    {"481", "Ростелеком", "Смоленск и область", "Fixed-Line", "UTC+3"},
+    {"482", "Ростелеком", "Тверь и область", "Fixed-Line", "UTC+3"},
+    {"483", "Ростелеком", "Брянск и область", "Fixed-Line", "UTC+3"},
+    {"484", "Ростелеком", "Калуга и область", "Fixed-Line", "UTC+3"},
+    {"485", "Ростелеком", "Ярославль и область", "Fixed-Line", "UTC+3"},
+    {"486", "Ростелеком", "Орёл и область", "Fixed-Line", "UTC+3"},
+    {"487", "Ростелеком", "Тула и область", "Fixed-Line", "UTC+3"},
+    {"491", "Ростелеком", "Рязань и область", "Fixed-Line", "UTC+3"},
+    {"492", "Ростелеком", "Владимир и область", "Fixed-Line", "UTC+3"},
+    {"493", "Ростелеком", "Иваново и область", "Fixed-Line", "UTC+3"},
+    {"494", "Ростелеком", "Кострома и область", "Fixed-Line", "UTC+3"},
     {"495", "МГТС / Фиксированная связь", "Москва", "Fixed-Line", "UTC+3"},
-    {"499", "МГТС / Фиксированная связь", "Москва", "Fixed-Line", "UTC+3"},
     {"496", "Ростелеком / Фиксированная связь", "Московская область", "Fixed-Line", "UTC+3"},
     {"498", "Ростелеком / Фиксированная связь", "Московская область", "Fixed-Line", "UTC+3"},
+    {"499", "МГТС / Фиксированная связь", "Москва", "Fixed-Line", "UTC+3"},
+    {"811", "Ростелеком", "Псков и область", "Fixed-Line", "UTC+3"},
     {"812", "Ростелеком / Фиксированная связь", "Санкт-Петербург", "Fixed-Line", "UTC+3"},
     {"813", "Ростелеком / Фиксированная связь", "Ленинградская область", "Fixed-Line", "UTC+3"},
-    {"383", "Ростелеком / Фиксированная связь", "Новосибирск и область", "Fixed-Line", "UTC+7"},
-    {"343", "Ростелеком / Фиксированная связь", "Екатеринбург / Свердловская обл.", "Fixed-Line", "UTC+5"},
-    {"843", "Таттелеком / Фиксированная связь", "Казань / Татарстан", "Fixed-Line", "UTC+3"},
-    {"831", "Ростелеком / Фиксированная связь", "Нижний Новгород", "Fixed-Line", "UTC+3"},
-    {"846", "Ростелеком / Фиксированная связь", "Самара и область", "Fixed-Line", "UTC+4"},
-    {"863", "Ростелеком / Фиксированная связь", "Ростов-на-Дону", "Fixed-Line", "UTC+3"},
-    {"861", "Ростелеком / Фиксированная связь", "Краснодар", "Fixed-Line", "UTC+3"},
-    {"862", "Ростелеком / Фиксированная связь", "Сочи", "Fixed-Line", "UTC+3"},
-    {"473", "Ростелеком / Фиксированная связь", "Воронеж", "Fixed-Line", "UTC+3"},
-    {"342", "Ростелеком / Фиксированная связь", "Пермь", "Fixed-Line", "UTC+5"},
-    {"347", "Башинформсвязь / Фиксированная связь", "Уфа / Башкортостан", "Fixed-Line", "UTC+5"},
-    {"391", "Ростелеком / Фиксированная связь", "Красноярск", "Fixed-Line", "UTC+7"},
-    {"351", "Ростелеком / Фиксированная связь", "Челябинск", "Fixed-Line", "UTC+5"},
-    {"381", "Ростелеком / Фиксированная связь", "Омск", "Fixed-Line", "UTC+6"},
-    {"844", "Ростелеком / Фиксированная связь", "Волгоград", "Fixed-Line", "UTC+3"},
-    {"845", "Ростелеком / Фиксированная связь", "Саратов", "Fixed-Line", "UTC+4"},
-    {"345", "Ростелеком / Фиксированная связь", "Тюмень", "Fixed-Line", "UTC+5"},
-    {"395", "Ростелеком / Фиксированная связь", "Иркутск", "Fixed-Line", "UTC+8"},
-    {"423", "Ростелеком / Фиксированная связь", "Владивосток", "Fixed-Line", "UTC+10"},
-    {"421", "Ростелеком / Фиксированная связь", "Хабаровск", "Fixed-Line", "UTC+10"},
-    {"401", "Ростелеком / Фиксированная связь", "Калининград", "Fixed-Line", "UTC+2"},
+    {"814", "Ростелеком", "Петрозаводск / Карелия", "Fixed-Line", "UTC+3"},
+    {"815", "Ростелеком", "Мурманск и область", "Fixed-Line", "UTC+3"},
+    {"816", "Ростелеком", "Великий Новгород", "Fixed-Line", "UTC+3"},
+    {"817", "Ростелеком", "Вологда и область", "Fixed-Line", "UTC+3"},
+    {"818", "Ростелеком", "Архангельск и область", "Fixed-Line", "UTC+3"},
+    {"820", "Ростелеком", "Череповец", "Fixed-Line", "UTC+3"},
+    {"821", "Ростелеком", "Сыктывкар / Коми", "Fixed-Line", "UTC+3"},
+    {"831", "Ростелеком", "Нижний Новгород и область", "Fixed-Line", "UTC+3"},
+    {"833", "Ростелеком", "Киров и область", "Fixed-Line", "UTC+3"},
+    {"834", "Ростелеком", "Саранск / Мордовия", "Fixed-Line", "UTC+3"},
+    {"835", "Ростелеком", "Чебоксары / Чувашия", "Fixed-Line", "UTC+3"},
+    {"836", "Ростелеком", "Йошкар-Ола / Марий Эл", "Fixed-Line", "UTC+3"},
+    {"841", "Ростелеком", "Пенза и область", "Fixed-Line", "UTC+3"},
+    {"842", "Ростелеком", "Ульяновск и область", "Fixed-Line", "UTC+4"},
+    {"843", "Таттелеком", "Казань / Татарстан", "Fixed-Line", "UTC+3"},
+    {"844", "Ростелеком", "Волгоград и область", "Fixed-Line", "UTC+3"},
+    {"845", "Ростелеком", "Саратов и область", "Fixed-Line", "UTC+4"},
+    {"846", "Ростелеком", "Самара и область", "Fixed-Line", "UTC+4"},
+    {"848", "Ростелеком", "Тольятти", "Fixed-Line", "UTC+4"},
+    {"851", "Ростелеком", "Астрахань и область", "Fixed-Line", "UTC+4"},
+    {"855", "Таттелеком", "Набережные Челны", "Fixed-Line", "UTC+3"},
+    {"861", "Ростелеком", "Краснодар и край", "Fixed-Line", "UTC+3"},
+    {"862", "Ростелеком", "Сочи", "Fixed-Line", "UTC+3"},
+    {"863", "Ростелеком", "Ростов-на-Дону и область", "Fixed-Line", "UTC+3"},
+    {"865", "Ростелеком", "Ставрополь и край", "Fixed-Line", "UTC+3"},
+    {"866", "Ростелеком", "Нальчик / Кабардино-Балкария", "Fixed-Line", "UTC+3"},
+    {"867", "Ростелеком", "Владикавказ / Северная Осетия", "Fixed-Line", "UTC+3"},
+    {"869", "Севтелеком", "Севастополь", "Fixed-Line", "UTC+3"},
+    {"871", "Вайнах Телеком", "Грозный / Чеченская Респ.", "Fixed-Line", "UTC+3"},
+    {"872", "Ростелеком", "Махачкала / Дагестан", "Fixed-Line", "UTC+3"},
+    {"877", "Ростелеком", "Майкоп / Адыгея", "Fixed-Line", "UTC+3"},
+    {"878", "Ростелеком", "Черкесск / КЧР", "Fixed-Line", "UTC+3"},
 };
 
 void ApplyKazakhstanRules(std::string_view p3, PhoneIntel& out) {
@@ -253,6 +344,8 @@ void ApplyKazakhstanRules(std::string_view p3, PhoneIntel& out) {
     else if (p3 == "707" || p3 == "747") out.operator_name = "Tele2 KZ";
     else if (p3 == "727") { out.operator_name = "Казахтелеком"; out.region = "Алматы"; out.line_type = "Fixed-Line"; }
     else if (p3 == "717") { out.operator_name = "Казахтелеком"; out.region = "Астана"; out.line_type = "Fixed-Line"; }
+    else if (p3 == "721") { out.operator_name = "Казахтелеком"; out.region = "Караганда"; out.line_type = "Fixed-Line"; }
+    else if (p3 == "725") { out.operator_name = "Казахтелеком"; out.region = "Шымкент"; out.line_type = "Fixed-Line"; }
     else out.operator_name = "Оператор Казахстана";
 
     if (out.region.empty()) out.region = "Казахстан (национальный DEF)";
@@ -291,6 +384,29 @@ void ApplyUzbekistanRules(std::string_view p2, PhoneIntel& out) {
     if (out.region.empty()) out.region = "Узбекистан";
 }
 
+void ApplyCisExtraRules(std::string_view cc, std::string_view p2, PhoneIntel& out) {
+    out.line_type = "Mobile";
+    if (cc == "994") {
+        if (p2 == "50" || p2 == "51" || p2 == "10") out.operator_name = "Azercell";
+        else if (p2 == "55" || p2 == "99") out.operator_name = "Bakcell";
+        else if (p2 == "70" || p2 == "77") out.operator_name = "Nar Mobile";
+        else if (p2 == "12") { out.operator_name = "Aztelekom"; out.region = "Баку"; out.line_type = "Fixed-Line"; }
+    } else if (cc == "374") {
+        if (p2 == "91" || p2 == "96" || p2 == "99" || p2 == "43") out.operator_name = "Team Telecom Armenia";
+        else if (p2 == "93" || p2 == "94" || p2 == "77" || p2 == "98") out.operator_name = "Viva-MTS";
+        else if (p2 == "55" || p2 == "95" || p2 == "41") out.operator_name = "Ucom";
+    } else if (cc == "995") {
+        if (p2 == "59" || p2 == "55" || p2 == "51") out.operator_name = "MagtiCom / Silknet";
+        else if (p2 == "57" || p2 == "56") out.operator_name = "Cellfie (Beeline GE)";
+    } else if (cc == "996") {
+        if (p2 == "55" || p2 == "99" || p2 == "75") out.operator_name = "MegaCom";
+        else if (p2 == "77" || p2 == "22") out.operator_name = "Beeline KG";
+        else if (p2 == "70" || p2 == "50") out.operator_name = "O! Mobile";
+    }
+    if (out.operator_name.empty()) out.operator_name = "Оператор (" + out.country_iso + ")";
+    if (out.region.empty()) out.region = out.country_name;
+}
+
 std::string FormatInternationalPretty(std::string_view digits, std::string_view cc) {
     if (cc == "7" && digits.size() == 11) {
         return "+7 (" + std::string(digits.substr(1, 3)) + ") " +
@@ -303,7 +419,7 @@ std::string FormatInternationalPretty(std::string_view digits, std::string_view 
                std::string(digits.substr(4, 3)) + "-" +
                std::string(digits.substr(7, 4));
     }
-    if ((cc == "375" || cc == "380" || cc == "998") && digits.size() == 12) {
+    if ((cc == "375" || cc == "380" || cc == "998" || cc == "994" || cc == "995" || cc == "996") && digits.size() == 12) {
         return "+" + std::string(cc) + " (" + std::string(digits.substr(3, 2)) + ") " +
                std::string(digits.substr(5, 3)) + "-" +
                std::string(digits.substr(8, 2)) + "-" +
@@ -312,7 +428,7 @@ std::string FormatInternationalPretty(std::string_view digits, std::string_view 
     return "+" + std::string(digits);
 }
 
-} // namespace
+}
 
 PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
     PhoneIntel out;
@@ -326,7 +442,6 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
 
     const bool had_plus = (!out.raw_input.empty() && out.raw_input.front() == '+');
 
-    // Russian national format 8XXXXXXXXXX (11 digits) or 9XXXXXXXXX (10 digits)
     bool assumed_ru_10 = false;
     if (!had_plus) {
         if (digits.size() == 11 && digits.front() == '8') {
@@ -340,7 +455,6 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
     out.normalized_e164 = "+" + digits;
     out.is_possible = (digits.size() >= 8 && digits.size() <= 15);
 
-    // Longest-prefix country lookup
     const CountryPrefix* matched = nullptr;
     size_t best_len = 0;
     for (const auto& c : kCountries) {
@@ -377,7 +491,6 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
         out.valid_format = false;
     }
 
-    // Sub-country operator / region decoding
     if (matched && std::string_view(matched->code) == "7" && digits.size() >= 4) {
         const std::string p3 = digits.substr(1, 3);
         if (p3[0] == '7') {
@@ -419,6 +532,11 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
         ApplyUkraineRules(digits.substr(3, 2), out);
     } else if (matched && std::string_view(matched->code) == "998" && digits.size() >= 5) {
         ApplyUzbekistanRules(digits.substr(3, 2), out);
+    } else if (matched && (std::string_view(matched->code) == "994" ||
+                           std::string_view(matched->code) == "374" ||
+                           std::string_view(matched->code) == "995" ||
+                           std::string_view(matched->code) == "996") && digits.size() >= 5) {
+        ApplyCisExtraRules(matched->code, digits.substr(3, 2), out);
     } else if (matched) {
         out.operator_name = "Международный оператор (" + out.country_iso + ")";
         out.region = out.country_name;
@@ -431,7 +549,6 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
             : "Длина номера отличается от стандартной для выбранного кода страны.";
     }
 
-    // Build passive OSINT pivot links (open web & messengers)
     const std::string q_e164 = utils::UrlEncode("\"" + out.normalized_e164 + "\"");
     const std::string q_digits = utils::UrlEncode("\"" + digits + "\"");
     std::string dork = q_e164 + "+OR+" + q_digits;
@@ -443,10 +560,12 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input) {
     out.osint_links.emplace_back("WhatsApp (wa.me/...)", "https://wa.me/" + digits);
     out.osint_links.emplace_back("Viber (chat link)", "https://vb.me/" + digits);
     out.osint_links.emplace_back("Google Dork", "https://www.google.com/search?q=" + dork);
-    out.osint_links.emplace_back("DuckDuckGo Search", "https://duckduckgo.com/?q=" + dork);
     out.osint_links.emplace_back("Yandex Search", "https://yandex.ru/search/?text=" + dork);
+    out.osint_links.emplace_back("DuckDuckGo Search", "https://duckduckgo.com/?q=" + dork);
+    out.osint_links.emplace_back("Bing Search", "https://www.bing.com/search?q=" + dork);
+    out.osint_links.emplace_back("Avito / Classifieds Dork", "https://www.google.com/search?q=site:avito.ru+OR+site:youla.ru+" + dork);
 
     return out;
 }
 
-} // namespace osint::phone
+}

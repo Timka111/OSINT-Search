@@ -3,13 +3,17 @@
 #include "core/report_exporter.hpp"
 #include "modules/domain_ip_osint.hpp"
 #include "modules/email_osint.hpp"
+#include "modules/image_osint.hpp"
 #include "modules/phone_osint.hpp"
 #include "modules/username_osint.hpp"
 
 #include <cassert>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <vector>
 
 using namespace osint;
 
@@ -27,6 +31,7 @@ void TestCryptoAndUtils() {
     assert(utils::DetectTargetKind("https://github.com/torvalds") == TargetKind::DomainOrIp);
     assert(utils::DetectTargetKind("torvalds") == TargetKind::Username);
     assert(utils::DetectTargetKind("@durov") == TargetKind::Username);
+    assert(utils::DetectTargetKind("C:\\photos\\test.png") == TargetKind::Image);
 
     const std::string html =
         "<html><head><title>Test &amp; Title</title>"
@@ -50,6 +55,10 @@ void TestPhoneOsint() {
     assert(tf.valid_format);
     assert(tf.line_type == "Toll-Free");
 
+    auto spb = phone::AnalyzePhoneNumber("+7 (812) 555-01-01");
+    assert(spb.valid_format);
+    assert(spb.region == "Санкт-Петербург");
+
     auto kz = phone::AnalyzePhoneNumber("+7 701 123 45 67");
     assert(kz.valid_format);
     assert(kz.country_iso == "KZ");
@@ -66,6 +75,9 @@ void TestPhoneOsint() {
 }
 
 void TestUsernameEvaluation() {
+    auto all = username::LoadPlatforms();
+    assert(all.size() >= 70);
+
     PlatformSpec tg{"Telegram", "Social", "https://t.me/{u}", "", "", {}, {"tgme_page_title"}, true};
     auto tg_miss = username::EvaluatePlatformResponse(
         tg, "missing_u", 200, 40, "https://t.me/missing_u",
@@ -83,10 +95,15 @@ void TestUsernameEvaluation() {
     PlatformSpec gh{"GitHub", "Dev", "https://github.com/{u}", "https://api.github.com/users/{u}", "github", {}, {}, true};
     auto gh_hit = username::EvaluatePlatformResponse(
         gh, "torvalds", 200, 50, "https://api.github.com/users/torvalds",
-        R"({"login":"torvalds","name":"Linus Torvalds","public_repos":8,"followers":200000,"created_at":"2011-09-03T15:26:22Z"})",
+        R"({"login":"torvalds","name":null,"bio":null,"public_repos":8,"followers":200000,"created_at":"2011-09-03T15:26:22Z"})",
         "");
     assert(gh_hit.status == MatchStatus::Confirmed);
-    assert(gh_hit.display_name == "Linus Torvalds");
+    assert(gh_hit.display_name == "torvalds");
+
+    PlatformSpec hn{"HackerNews", "Dev", "https://news.ycombinator.com/user?id={u}", "", "hackernews", {}, {}, true};
+    auto hn_null_field = username::EvaluatePlatformResponse(
+        hn, "pg", 200, 30, "", R"({"id":"pg","created":null,"karma":150000})", "");
+    assert(hn_null_field.status == MatchStatus::Confirmed);
 
     PlatformSpec gl{"GitLab", "Dev", "https://gitlab.com/{u}", "https://gitlab.com/api/v4/users?username={u}", "gitlab", {}, {}, true};
     auto gl_miss = username::EvaluatePlatformResponse(gl, "nobody_999", 200, 30, "", "[]", "");
@@ -95,6 +112,56 @@ void TestUsernameEvaluation() {
     auto waf = username::EvaluatePlatformResponse(tg, "x", 429, 25, "", "rate limit", "");
     assert(waf.status == MatchStatus::BlockedOrWaf);
     std::cout << "[PASS] TestUsernameEvaluation\n";
+}
+
+void TestImageAndCropMatcher() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / L"osint_img_test";
+    std::filesystem::create_directories(tmp_dir);
+
+    image::LoadedImage scene;
+    scene.file_name = "scene.png";
+    scene.width = 64;
+    scene.height = 64;
+    scene.rgba.resize(64 * 64 * 4);
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            size_t idx = static_cast<size_t>((y * 64 + x) * 4);
+            uint8_t r = static_cast<uint8_t>((x * 3 + y * 5) & 255);
+            uint8_t g = static_cast<uint8_t>((x * 7 + y * 2) & 255);
+            uint8_t b = static_cast<uint8_t>((x + y * 11) & 255);
+            if (x >= 20 && x < 44 && y >= 20 && y < 44) {
+                r = static_cast<uint8_t>((x - 20) * 10);
+                g = static_cast<uint8_t>(255 - (y - 20) * 10);
+                b = ((x + y) % 4 == 0) ? 255 : 40;
+            }
+            scene.rgba[idx + 0] = r;
+            scene.rgba[idx + 1] = g;
+            scene.rgba[idx + 2] = b;
+            scene.rgba[idx + 3] = 255;
+        }
+    }
+
+    auto scene_path = tmp_dir / L"scene.png";
+    assert(image::SaveCroppedPngToFile(scene, {0.0f, 0.0f, 1.0f, 1.0f}, utils::WideToUtf8(scene_path.wstring())));
+
+    image::LoadedImage loaded;
+    assert(image::LoadImageRgba(utils::WideToUtf8(scene_path.wstring()), loaded));
+    assert(loaded.width == 64 && loaded.height == 64);
+
+    image::CropRectNorm crop{20.0f / 64.0f, 20.0f / 64.0f, 44.0f / 64.0f, 44.0f / 64.0f};
+    auto matches = image::SearchFragmentInFolder(loaded, crop, utils::WideToUtf8(tmp_dir.wstring()));
+    assert(!matches.empty());
+    assert(matches[0].similarity_pct > 70.0);
+
+    AppSettings cfg;
+    auto intel = image::AnalyzeAndReverseSearchImage(loaded, crop, false, utils::WideToUtf8(tmp_dir.wstring()), cfg);
+    assert(intel.is_cropped_region);
+    assert(!intel.dhash_hex.empty());
+    assert(!intel.md5_hash.empty());
+    assert(!intel.local_matches.empty());
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] TestImageAndCropMatcher\n";
 }
 
 void TestReportExporter() {
@@ -121,16 +188,42 @@ void TestReportExporter() {
     std::cout << "[PASS] TestReportExporter\n";
 }
 
+void TestConcurrentTasks() {
+    AppSettings cfg;
+    cfg.threads = 4;
+    cfg.timeout_ms = 4000;
+    auto all = username::LoadPlatforms();
+    std::vector<PlatformSpec> sub(all.begin(), all.begin() + std::min<size_t>(6, all.size()));
+
+    std::thread t1([&]() {
+        auto p = phone::AnalyzePhoneNumber("+7 916 555 01 99");
+        assert(p.valid_format);
+    });
+    std::thread t2([&]() {
+        auto hits = username::HuntUsername("torvalds", sub, cfg, nullptr);
+        assert(!hits.empty());
+    });
+    std::thread t3([&]() {
+        auto hits2 = username::HuntUsername("durov", sub, cfg, nullptr);
+        assert(!hits2.empty());
+    });
+    t1.join();
+    t2.join();
+    t3.join();
+    std::cout << "[PASS] TestConcurrentTasks\n";
+}
+
 void RunLiveSmokeTest() {
     AppSettings settings;
     settings.threads = 8;
     settings.timeout_ms = 6000;
 
-    std::cout << "[LIVE] Testing GitHub & Telegram username recon...\n";
+    std::cout << "[LIVE] Testing GitHub, Telegram, Lichess, Modrinth, StackOverflow...\n";
     auto all_platforms = username::LoadPlatforms();
     std::vector<PlatformSpec> subset;
     for (const auto& p : all_platforms) {
-        if (p.name == "GitHub" || p.name == "Telegram" || p.name == "HackerNews" || p.name == "Lichess") {
+        if (p.name == "GitHub" || p.name == "Telegram" || p.name == "Lichess" ||
+            p.name == "Modrinth" || p.name == "Crates.io") {
             subset.push_back(p);
         }
     }
@@ -144,27 +237,30 @@ void RunLiveSmokeTest() {
     }
     assert(confirmed >= 1);
 
-    std::cout << "[LIVE] Testing Email OSINT (DNS MX/SPF + Gravatar)...\n";
+    std::cout << "[LIVE] Testing Email OSINT (DNS MX/SPF/DKIM + Gravatar + Cavalier)...\n";
     auto em = email::AnalyzeEmail("octocat@github.com", settings, nullptr);
     assert(em.syntax_valid);
     assert(!em.mx_records.empty());
-    std::cout << "  - Email provider: " << em.provider_hint << ", MX count: " << em.mx_records.size() << "\n";
+    std::cout << "  - Email provider: " << em.provider_hint << ", Cavalier=" << em.stealer_intel_summary << "\n";
 
-    std::cout << "[LIVE] Testing Domain/IP OSINT (8.8.8.8 + github.com)...\n";
+    std::cout << "[LIVE] Testing Domain/IP OSINT (8.8.8.8)...\n";
     auto net_ip = network::AnalyzeDomainOrIp("8.8.8.8", settings, nullptr);
     assert(net_ip.is_ip);
-    std::cout << "  - 8.8.8.8 GeoOK=" << net_ip.geo_ok << " Country=" << net_ip.country << " WHOIS=" << net_ip.whois_server << "\n";
+    std::cout << "  - 8.8.8.8 GeoOK=" << net_ip.geo_ok << " Country=" << net_ip.country
+              << " WHOIS=" << net_ip.whois_server << " RDAP=" << net_ip.rdap_handle << "\n";
 }
 
-} // namespace
+}
 
 int main(int argc, char** argv) {
     TestCryptoAndUtils();
     TestPhoneOsint();
     TestUsernameEvaluation();
+    TestImageAndCropMatcher();
     TestReportExporter();
 
     if (argc > 1 && std::string(argv[1]) == "--live") {
+        TestConcurrentTasks();
         RunLiveSmokeTest();
     }
 

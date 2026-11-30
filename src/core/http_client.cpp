@@ -53,12 +53,21 @@ void ParseRawHeaders(std::wstring_view raw_headers, std::map<std::string, std::s
     }
 }
 
-} // namespace
-
-HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts) {
+HttpResponse ExecuteWinHttp(
+    std::string_view url,
+    const wchar_t* verb,
+    const std::wstring& extra_headers,
+    const void* post_data,
+    DWORD post_size,
+    const HttpRequestOptions& opts) {
     HttpResponse res;
     const auto t0 = std::chrono::steady_clock::now();
     res.final_url = std::string(url);
+
+    auto record_latency = [&]() {
+        const auto t1 = std::chrono::steady_clock::now();
+        res.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    };
 
     if (opts.cancel_flag && opts.cancel_flag->load()) {
         res.error_message = "Cancelled";
@@ -91,12 +100,6 @@ HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts) {
     const std::wstring wua = utils::Utf8ToWide(
         opts.user_agent.empty() ? "OSINT-Search/2.0" : opts.user_agent);
 
-    auto record_latency = [&]() {
-        const auto t1 = std::chrono::steady_clock::now();
-        res.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-    };
-
-    // Use DEFAULT_PROXY to avoid 6s WPAD auto-discovery stalls per thread; fall back to NO_PROXY if needed.
     HINTERNET hSession = WinHttpOpen(
         wua.c_str(),
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -141,7 +144,7 @@ HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts) {
     const wchar_t* req_path = (uc.lpszUrlPath && uc.lpszUrlPath[0] != L'\0') ? uc.lpszUrlPath : L"/";
     hRequest = WinHttpOpenRequest(
         hConnect,
-        L"GET",
+        verb,
         req_path,
         nullptr,
         WINHTTP_NO_REFERER,
@@ -164,17 +167,13 @@ HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts) {
     WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
 #endif
 
-    std::wstring extra_headers =
-        L"Accept: " + utils::Utf8ToWide(opts.accept) + L"\r\n"
-        L"Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7\r\n";
-
     if (!WinHttpSendRequest(
             hRequest,
             extra_headers.c_str(),
             static_cast<DWORD>(extra_headers.size()),
-            WINHTTP_NO_REQUEST_DATA,
-            0,
-            0,
+            const_cast<void*>(post_data),
+            post_size,
+            post_size,
             0)) {
         res.error_message = WinHttpErrorString(GetLastError());
         record_latency();
@@ -201,7 +200,6 @@ HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts) {
         res.status_code = static_cast<int>(status_code);
     }
 
-    // Capture effective final URL after any redirects
     DWORD final_url_bytes = 0;
     WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, nullptr, &final_url_bytes);
     if (final_url_bytes > 0) {
@@ -212,7 +210,6 @@ HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts) {
         }
     }
 
-    // Capture raw response headers
     DWORD raw_hdr_bytes = 0;
     WinHttpQueryHeaders(
         hRequest,
@@ -234,7 +231,6 @@ HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts) {
         }
     }
 
-    // Read body safely up to max_body_bytes
     std::string body;
     std::vector<char> chunk(16384);
     DWORD available = 0;
@@ -259,12 +255,56 @@ HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts) {
 
     res.body = std::move(body);
     res.ok = true;
-
-    const auto t1 = std::chrono::steady_clock::now();
-    res.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-
+    record_latency();
     cleanup();
     return res;
 }
 
-} // namespace osint
+}
+
+HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts) {
+    std::wstring headers =
+        L"Accept: " + utils::Utf8ToWide(opts.accept) + L"\r\n"
+        L"Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7\r\n";
+    return ExecuteWinHttp(url, L"GET", headers, WINHTTP_NO_REQUEST_DATA, 0, opts);
+}
+
+HttpResponse HttpPostMultipart(
+    std::string_view url,
+    const std::vector<std::pair<std::string, std::string>>& text_fields,
+    std::string_view file_field_name,
+    std::string_view file_name,
+    std::string_view content_type,
+    const std::vector<uint8_t>& file_bytes,
+    const HttpRequestOptions& opts) {
+    const std::string boundary = "----OSINTSearchBoundary9F4C2A18";
+    std::string payload;
+    payload.reserve(file_bytes.size() + 1024);
+
+    for (const auto& [k, v] : text_fields) {
+        payload += "--" + boundary + "\r\n";
+        payload += "Content-Disposition: form-data; name=\"" + k + "\"\r\n\r\n";
+        payload += v + "\r\n";
+    }
+
+    payload += "--" + boundary + "\r\n";
+    payload += "Content-Disposition: form-data; name=\"" + std::string(file_field_name) +
+               "\"; filename=\"" + std::string(file_name) + "\"\r\n";
+    payload += "Content-Type: " + std::string(content_type) + "\r\n\r\n";
+    payload.append(reinterpret_cast<const char*>(file_bytes.data()), file_bytes.size());
+    payload += "\r\n--" + boundary + "--\r\n";
+
+    std::wstring headers =
+        L"Content-Type: multipart/form-data; boundary=" + utils::Utf8ToWide(boundary) + L"\r\n"
+        L"Accept: application/json, text/plain, */*\r\n";
+
+    return ExecuteWinHttp(
+        url,
+        L"POST",
+        headers,
+        payload.data(),
+        static_cast<DWORD>(payload.size()),
+        opts);
+}
+
+}

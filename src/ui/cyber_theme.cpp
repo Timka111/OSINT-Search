@@ -101,7 +101,6 @@ void DrawCyberBackdrop(
     const ImVec2 end(origin.x + size.x, origin.y + size.y);
     dl->AddRectFilled(origin, end, IM_COL32(6, 9, 15, 255));
 
-    // Tactical background grid
     const float grid_step = 48.0f;
     const ImU32 grid_col = IM_COL32(18, 36, 56, 75);
     for (float x = origin.x; x < end.x; x += grid_step) {
@@ -111,7 +110,6 @@ void DrawCyberBackdrop(
         dl->AddLine(ImVec2(origin.x, y), ImVec2(end.x, y), grid_col, 1.0f);
     }
 
-    // Subtle Matrix hex rain columns
     if (matrix_rain) {
         static constexpr const char kHexGlyphs[] = "0123456789ABCDEF*+#@%";
         const float col_w = 26.0f;
@@ -137,7 +135,6 @@ void DrawCyberBackdrop(
         }
     }
 
-    // Subtle scanline overlay
     if (scanlines) {
         const ImU32 scan_col = IM_COL32(0, 0, 0, 28);
         for (float y = origin.y; y < end.y; y += 4.0f) {
@@ -193,4 +190,4 @@ void DrawSectionHeader(const char* tag, const char* title, ImFont* mono_font) {
     ImGui::Separator();
 }
 
-} // namespace osint::ui
+}

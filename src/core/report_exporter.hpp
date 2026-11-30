@@ -26,7 +26,6 @@ bool WriteReportToFile(
     ExportFormat fmt,
     std::string* err_out = nullptr);
 
-// Opens native Windows Save File dialog; returns saved path (UTF-8) or empty if cancelled.
 std::string PromptAndExportReport(HWND owner, const ScanSession& session, std::string* err_out = nullptr);
 
-} // namespace osint::report
+}

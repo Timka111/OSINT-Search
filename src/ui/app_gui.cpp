@@ -7,10 +7,13 @@
 #include "modules/username_osint.hpp"
 #include "ui/cyber_theme.hpp"
 
+#include <d3d11.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 
 namespace osint::ui {
 
@@ -76,206 +79,372 @@ void KeyValueRow(const char* label, const std::string& value, std::string& toast
     }
 }
 
-} // namespace
+}
 
-AppGui::AppGui(HWND hwnd, float ui_scale, ImFont* ui_font, ImFont* mono_font, ImFont* mono_big_font)
+AppGui::AppGui(HWND hwnd, ID3D11Device* d3d_device, float ui_scale, ImFont* ui_font, ImFont* mono_font, ImFont* mono_big_font)
     : hwnd_(hwnd),
+      d3d_device_(d3d_device),
       ui_scale_(ui_scale > 0.5f ? ui_scale : 1.0f),
       ui_font_(ui_font),
       mono_font_(mono_font),
       mono_big_font_(mono_big_font) {
     platforms_ = username::LoadPlatforms();
     std::snprintf(input_buf_, sizeof(input_buf_), "torvalds");
-    PushLog(LogLevel::Sys, "CORE", "OSINT-Search v2.0 initialized. Loaded " + std::to_string(platforms_.size()) + " username recon signatures.");
-    PushLog(LogLevel::Info, "CORE", "Passive/Open-Source Intelligence mode active. Ready for target acquisition.");
+    PushLog(LogLevel::Sys, "CORE", "OSINT-Search v2.0 initialized. Loaded " + std::to_string(platforms_.size()) + " recon signatures.");
 }
 
 AppGui::~AppGui() {
-    AbortScan();
-    JoinWorker();
+    AbortAllTasks();
+    for (auto& t : tasks_) {
+        if (t && t->worker.joinable()) {
+            t->worker.join();
+        }
+    }
+    tasks_.clear();
+    ReleasePreviewTexture();
 }
 
 void AppGui::PushLog(LogLevel level, const std::string& module, const std::string& msg) {
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    std::lock_guard<std::mutex> lock(log_mutex_);
     logs_.push_back(LogEntry{utils::NowTimeHms(), level, module, msg});
     while (logs_.size() > 500) {
         logs_.pop_front();
     }
 }
 
-void AppGui::AbortScan() {
-    if (scanning_.load()) {
-        cancel_flag_.store(true);
-        PushLog(LogLevel::Warn, "CTRL", "Abort signal dispatched to worker pool...");
+void AppGui::AbortTask(int task_id) {
+    for (auto& t : tasks_) {
+        if (t && t->id == task_id && t->running.load()) {
+            t->cancel.store(true);
+            PushLog(LogLevel::Warn, "CTRL", "Abort signal sent to task #" + std::to_string(task_id));
+        }
     }
 }
 
-void AppGui::JoinWorker() {
-    if (worker_.joinable()) {
-        worker_.join();
+void AppGui::AbortAllTasks() {
+    for (auto& t : tasks_) {
+        if (t && t->running.load()) {
+            t->cancel.store(true);
+        }
     }
+}
+
+void AppGui::ReapFinishedTasks() {
+    for (auto& t : tasks_) {
+        if (!t) continue;
+        if (!t->running.load() && t->worker.joinable()) {
+            t->worker.join();
+        }
+        if (!t->running.load() && !t->recorded_in_history.exchange(true)) {
+            std::lock_guard<std::mutex> lock(t->mtx);
+            history_.insert(history_.begin(), t->session);
+            if (history_.size() > 40) history_.resize(40);
+        }
+    }
+    if (tasks_.size() > 10) {
+        tasks_.erase(
+            std::remove_if(tasks_.begin(), tasks_.end(), [&](const std::shared_ptr<ScanTask>& t) {
+                return t && !t->running.load() && t->id != displayed_task_id_;
+            }),
+            tasks_.end());
+    }
+}
+
+size_t AppGui::CountRunningTasks() const {
+    size_t c = 0;
+    for (const auto& t : tasks_) {
+        if (t && t->running.load()) ++c;
+    }
+    return c;
+}
+
+std::shared_ptr<ScanTask> AppGui::FindActiveTask() {
+    for (auto& t : tasks_) {
+        if (t && t->id == displayed_task_id_) return t;
+    }
+    if (!tasks_.empty()) return tasks_.back();
+    return nullptr;
+}
+
+ScanSession AppGui::SnapshotDisplayedSession() {
+    if (viewing_history_override_) {
+        return history_override_session_;
+    }
+    auto t = FindActiveTask();
+    if (!t) return ScanSession{};
+    std::lock_guard<std::mutex> lock(t->mtx);
+    return t->session;
+}
+
+void AppGui::ReleasePreviewTexture() {
+    if (image_srv_) {
+        image_srv_->Release();
+        image_srv_ = nullptr;
+    }
+}
+
+bool AppGui::LoadPreviewImage(const std::string& utf8_path) {
+    image::LoadedImage img;
+    std::string err;
+    if (!image::LoadImageRgba(utf8_path, img, &err)) {
+        image_load_error_ = err;
+        PushLog(LogLevel::Err, "PHOTO", err);
+        return false;
+    }
+
+    ReleasePreviewTexture();
+    if (d3d_device_ && img.width > 0 && img.height > 0) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(img.width);
+        desc.Height = static_cast<UINT>(img.height);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA sub{};
+        sub.pSysMem = img.rgba.data();
+        sub.SysMemPitch = static_cast<UINT>(img.width * 4);
+
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(d3d_device_->CreateTexture2D(&desc, &sub, &tex)) && tex) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+            srv_desc.Format = desc.Format;
+            srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srv_desc.Texture2D.MipLevels = 1;
+            d3d_device_->CreateShaderResourceView(tex, &srv_desc, &image_srv_);
+            tex->Release();
+        }
+    }
+
+    loaded_image_ = std::move(img);
+    crop_rect_ = {0.0f, 0.0f, 1.0f, 1.0f};
+    image_load_error_.clear();
+    PushLog(LogLevel::Sys, "PHOTO",
+            "Loaded image: " + loaded_image_.file_name + " (" +
+            std::to_string(loaded_image_.width) + "x" + std::to_string(loaded_image_.height) + ")");
+    return true;
 }
 
 void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
     const std::string target = utils::Trim(raw_target);
     if (target.empty()) {
-        status_toast_ = "Введите цель (номер, ник, e-mail или домен/IP)";
+        status_toast_ = "Введите цель (номер, ник, e-mail, домен/IP или путь к фото)";
         toast_timer_ = 2.5f;
         return;
     }
 
-    if (scanning_.load()) {
-        AbortScan();
-    }
-    JoinWorker();
-
     TargetKind kind = (forced_kind == TargetKind::Auto) ? utils::DetectTargetKind(target) : forced_kind;
-
-    cancel_flag_.store(false);
-    scanning_.store(true);
-    progress_done_.store(0);
-    progress_total_.store(0);
-
-    {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        current_session_ = ScanSession{};
-        current_session_.id = next_session_id_++;
-        current_session_.timestamp = utils::NowTimestamp();
-        current_session_.target = target;
-        current_session_.kind = kind;
-        selected_hit_idx_ = -1;
-        live_phase_ = "RECON ACTIVE // " + utils::TargetKindLabel(kind);
+    if (kind == TargetKind::Image) {
+        if (LoadPreviewImage(target)) {
+            active_tab_ = NavTab::PhotoIntel;
+            StartImageScan(reverse_upload_enabled_, local_folder_buf_);
+        }
+        return;
     }
 
-    // Switch automatically to relevant module tab when triggered from Full Recon or specific tab
-    if (active_tab_ == NavTab::FullRecon) {
-        // Stay on FullRecon where summary updates live, or user can inspect detailed tabs
-    } else if (kind == TargetKind::Phone && active_tab_ != NavTab::PhoneIntel) {
-        active_tab_ = NavTab::PhoneIntel;
-    } else if (kind == TargetKind::Username && active_tab_ != NavTab::UserHunter) {
-        active_tab_ = NavTab::UserHunter;
-    } else if (kind == TargetKind::Email && active_tab_ != NavTab::EmailIntel) {
-        active_tab_ = NavTab::EmailIntel;
-    } else if (kind == TargetKind::DomainOrIp && active_tab_ != NavTab::NetWhois) {
-        active_tab_ = NavTab::NetWhois;
+    auto task = std::make_shared<ScanTask>();
+    task->id = next_session_id_++;
+    task->target = target;
+    task->kind = kind;
+    task->phase = "RECON ACTIVE // " + utils::TargetKindLabel(kind);
+    task->session.id = task->id;
+    task->session.timestamp = utils::NowTimestamp();
+    task->session.target = target;
+    task->session.kind = kind;
+
+    tasks_.push_back(task);
+    displayed_task_id_ = task->id;
+    viewing_history_override_ = false;
+    selected_hit_idx_ = -1;
+
+    if (active_tab_ != NavTab::FullRecon) {
+        if (kind == TargetKind::Phone) active_tab_ = NavTab::PhoneIntel;
+        else if (kind == TargetKind::Username) active_tab_ = NavTab::UserHunter;
+        else if (kind == TargetKind::Email) active_tab_ = NavTab::EmailIntel;
+        else if (kind == TargetKind::DomainOrIp) active_tab_ = NavTab::NetWhois;
     }
 
-    PushLog(LogLevel::Sys, "DISPATCH", "Target locked: [" + target + "] -> Mode: " + utils::TargetKindLabel(kind));
+    PushLog(LogLevel::Sys, "TASK#" + std::to_string(task->id),
+            "Started [" + target + "] (" + utils::TargetKindLabel(kind) + ")");
 
     const AppSettings cfg = settings_;
     const auto platforms_snapshot = platforms_;
 
-    worker_ = std::thread([this, target, kind, cfg, platforms_snapshot]() {
+    task->worker = std::thread([this, task, target, kind, cfg, platforms_snapshot]() {
         const auto t0 = std::chrono::steady_clock::now();
+        try {
+            if (kind == TargetKind::Phone) {
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->phase = "ANALYZING NUMBER PLAN & PREFIXES";
+                }
+                task->total.store(1);
+                PhoneIntel p = phone::AnalyzePhoneNumber(target);
+                task->done.store(1);
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->session.has_phone = true;
+                    task->session.phone = p;
+                }
+                PushLog(LogLevel::Hit, "PHONE",
+                        "#" + std::to_string(task->id) + " " + p.normalized_e164 + " -> " + p.country_name + " | " + p.operator_name);
+            } else if (kind == TargetKind::Username) {
+                size_t active_cnt = 0;
+                for (const auto& p : platforms_snapshot) {
+                    if (p.enabled) ++active_cnt;
+                }
+                task->total.store(active_cnt);
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->phase = "HUNTING ACROSS " + std::to_string(active_cnt) + " SOURCES";
+                }
 
-        if (kind == TargetKind::Phone) {
-            {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                live_phase_ = "ANALYZING NUMBER PLAN & PREFIXES";
-            }
-            progress_total_.store(1);
-            PhoneIntel p = phone::AnalyzePhoneNumber(target);
-            progress_done_.store(1);
-            {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                current_session_.has_phone = true;
-                current_session_.phone = p;
-            }
-            PushLog(LogLevel::Hit, "PHONE",
-                    "Decoded " + p.normalized_e164 + " -> " + p.country_name + " | " + p.operator_name + " | " + p.region);
-        } else if (kind == TargetKind::Username) {
-            size_t active_cnt = 0;
-            for (const auto& p : platforms_snapshot) {
-                if (p.enabled) ++active_cnt;
-            }
-            progress_total_.store(active_cnt);
-            {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                live_phase_ = "HUNTING USERNAME ACROSS " + std::to_string(active_cnt) + " SOURCES";
-            }
+                auto hits = username::HuntUsername(
+                    target,
+                    platforms_snapshot,
+                    cfg,
+                    &task->cancel,
+                    [this, task](const UsernameHit& hit, size_t done, size_t total) {
+                        task->done.store(done);
+                        task->total.store(total);
+                        {
+                            std::lock_guard<std::mutex> lock(task->mtx);
+                            task->session.username_hits.push_back(hit);
+                        }
+                        if (hit.status == MatchStatus::Confirmed) {
+                            PushLog(LogLevel::Hit, "USER#" + std::to_string(task->id),
+                                    "[+] " + hit.platform + " (" + std::to_string(hit.latency_ms) + "ms) -> " + hit.profile_url);
+                        } else if (hit.status == MatchStatus::Probable) {
+                            PushLog(LogLevel::Warn, "USER#" + std::to_string(task->id),
+                                    "[?] " + hit.platform + " probable -> " + hit.profile_url);
+                        }
+                    });
 
-            auto hits = username::HuntUsername(
-                target,
-                platforms_snapshot,
-                cfg,
-                &cancel_flag_,
-                [this](const UsernameHit& hit, size_t done, size_t total) {
-                    progress_done_.store(done);
-                    progress_total_.store(total);
-                    {
-                        std::lock_guard<std::mutex> lock(data_mutex_);
-                        current_session_.username_hits.push_back(hit);
-                    }
-                    if (hit.status == MatchStatus::Confirmed) {
-                        PushLog(LogLevel::Hit, "USER",
-                                "[+] " + hit.platform + " (" + std::to_string(hit.latency_ms) + "ms) -> " + hit.profile_url);
-                    } else if (hit.status == MatchStatus::Probable) {
-                        PushLog(LogLevel::Warn, "USER",
-                                "[?] " + hit.platform + " probable match -> " + hit.profile_url);
-                    } else if (hit.status == MatchStatus::BlockedOrWaf) {
-                        PushLog(LogLevel::Warn, "USER",
-                                "[!] " + hit.platform + " WAF/RateLimit (HTTP " + std::to_string(hit.http_code) + ")");
-                    }
+                std::sort(hits.begin(), hits.end(), [](const UsernameHit& a, const UsernameHit& b) {
+                    if (a.status != b.status) return static_cast<int>(a.status) < static_cast<int>(b.status);
+                    return a.platform < b.platform;
                 });
-
-            // Sort final hits: Confirmed -> Probable -> Blocked -> NotFound -> Error
-            std::sort(hits.begin(), hits.end(), [](const UsernameHit& a, const UsernameHit& b) {
-                if (a.status != b.status) return static_cast<int>(a.status) < static_cast<int>(b.status);
-                return a.platform < b.platform;
-            });
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            current_session_.username_hits = std::move(hits);
-        } else if (kind == TargetKind::Email) {
-            progress_total_.store(3);
-            {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                live_phase_ = "DNS MX/SPF/DMARC & GRAVATAR RECON";
+                std::lock_guard<std::mutex> lock(task->mtx);
+                task->session.username_hits = std::move(hits);
+            } else if (kind == TargetKind::Email) {
+                task->total.store(4);
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->phase = "DNS MX/SPF/DMARC/DKIM & BREACH CHECK";
+                }
+                EmailIntel em = email::AnalyzeEmail(target, cfg, &task->cancel);
+                task->done.store(4);
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->session.has_email = true;
+                    task->session.email = em;
+                }
+                PushLog(em.syntax_valid ? LogLevel::Hit : LogLevel::Err, "EMAIL",
+                        "#" + std::to_string(task->id) + " " + em.email + " | " + em.provider_hint);
+            } else if (kind == TargetKind::DomainOrIp) {
+                task->total.store(5);
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->phase = "DNS / GEOIP / WHOIS / RDAP / CT LOGS";
+                }
+                NetworkIntel net = network::AnalyzeDomainOrIp(target, cfg, &task->cancel);
+                task->done.store(5);
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->session.has_network = true;
+                    task->session.network = net;
+                }
+                PushLog(LogLevel::Hit, "NET",
+                        "#" + std::to_string(task->id) + " " + net.target +
+                        (net.geo_ok ? (" | " + net.country + " / " + net.asn) : ""));
             }
-            EmailIntel em = email::AnalyzeEmail(target, cfg, &cancel_flag_);
-            progress_done_.store(3);
-            {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                current_session_.has_email = true;
-                current_session_.email = em;
-            }
-            PushLog(em.syntax_valid ? LogLevel::Hit : LogLevel::Err, "EMAIL",
-                    em.email + " | Provider: " + em.provider_hint +
-                    " | MX: " + std::to_string(em.mx_records.size()) +
-                    (em.gravatar_found ? " | Gravatar: FOUND" : ""));
-        } else if (kind == TargetKind::DomainOrIp) {
-            progress_total_.store(4);
-            {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                live_phase_ = "DNS / GEOIP / WHOIS PORT 43 RECON";
-            }
-            NetworkIntel net = network::AnalyzeDomainOrIp(target, cfg, &cancel_flag_);
-            progress_done_.store(4);
-            {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                current_session_.has_network = true;
-                current_session_.network = net;
-            }
-            PushLog(LogLevel::Hit, "NET",
-                    net.target + " | IP: " + (net.ipv4_records.empty() ? net.geo_ip : net.ipv4_records.front()) +
-                    (net.geo_ok ? (" | " + net.country + " / " + net.asn) : ""));
+        } catch (const std::exception& ex) {
+            PushLog(LogLevel::Err, "TASK#" + std::to_string(task->id), std::string("Exception: ") + ex.what());
+        } catch (...) {
+            PushLog(LogLevel::Err, "TASK#" + std::to_string(task->id), "Unknown worker error");
         }
 
         const auto t1 = std::chrono::steady_clock::now();
         const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-
         {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            current_session_.duration_ms = elapsed;
-            history_.insert(history_.begin(), current_session_);
-            if (history_.size() > 30) history_.resize(30);
-            live_phase_ = cancel_flag_.load()
-                ? "ABORTED BY OPERATOR"
+            std::lock_guard<std::mutex> lock(task->mtx);
+            task->session.duration_ms = elapsed;
+            task->phase = task->cancel.load()
+                ? "ABORTED"
                 : ("COMPLETE // " + std::to_string(elapsed) + " ms");
         }
+        PushLog(task->cancel.load() ? LogLevel::Warn : LogLevel::Sys, "DONE",
+                "Task #" + std::to_string(task->id) + " finished in " + std::to_string(elapsed) + " ms.");
+        task->running.store(false);
+    });
+}
 
-        PushLog(cancel_flag_.load() ? LogLevel::Warn : LogLevel::Sys, "DONE",
-                "Scan finished in " + std::to_string(elapsed) + " ms.");
-        scanning_.store(false);
+void AppGui::StartImageScan(bool upload_reverse_search, const std::string& local_folder) {
+    if (loaded_image_.rgba.empty()) {
+        status_toast_ = "Сначала откройте изображение";
+        toast_timer_ = 2.0f;
+        return;
+    }
+
+    auto task = std::make_shared<ScanTask>();
+    task->id = next_session_id_++;
+    task->target = loaded_image_.file_name;
+    task->kind = TargetKind::Image;
+    task->phase = "PHOTO FORENSICS & REVERSE SEARCH";
+    task->total.store(3);
+    task->session.id = task->id;
+    task->session.timestamp = utils::NowTimestamp();
+    task->session.target = loaded_image_.file_name;
+    task->session.kind = TargetKind::Image;
+
+    tasks_.push_back(task);
+    displayed_task_id_ = task->id;
+    viewing_history_override_ = false;
+
+    const image::LoadedImage img_copy = loaded_image_;
+    const image::CropRectNorm crop_copy = crop_rect_;
+    const AppSettings cfg = settings_;
+
+    PushLog(LogLevel::Sys, "PHOTO#" + std::to_string(task->id),
+            "Scanning " + img_copy.file_name + (upload_reverse_search ? " + Reverse Search" : ""));
+
+    task->worker = std::thread([this, task, img_copy, crop_copy, upload_reverse_search, local_folder, cfg]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            ImageIntel intel = image::AnalyzeAndReverseSearchImage(
+                img_copy,
+                crop_copy,
+                upload_reverse_search,
+                local_folder,
+                cfg,
+                &task->cancel);
+            task->done.store(3);
+            {
+                std::lock_guard<std::mutex> lock(task->mtx);
+                task->session.has_image = true;
+                task->session.image = intel;
+            }
+            PushLog(LogLevel::Hit, "PHOTO#" + std::to_string(task->id),
+                    "dHash=" + intel.dhash_hex +
+                    (intel.has_gps ? " | GPS FOUND" : "") +
+                    (!intel.uploaded_url.empty() ? (" | Upload OK -> " + intel.uploaded_url) : "") +
+                    (!intel.local_matches.empty() ? (" | Local matches: " + std::to_string(intel.local_matches.size())) : ""));
+        } catch (const std::exception& ex) {
+            PushLog(LogLevel::Err, "PHOTO#" + std::to_string(task->id), std::string("Exception: ") + ex.what());
+        } catch (...) {
+            PushLog(LogLevel::Err, "PHOTO#" + std::to_string(task->id), "Unknown image worker error");
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        {
+            std::lock_guard<std::mutex> lock(task->mtx);
+            task->session.duration_ms = elapsed;
+            task->phase = task->cancel.load() ? "ABORTED" : ("COMPLETE // " + std::to_string(elapsed) + " ms");
+        }
+        task->running.store(false);
     });
 }
 
@@ -334,7 +503,10 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             leaves.push_back({"Gravatar: " + e.gravatar_name, "VERIFIED PROFILE", e.gravatar_url, {}, colors::NeonGreen, 17.0f, false});
         }
         for (const auto& gh : e.github_accounts) {
-            leaves.push_back({"GitHub: " + gh, "PUBLIC COMMIT/USER", "", {}, colors::NeonGreen, 16.0f, false});
+            leaves.push_back({"GitHub: " + gh, "PUBLIC USER", "", {}, colors::NeonGreen, 16.0f, false});
+        }
+        if (e.stealer_intel_found) {
+            leaves.push_back({"Stealer Logs Match", e.stealer_intel_summary, "", {}, colors::NeonRed, 16.0f, false});
         }
         for (const auto& mx : e.mx_records) {
             leaves.push_back({mx, "MX SERVER", "", {}, colors::NeonPurple, 13.0f, false});
@@ -355,8 +527,24 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         if (!n.registrar.empty()) {
             leaves.push_back({n.registrar, "WHOIS REGISTRAR", "", {}, colors::NeonPurple, 15.0f, false});
         }
-        for (const auto& ns : n.ns_records) {
-            leaves.push_back({ns, "NAMESERVER", "", {}, colors::NeonCyan, 13.0f, false});
+        for (size_t i = 0; i < std::min<size_t>(n.subdomains.size(), 8); ++i) {
+            leaves.push_back({n.subdomains[i], "SUBDOMAIN (CT)", "", {}, colors::NeonCyan, 12.0f, false});
+        }
+    }
+
+    if (s.has_image) {
+        const auto& im = s.image;
+        if (!im.camera_model.empty()) {
+            leaves.push_back({im.camera_make + " " + im.camera_model, "CAMERA EXIF", "", {}, colors::NeonAmber, 16.0f, false});
+        }
+        if (im.has_gps) {
+            leaves.push_back({"GPS EXIF", std::to_string(im.gps_lat) + ", " + std::to_string(im.gps_lon), "", {}, colors::NeonRed, 17.0f, false});
+        }
+        for (const auto& [lbl, url] : im.reverse_links) {
+            leaves.push_back({lbl, "IMAGE SEARCH", url, {}, colors::NeonCyan, 14.0f, false});
+        }
+        for (const auto& m : im.local_matches) {
+            leaves.push_back({m.file_name, "LOCAL MATCH " + std::to_string(static_cast<int>(m.similarity_pct)) + "%", "", {}, colors::NeonGreen, 15.0f, false});
         }
     }
 
@@ -372,6 +560,8 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
 }
 
 void AppGui::RenderFrame(float time_sec, float display_w, float display_h) {
+    ReapFinishedTasks();
+
     if (toast_timer_ > 0.0f) {
         toast_timer_ -= ImGui::GetIO().DeltaTime;
         if (toast_timer_ <= 0.0f) status_toast_.clear();
@@ -387,7 +577,6 @@ void AppGui::RenderFrame(float time_sec, float display_w, float display_h) {
     ImGui::Begin("##OSINT_ROOT", nullptr, root_flags);
     ImGui::PopStyleVar();
 
-    // Draw cyber backdrop behind workspace
     DrawCyberBackdrop(
         ImGui::GetWindowDrawList(),
         ImVec2(0, 0),
@@ -397,8 +586,11 @@ void AppGui::RenderFrame(float time_sec, float display_w, float display_h) {
         settings_.enable_scanlines);
 
     RenderTopHud(time_sec);
+    if (!tasks_.empty()) {
+        RenderTaskStrip();
+    }
 
-    const float console_h = show_console_ ? (168.0f * ui_scale_) : (36.0f * ui_scale_);
+    const float console_h = show_console_ ? (160.0f * ui_scale_) : (36.0f * ui_scale_);
     const float body_h = std::max(200.0f * ui_scale_, ImGui::GetContentRegionAvail().y - console_h - 8.0f * ui_scale_);
 
     ImGui::BeginChild("##MAIN_BODY", ImVec2(0, body_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
@@ -413,19 +605,25 @@ void AppGui::RenderFrame(float time_sec, float display_w, float display_h) {
 }
 
 void AppGui::RenderTopHud(float time_sec) {
-    const bool is_busy = scanning_.load();
-    std::string phase;
-    ScanSession snap;
-    {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        phase = live_phase_;
-        snap = current_session_;
+    const size_t running_cnt = CountRunningTasks();
+    const bool is_busy = running_cnt > 0;
+    auto active_t = FindActiveTask();
+    std::string phase = "IDLE // AWAITING TARGET";
+    size_t done = 0;
+    size_t total = 0;
+    bool cur_running = false;
+    if (active_t) {
+        std::lock_guard<std::mutex> lock(active_t->mtx);
+        phase = active_t->phase;
+        done = active_t->done.load();
+        total = active_t->total.load();
+        cur_running = active_t->running.load();
     }
+    ScanSession snap = SnapshotDisplayedSession();
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.035f, 0.055f, 0.094f, 0.96f));
     ImGui::BeginChild("##TOP_HUD", ImVec2(0, 78.0f * ui_scale_), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
 
-    // Radar animation + Brand Title
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     const float rad = 22.0f * ui_scale_;
     DrawRadarPulse(ImGui::GetWindowDrawList(), ImVec2(p0.x + 26.0f * ui_scale_, p0.y + 27.0f * ui_scale_), rad, time_sec, is_busy);
@@ -439,19 +637,18 @@ void AppGui::RenderTopHud(float time_sec) {
     DrawStatusPill("v2.0 CYBER RECON", colors::NeonCyan);
 
     if (mono_font_) ImGui::PushFont(mono_font_);
-    ImGui::TextColored(is_busy ? colors::NeonGreen : colors::TextMuted, "STATE: %s", phase.c_str());
+    ImGui::TextColored(cur_running ? colors::NeonGreen : colors::TextMuted, "STATE: %s", phase.c_str());
     if (mono_font_) ImGui::PopFont();
     ImGui::EndGroup();
 
-    // Right side command bar
     ImGui::SameLine(355.0f * ui_scale_);
     ImGui::BeginGroup();
     const float avail_w = ImGui::GetContentRegionAvail().x;
-    const float btns_w = 340.0f * ui_scale_;
-    ImGui::SetNextItemWidth(std::max(150.0f * ui_scale_, avail_w - btns_w));
+    const float btns_w = 365.0f * ui_scale_;
+    ImGui::SetNextItemWidth(std::max(140.0f * ui_scale_, avail_w - btns_w));
     bool enter_pressed = ImGui::InputTextWithHint(
         "##GLOBAL_TARGET",
-        "Введите номер (+7999...), @username, e-mail или домен/IP...",
+        "Введите номер (+7999...), @username, e-mail, домен/IP или путь к фото...",
         input_buf_,
         sizeof(input_buf_),
         ImGuiInputTextFlags_EnterReturnsTrue);
@@ -461,25 +658,25 @@ void AppGui::RenderTopHud(float time_sec) {
     DrawStatusPill(utils::TargetKindLabel(detected).c_str(), colors::NeonCyan);
 
     ImGui::SameLine();
-    const float scan_w = 118.0f * ui_scale_;
-    if (!is_busy) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.55f, 0.36f, 0.85f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.0f, 0.78f, 0.50f, 0.95f));
-        if (ImGui::Button("SCAN [ENTER]", ImVec2(scan_w, 0.0f)) || enter_pressed) {
-            StartScan(TargetKind::Auto, input_buf_);
-        }
-        ImGui::PopStyleColor(2);
-    } else {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.55f, 0.36f, 0.85f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.0f, 0.78f, 0.50f, 0.95f));
+    if (ImGui::Button("SCAN [ENTER]", ImVec2(118.0f * ui_scale_, 0.0f)) || enter_pressed) {
+        StartScan(TargetKind::Auto, input_buf_);
+    }
+    ImGui::PopStyleColor(2);
+
+    if (is_busy) {
+        ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.12f, 0.24f, 0.90f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.18f, 0.32f, 1.0f));
-        if (ImGui::Button("ABORT SCAN", ImVec2(scan_w, 0.0f))) {
-            AbortScan();
+        if (ImGui::Button("ABORT ALL", ImVec2(92.0f * ui_scale_, 0.0f))) {
+            AbortAllTasks();
         }
         ImGui::PopStyleColor(2);
     }
 
     ImGui::SameLine();
-    if (ImGui::Button("EXPORT", ImVec2(82.0f * ui_scale_, 0.0f))) {
+    if (ImGui::Button("EXPORT", ImVec2(80.0f * ui_scale_, 0.0f))) {
         if (snap.target.empty()) {
             status_toast_ = "Сначала выполните поиск";
             toast_timer_ = 2.0f;
@@ -496,23 +693,66 @@ void AppGui::RenderTopHud(float time_sec) {
         }
     }
 
-    // Progress bar / toast under top input
-    const size_t done = progress_done_.load();
-    const size_t total = progress_total_.load();
-    if (is_busy && total > 0) {
+    if (cur_running && total > 0) {
         const float frac = static_cast<float>(done) / static_cast<float>(total);
         char overlay[64];
         std::snprintf(overlay, sizeof(overlay), "%zu / %zu", done, total);
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram, colors::NeonGreen);
-        ImGui::ProgressBar(frac, ImVec2(avail_w - 16.0f, 14.0f), overlay);
+        ImGui::ProgressBar(frac, ImVec2(avail_w - 16.0f, 14.0f * ui_scale_), overlay);
         ImGui::PopStyleColor();
     } else if (!status_toast_.empty()) {
         ImGui::TextColored(colors::NeonGreen, "[OK] %s", status_toast_.c_str());
     } else {
-        ImGui::TextColored(colors::TextMuted, "Passive OSINT | WinHTTP TLS | Native DNS & WHOIS | Static C++20 Build");
+        ImGui::TextColored(colors::TextMuted, "Active tasks: %zu | Concurrent Recon | %zu Sources | Photo & Crop Search",
+                           running_cnt, platforms_.size());
     }
     ImGui::EndGroup();
 
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
+void AppGui::RenderTaskStrip() {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.030f, 0.048f, 0.082f, 0.94f));
+    ImGui::BeginChild("##TASK_STRIP", ImVec2(0, 34.0f * ui_scale_), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::TextColored(colors::NeonCyan, "TASKS:");
+    for (size_t i = 0; i < tasks_.size(); ++i) {
+        const auto& t = tasks_[i];
+        if (!t) continue;
+        ImGui::SameLine();
+        ImGui::PushID(t->id);
+        const bool is_sel = (!viewing_history_override_ && displayed_task_id_ == t->id);
+        const bool is_run = t->running.load();
+        ImVec4 col = is_run ? colors::NeonAmber : colors::NeonGreen;
+        if (is_sel) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(col.x, col.y, col.z, 0.25f));
+            ImGui::PushStyleColor(ImGuiCol_Border, col);
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.06f, 0.10f, 0.16f, 0.8f));
+            ImGui::PushStyleColor(ImGuiCol_Border, colors::BorderDim);
+        }
+        std::string lbl = "#" + std::to_string(t->id) + " " + t->target;
+        if (is_run && t->total.load() > 0) {
+            lbl += " (" + std::to_string(t->done.load()) + "/" + std::to_string(t->total.load()) + ")";
+        }
+        if (ImGui::SmallButton(lbl.c_str())) {
+            displayed_task_id_ = t->id;
+            viewing_history_override_ = false;
+            if (t->kind == TargetKind::Phone) active_tab_ = NavTab::PhoneIntel;
+            else if (t->kind == TargetKind::Username) active_tab_ = NavTab::UserHunter;
+            else if (t->kind == TargetKind::Email) active_tab_ = NavTab::EmailIntel;
+            else if (t->kind == TargetKind::DomainOrIp) active_tab_ = NavTab::NetWhois;
+            else if (t->kind == TargetKind::Image) active_tab_ = NavTab::PhotoIntel;
+        }
+        ImGui::PopStyleColor(2);
+        if (is_run) {
+            ImGui::SameLine(0.0f, 2.0f);
+            if (ImGui::SmallButton("x")) {
+                AbortTask(t->id);
+            }
+        }
+        ImGui::PopID();
+    }
     ImGui::EndChild();
     ImGui::PopStyleColor();
 }
@@ -533,8 +773,9 @@ void AppGui::RenderSidebar() {
         {NavTab::UserHunter,    "03", "USER HUNTER"},
         {NavTab::EmailIntel,    "04", "EMAIL & HASH"},
         {NavTab::NetWhois,      "05", "NET / WHOIS"},
-        {NavTab::LinkGraph,     "06", "LINK GRAPH"},
-        {NavTab::HistoryConfig, "07", "HISTORY & CFG"},
+        {NavTab::PhotoIntel,    "06", "PHOTO / CROP"},
+        {NavTab::LinkGraph,     "07", "LINK GRAPH"},
+        {NavTab::HistoryConfig, "08", "HISTORY & CFG"},
     };
 
     for (const auto& item : items) {
@@ -561,14 +802,7 @@ void AppGui::RenderSidebar() {
     ImGui::TextColored(colors::NeonCyan, "// TELEMETRY");
     if (mono_font_) ImGui::PopFont();
 
-    ScanSession snap;
-    size_t hist_cnt = 0;
-    {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        snap = current_session_;
-        hist_cnt = history_.size();
-    }
-
+    ScanSession snap = SnapshotDisplayedSession();
     int confirmed = 0;
     int probable = 0;
     for (const auto& h : snap.username_hits) {
@@ -580,33 +814,27 @@ void AppGui::RenderSidebar() {
     ImGui::TextWrapped("%s", snap.target.empty() ? "<none>" : snap.target.c_str());
     ImGui::TextColored(colors::TextMuted, "Sources: %zu", platforms_.size());
     ImGui::TextColored(colors::NeonGreen, "Hits: %d (+%d prob)", confirmed, probable);
-    ImGui::TextColored(colors::TextMuted, "History: %zu scans", hist_cnt);
+    ImGui::TextColored(colors::TextMuted, "History: %zu scans", history_.size());
+    ImGui::TextColored(colors::TextMuted, "Running: %zu tasks", CountRunningTasks());
     ImGui::TextColored(colors::TextMuted, "Threads: %d", settings_.threads);
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::TextColored(colors::TextMuted, "ETHICS NOTICE:");
-    ImGui::TextWrapped("Только открытые источники (OSINT). Без обхода авторизации и закрытых баз.");
 
     ImGui::EndChild();
     ImGui::PopStyleColor();
 }
 
 void AppGui::RenderActiveWorkspace(float time_sec) {
-    ScanSession snap;
-    const bool is_busy = scanning_.load();
-    {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        snap = current_session_;
-    }
+    ScanSession snap = SnapshotDisplayedSession();
+    auto t = FindActiveTask();
+    const bool cur_running = (!viewing_history_override_ && t && t->running.load());
 
-    ImGui::BeginChild("##WORKSPACE", ImVec2(0, 0), true);
+    ImGui::BeginChild("##WORKSPACE", ImVec2(0, 0), ImGuiChildFlags_Borders);
     switch (active_tab_) {
-        case NavTab::FullRecon: RenderTabFullRecon(snap, is_busy); break;
+        case NavTab::FullRecon: RenderTabFullRecon(snap, cur_running); break;
         case NavTab::PhoneIntel: RenderTabPhone(snap); break;
-        case NavTab::UserHunter: RenderTabUserHunter(snap, is_busy); break;
+        case NavTab::UserHunter: RenderTabUserHunter(snap, cur_running); break;
         case NavTab::EmailIntel: RenderTabEmail(snap); break;
         case NavTab::NetWhois: RenderTabNetWhois(snap); break;
+        case NavTab::PhotoIntel: RenderTabPhoto(snap, cur_running); break;
         case NavTab::LinkGraph: RenderTabLinkGraph(snap, time_sec); break;
         case NavTab::HistoryConfig: RenderTabHistoryConfig(); break;
     }
@@ -617,8 +845,8 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
     DrawSectionHeader("01", "UNIFIED RECON COMMAND CENTER", mono_font_);
 
     ImGui::TextWrapped(
-        "Универсальный ввод автоматически определяет тип цели: номер телефона, никнейм, e-mail или домен/IP-адрес. "
-        "Выберите быстрый пресет для демонстрации или введите собственную цель сверху.");
+        "Универсальный ввод автоматически определяет тип цели: номер телефона, никнейм, e-mail, домен/IP или путь к изображению. "
+        "Можно запускать несколько задач одновременно — они выполняются параллельно без блокировки интерфейса.");
     ImGui::Spacing();
 
     struct Preset { const char* label; const char* value; TargetKind kind; };
@@ -627,7 +855,7 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
         {"Phone KZ (+7 701)", "+7 701 555 01 44", TargetKind::Phone},
         {"Username (torvalds)", "torvalds", TargetKind::Username},
         {"Username (durov)", "durov", TargetKind::Username},
-        {"Email (Gravatar/DNS)", "octocat@github.com", TargetKind::Email},
+        {"Email (octocat)", "octocat@github.com", TargetKind::Email},
         {"Domain (github.com)", "github.com", TargetKind::DomainOrIp},
         {"IP (8.8.8.8)", "8.8.8.8", TargetKind::DomainOrIp},
     };
@@ -638,6 +866,10 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
             std::snprintf(input_buf_, sizeof(input_buf_), "%s", presets[i].value);
             StartScan(presets[i].kind, presets[i].value);
         }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Photo Search [06]")) {
+        active_tab_ = NavTab::PhotoIntel;
     }
 
     ImGui::Spacing();
@@ -651,17 +883,16 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
         ImGui::TextColored(colors::NeonGreen, ">> SYSTEM READY FOR OSINT COLLECTION");
         if (mono_big_font_) ImGui::PopFont();
         ImGui::Spacing();
-        ImGui::BulletText("Phone Intel: страна, ISO, оператор, регион (РФ/СНГ DEF+ABC и 90+ стран мира), часовой пояс, ссылки на мессенджеры и дорки.");
-        ImGui::BulletText("Username Hunter: параллельный поиск по %zu+ открытым площадкам и JSON API (GitHub, Telegram, GitLab, Codeberg, Habr, Steam, Chess, Lichess, Bluesky и др.).", platforms_.size());
-        ImGui::BulletText("Email & Hash: синтаксис, одноразовые домены, MX/SPF/DMARC через Windows DNS, MD5/SHA256, Gravatar и поиск публичных коммитов GitHub.");
-        ImGui::BulletText("Net / WHOIS: DNS A/AAAA/MX/NS/TXT, GeoIP/ASN, нативный порт-43 WHOIS клиент, аудит HTTP Security заголовков.");
-        ImGui::BulletText("Link Graph & Export: интерактивный граф связей и экспорт досье в HTML / JSON / Markdown.");
+        ImGui::BulletText("Phone Intel: 120+ стран, полная сетка DEF/ABC РФ (900-999 + города) и СНГ, форматы и поисковые переходы.");
+        ImGui::BulletText("Username Hunter: параллельный поиск по %zu+ площадкам и JSON API.", platforms_.size());
+        ImGui::BulletText("Email & Hash: MX/SPF/DMARC/DKIM, MD5/SHA256, Gravatar, GitHub и проверка по базе инфостиллеров Cavalier.");
+        ImGui::BulletText("Net / WHOIS: DNS, мульти-провайдер GeoIP/ASN, WHOIS порт 43, RDAP и поддомены из CT-логов crt.sh.");
+        ImGui::BulletText("Photo / Crop: EXIF/GPS/dHash анализ, выделение части фото для обратного поиска (Yandex, Google Lens, Bing, TinEye) и поиск фрагмента в папке.");
         ImGui::EndChild();
         ImGui::PopStyleColor();
         return;
     }
 
-    // KPI strip
     int conf = 0, prob = 0;
     for (const auto& h : s.username_hits) {
         if (h.status == MatchStatus::Confirmed) ++conf;
@@ -715,6 +946,19 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
 
     if (s.has_network) {
         RenderTabNetWhois(s);
+    }
+
+    if (s.has_image) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+        ImGui::BeginChild("##SUMMARY_IMG", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+        ImGui::TextColored(colors::NeonGreen, "PHOTO FORENSICS: %s (%dx%d)",
+                           s.image.file_name.c_str(), s.image.width, s.image.height);
+        if (!s.image.uploaded_url.empty()) {
+            ImGui::Text("Reverse URL: %s", s.image.uploaded_url.c_str());
+        }
+        RenderPivotLinks(s.image.reverse_links);
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
     }
 }
 
@@ -771,7 +1015,7 @@ void AppGui::RenderTabPhone(const ScanSession& s) {
     DrawSectionHeader("02", "PHONE NUMBER INTELLIGENCE (DEF / ABC / E.164)", mono_font_);
 
     static char phone_buf[128] = "+7 (999) 123-45-67";
-    ImGui::SetNextItemWidth(320.0f);
+    ImGui::SetNextItemWidth(320.0f * ui_scale_);
     bool go = ImGui::InputTextWithHint("##PHONE_IN", "+7..., 8999..., +375...", phone_buf, sizeof(phone_buf), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
     if (ImGui::Button("Analyze Phone") || go) {
@@ -788,24 +1032,24 @@ void AppGui::RenderTabPhone(const ScanSession& s) {
 }
 
 void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
-    DrawSectionHeader("03", "USERNAME HUNTER (35+ PLATFORMS & PUBLIC APIs)", mono_font_);
+    DrawSectionHeader("03", "USERNAME HUNTER (70+ PLATFORMS & PUBLIC APIs)", mono_font_);
 
     static char u_buf[128] = "torvalds";
-    ImGui::SetNextItemWidth(260.0f);
+    ImGui::SetNextItemWidth(240.0f * ui_scale_);
     bool go = ImGui::InputTextWithHint("##USER_IN", "username (без @)", u_buf, sizeof(u_buf), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
-    if (ImGui::Button(scanning ? "Scanning..." : "Hunt Username") || go) {
+    if (ImGui::Button(scanning ? "Running..." : "Hunt Username") || go) {
         std::snprintf(input_buf_, sizeof(input_buf_), "%s", u_buf);
         StartScan(TargetKind::Username, u_buf);
     }
 
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(170.0f);
-    ImGui::InputTextWithHint("##FILTER_U", "Фильтр по названию...", user_filter_buf_, sizeof(user_filter_buf_));
+    ImGui::SetNextItemWidth(160.0f * ui_scale_);
+    ImGui::InputTextWithHint("##FILTER_U", "Фильтр...", user_filter_buf_, sizeof(user_filter_buf_));
 
     ImGui::SameLine();
     const char* cats[] = {"All", "Dev", "Social", "Gaming", "Media", "Security"};
-    ImGui::SetNextItemWidth(110.0f);
+    ImGui::SetNextItemWidth(105.0f * ui_scale_);
     ImGui::Combo("##CAT", &selected_category_idx_, cats, 6);
 
     ImGui::SameLine();
@@ -832,7 +1076,7 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
     const float avail_h = ImGui::GetContentRegionAvail().y;
     const float list_w = ImGui::GetContentRegionAvail().x * 0.64f;
 
-    ImGui::BeginChild("##USER_TBL_PANE", ImVec2(list_w, avail_h), false);
+    ImGui::BeginChild("##USER_TBL_PANE", ImVec2(list_w, avail_h), ImGuiChildFlags_None);
     if (ImGui::BeginTable("##USER_RESULTS", 5,
             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY)) {
         ImGui::TableSetupScrollFreeze(0, 1);
@@ -894,7 +1138,7 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
 
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
-    ImGui::BeginChild("##USER_INSPECTOR", ImVec2(0, avail_h), true);
+    ImGui::BeginChild("##USER_INSPECTOR", ImVec2(0, avail_h), ImGuiChildFlags_Borders);
     ImGui::TextColored(colors::NeonCyan, "PROFILE INSPECTOR");
     ImGui::Separator();
 
@@ -948,9 +1192,9 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
 
 void AppGui::RenderTabEmail(const ScanSession& s) {
     if (active_tab_ == NavTab::EmailIntel) {
-        DrawSectionHeader("04", "EMAIL OSINT (DNS MX/SPF/DMARC, GRAVATAR, GITHUB)", mono_font_);
+        DrawSectionHeader("04", "EMAIL OSINT (DNS MX/SPF/DMARC/DKIM, GRAVATAR, BREACHES)", mono_font_);
         static char email_buf[160] = "octocat@github.com";
-        ImGui::SetNextItemWidth(320.0f);
+        ImGui::SetNextItemWidth(320.0f * ui_scale_);
         bool go = ImGui::InputTextWithHint("##EMAIL_IN", "user@domain.com", email_buf, sizeof(email_buf), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
         if (ImGui::Button("Analyze Email") || go) {
@@ -961,7 +1205,7 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
     }
 
     if (!s.has_email) {
-        ImGui::TextColored(colors::TextMuted, "Введите e-mail адрес для проверки MX/SPF/DMARC, хешей и Gravatar.");
+        ImGui::TextColored(colors::TextMuted, "Введите e-mail адрес для проверки MX/SPF/DMARC/DKIM, хешей, баз утечек и Gravatar.");
         return;
     }
 
@@ -991,6 +1235,13 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
         KeyValueRow("SPF Record", e.spf_record, status_toast_, toast_timer_, 204);
         KeyValueRow("DMARC Record", e.dmarc_record, status_toast_, toast_timer_, 205);
 
+        std::string dkim_joined;
+        for (size_t i = 0; i < e.dkim_selectors.size(); ++i) {
+            if (i > 0) dkim_joined += ", ";
+            dkim_joined += e.dkim_selectors[i];
+        }
+        KeyValueRow("DKIM Selectors", dkim_joined, status_toast_, toast_timer_, 208);
+
         std::string mx_joined;
         for (size_t i = 0; i < e.mx_records.size(); ++i) {
             if (i > 0) mx_joined += "\n";
@@ -1001,6 +1252,10 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
                     e.gravatar_found ? (e.gravatar_name + " | " + e.gravatar_url + " | " + e.gravatar_bio) : "Не найден",
                     status_toast_, toast_timer_, 207,
                     e.gravatar_found ? &colors::NeonGreen : &colors::TextMuted);
+        if (e.stealer_intel_checked) {
+            KeyValueRow("Cavalier Stealer DB", e.stealer_intel_summary, status_toast_, toast_timer_, 209,
+                        e.stealer_intel_found ? &colors::NeonRed : &colors::NeonGreen);
+        }
         ImGui::EndTable();
     }
 
@@ -1039,9 +1294,9 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
 
 void AppGui::RenderTabNetWhois(const ScanSession& s) {
     if (active_tab_ == NavTab::NetWhois) {
-        DrawSectionHeader("05", "NETWORK, DNS, GEOIP & PORT 43 WHOIS", mono_font_);
+        DrawSectionHeader("05", "NETWORK, DNS, GEOIP, WHOIS, RDAP & SUBDOMAINS", mono_font_);
         static char net_buf[160] = "github.com";
-        ImGui::SetNextItemWidth(320.0f);
+        ImGui::SetNextItemWidth(320.0f * ui_scale_);
         bool go = ImGui::InputTextWithHint("##NET_IN", "domain.com или 8.8.8.8", net_buf, sizeof(net_buf), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
         if (ImGui::Button("Scan Host / IP") || go) {
@@ -1052,13 +1307,13 @@ void AppGui::RenderTabNetWhois(const ScanSession& s) {
     }
 
     if (!s.has_network) {
-        ImGui::TextColored(colors::TextMuted, "Введите домен или IPv4/IPv6 для DNS, GeoIP/ASN и WHOIS разведки.");
+        ImGui::TextColored(colors::TextMuted, "Введите домен или IPv4/IPv6 для DNS, GeoIP/ASN, WHOIS, RDAP и CT-логов.");
         return;
     }
 
     const auto& n = s.network;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
-    ImGui::BeginChild("##NET_CARD", ImVec2(0, 0), true);
+    ImGui::BeginChild("##NET_CARD", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
 
     if (mono_big_font_) ImGui::PushFont(mono_big_font_);
     ImGui::TextColored(colors::NeonGreen, "%s", n.target.c_str());
@@ -1066,7 +1321,9 @@ void AppGui::RenderTabNetWhois(const ScanSession& s) {
     ImGui::SameLine();
     DrawStatusPill(n.is_ip ? "IP ADDRESS" : "DOMAIN HOST", colors::NeonCyan);
     if (n.geo_ok && n.is_proxy) { ImGui::SameLine(); DrawStatusPill("PROXY / VPN", colors::NeonAmber); }
-    if (n.geo_ok && n.is_hosting) { ImGui::SameLine(); DrawStatusPill("DATACENTER / HOSTING", colors::NeonPurple); }
+    if (n.geo_ok && n.is_hosting) { ImGui::SameLine(); DrawStatusPill("DATACENTER", colors::NeonPurple); }
+    if (n.has_robots_txt) { ImGui::SameLine(); DrawStatusPill("robots.txt", colors::NeonGreen); }
+    if (n.has_security_txt) { ImGui::SameLine(); DrawStatusPill("security.txt", colors::NeonGreen); }
 
     ImGui::Separator();
 
@@ -1101,12 +1358,25 @@ void AppGui::RenderTabNetWhois(const ScanSession& s) {
             KeyValueRow("Registrar / Org", n.registrar, status_toast_, toast_timer_, 310);
             KeyValueRow("Created / Expires", n.creation_date + "  ->  " + n.expiry_date, status_toast_, toast_timer_, 311);
         }
+        if (!n.rdap_handle.empty() || !n.rdap_name.empty()) {
+            KeyValueRow("RDAP Handle / Name", n.rdap_handle + " | " + n.rdap_name + " (" + n.rdap_country + ")", status_toast_, toast_timer_, 314);
+        }
 
         if (n.http_status > 0) {
             KeyValueRow("HTTP Status / Server", std::to_string(n.http_status) + " | " + n.http_server, status_toast_, toast_timer_, 312);
             KeyValueRow("Page Title", n.page_title, status_toast_, toast_timer_, 313);
         }
         ImGui::EndTable();
+    }
+
+    if (!n.subdomains.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonCyan, "CT LOG SUBDOMAINS (%zu):", n.subdomains.size());
+        ImGui::BeginChild("##SUBDOM_LIST", ImVec2(0, 110.0f * ui_scale_), ImGuiChildFlags_Borders);
+        for (const auto& sub : n.subdomains) {
+            ImGui::BulletText("%s", sub.c_str());
+        }
+        ImGui::EndChild();
     }
 
     if (!n.security_headers.empty()) {
@@ -1128,14 +1398,230 @@ void AppGui::RenderTabNetWhois(const ScanSession& s) {
         if (ImGui::SmallButton("Copy WHOIS")) {
             CopyToClipboard(n.whois_raw, status_toast_, toast_timer_);
         }
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.020f, 0.031f, 0.055f, 1.0f));
+        ImGui::BeginChild("##WHOIS_BOX", ImVec2(0, 180.0f * ui_scale_), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
         if (mono_font_) ImGui::PushFont(mono_font_);
-        ImGui::InputTextMultiline(
-            "##WHOIS_RAW",
-            const_cast<char*>(n.whois_raw.c_str()),
-            n.whois_raw.size() + 1,
-            ImVec2(-1.0f, 180.0f * ui_scale_),
-            ImGuiInputTextFlags_ReadOnly);
+        ImGui::TextUnformatted(n.whois_raw.c_str());
         if (mono_font_) ImGui::PopFont();
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
+void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
+    DrawSectionHeader("06", "PHOTO OSINT & PARTIAL IMAGE / CROP SEARCH", mono_font_);
+
+    if (ImGui::Button("Выбрать фото...")) {
+        std::string path = image::PromptOpenImageFile(hwnd_);
+        if (!path.empty()) {
+            LoadPreviewImage(path);
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Сбросить выделение")) {
+        crop_rect_ = {0.0f, 0.0f, 1.0f, 1.0f};
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Сохранить фрагмент PNG")) {
+        if (!loaded_image_.rgba.empty()) {
+            std::string dst = image::PromptSaveCropFile(hwnd_, "fragment_" + loaded_image_.file_name + ".png");
+            if (!dst.empty()) {
+                std::string err;
+                if (image::SaveCroppedPngToFile(loaded_image_, crop_rect_, dst, &err)) {
+                    status_toast_ = "Фрагмент сохранен";
+                    toast_timer_ = 2.0f;
+                    PushLog(LogLevel::Sys, "PHOTO", "Saved crop -> " + dst);
+                } else {
+                    PushLog(LogLevel::Err, "PHOTO", err);
+                }
+            }
+        }
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("Обратный поиск (Yandex/Google/Bing/TinEye)", &reverse_upload_enabled_);
+
+    ImGui::SetNextItemWidth(340.0f * ui_scale_);
+    ImGui::InputTextWithHint("##LOCAL_DIR", "Папка для локального поиска фрагмента (необязательно)...", local_folder_buf_, sizeof(local_folder_buf_));
+    ImGui::SameLine();
+    if (ImGui::Button("Обзор папки...")) {
+        std::string folder = image::PromptSelectFolder(hwnd_);
+        if (!folder.empty()) {
+            std::snprintf(local_folder_buf_, sizeof(local_folder_buf_), "%s", folder.c_str());
+        }
+    }
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.55f, 0.36f, 0.90f));
+    if (ImGui::Button(scanning ? "Сканирование..." : "Искать по фото / фрагменту")) {
+        StartImageScan(reverse_upload_enabled_, local_folder_buf_);
+    }
+    ImGui::PopStyleColor();
+
+    if (!image_load_error_.empty()) {
+        ImGui::TextColored(colors::NeonRed, "%s", image_load_error_.c_str());
+    }
+
+    ImGui::Spacing();
+    const float avail_h = ImGui::GetContentRegionAvail().y;
+    const float left_w = ImGui::GetContentRegionAvail().x * 0.50f;
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+    ImGui::BeginChild("##PHOTO_CANVAS_PANE", ImVec2(left_w, avail_h), ImGuiChildFlags_Borders);
+    ImGui::TextColored(colors::NeonCyan, "IMAGE & CROP SELECTOR (ЛКМ: выделить часть изображения)");
+    ImGui::Separator();
+
+    if (loaded_image_.rgba.empty() || !image_srv_) {
+        ImGui::TextColored(colors::TextMuted, "Нажмите «Выбрать фото...» или вставьте путь к изображению в верхнее поле.");
+        ImGui::Spacing();
+        ImGui::BulletText("Поддержка PNG, JPG/JPEG, BMP, GIF, TIFF.");
+        ImGui::BulletText("Выделите мышью нужную часть фото (лицо, номер авто, вывеску, логотип) для поиска именно по фрагменту.");
+        ImGui::BulletText("Извлечение EXIF-тегов, камеры, даты, GPS-координат и перцептивного dHash.");
+        ImGui::BulletText("Локальный поиск выделенного фрагмента на других фотографиях в выбранной папке.");
+    } else {
+        const ImVec2 box_sz = ImGui::GetContentRegionAvail();
+        const float max_w = std::max(64.0f, box_sz.x - 10.0f);
+        const float max_h = std::max(64.0f, box_sz.y - 36.0f);
+        const float aspect = static_cast<float>(loaded_image_.width) / static_cast<float>(std::max(1, loaded_image_.height));
+        float draw_w = max_w;
+        float draw_h = draw_w / std::max(0.05f, aspect);
+        if (draw_h > max_h) {
+            draw_h = max_h;
+            draw_w = draw_h * aspect;
+        }
+
+        const ImVec2 img_p0 = ImGui::GetCursorScreenPos();
+        const ImVec2 img_p1(img_p0.x + draw_w, img_p0.y + draw_h);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+
+        ImGui::Image(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(image_srv_)), ImVec2(draw_w, draw_h));
+        ImGui::SetCursorScreenPos(img_p0);
+        ImGui::InvisibleButton("##CROP_OVERLAY", ImVec2(draw_w, draw_h), ImGuiButtonFlags_MouseButtonLeft);
+
+        if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            const ImVec2 m = ImGui::GetIO().MousePos;
+            drag_start_norm_.x = std::clamp((m.x - img_p0.x) / draw_w, 0.0f, 1.0f);
+            drag_start_norm_.y = std::clamp((m.y - img_p0.y) / draw_h, 0.0f, 1.0f);
+            dragging_crop_ = true;
+        }
+        if (dragging_crop_) {
+            if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                const ImVec2 m = ImGui::GetIO().MousePos;
+                float cx = std::clamp((m.x - img_p0.x) / draw_w, 0.0f, 1.0f);
+                float cy = std::clamp((m.y - img_p0.y) / draw_h, 0.0f, 1.0f);
+                crop_rect_.x0 = std::min(drag_start_norm_.x, cx);
+                crop_rect_.y0 = std::min(drag_start_norm_.y, cy);
+                crop_rect_.x1 = std::max(drag_start_norm_.x, cx);
+                crop_rect_.y1 = std::max(drag_start_norm_.y, cy);
+            } else {
+                dragging_crop_ = false;
+                if ((crop_rect_.x1 - crop_rect_.x0) < 0.02f || (crop_rect_.y1 - crop_rect_.y0) < 0.02f) {
+                    crop_rect_ = {0.0f, 0.0f, 1.0f, 1.0f};
+                }
+            }
+        }
+
+        const bool has_crop = (crop_rect_.x0 > 0.01f || crop_rect_.y0 > 0.01f || crop_rect_.x1 < 0.99f || crop_rect_.y1 < 0.99f);
+        if (has_crop) {
+            const ImVec2 r0(img_p0.x + crop_rect_.x0 * draw_w, img_p0.y + crop_rect_.y0 * draw_h);
+            const ImVec2 r1(img_p0.x + crop_rect_.x1 * draw_w, img_p0.y + crop_rect_.y1 * draw_h);
+            dl->AddRectFilled(img_p0, ImVec2(img_p1.x, r0.y), IM_COL32(0, 0, 0, 120));
+            dl->AddRectFilled(ImVec2(img_p0.x, r1.y), img_p1, IM_COL32(0, 0, 0, 120));
+            dl->AddRectFilled(ImVec2(img_p0.x, r0.y), ImVec2(r0.x, r1.y), IM_COL32(0, 0, 0, 120));
+            dl->AddRectFilled(ImVec2(r1.x, r0.y), ImVec2(img_p1.x, r1.y), IM_COL32(0, 0, 0, 120));
+            dl->AddRect(r0, r1, IM_COL32(0, 255, 156, 255), 0.0f, 0, 2.0f);
+        }
+
+        const int cw = static_cast<int>((crop_rect_.x1 - crop_rect_.x0) * loaded_image_.width);
+        const int ch = static_cast<int>((crop_rect_.y1 - crop_rect_.y0) * loaded_image_.height);
+        ImGui::TextColored(has_crop ? colors::NeonGreen : colors::TextMuted,
+                           has_crop ? "Выделен фрагмент: %d x %d px (из %d x %d)" : "Полное фото: %d x %d px",
+                           cw, ch, loaded_image_.width, loaded_image_.height);
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+    ImGui::BeginChild("##PHOTO_RESULTS_PANE", ImVec2(0, avail_h), ImGuiChildFlags_Borders);
+    ImGui::TextColored(colors::NeonCyan, "IMAGE METADATA & REVERSE SEARCH");
+    ImGui::Separator();
+
+    if (!s.has_image) {
+        ImGui::TextColored(colors::TextMuted, "Нажмите «Искать по фото / фрагменту», чтобы извлечь EXIF/GPS, посчитать dHash и выполнить обратный поиск.");
+    } else {
+        const auto& im = s.image;
+        if (ImGui::BeginTable("##IMG_TBL", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Поле", ImGuiTableColumnFlags_WidthFixed, 145.0f * ui_scale_);
+            ImGui::TableSetupColumn("Значение", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Copy", ImGuiTableColumnFlags_WidthFixed, 60.0f * ui_scale_);
+
+            KeyValueRow("Файл", im.file_name + " (" + std::to_string(im.width) + "x" + std::to_string(im.height) + ")", status_toast_, toast_timer_, 401);
+            if (im.is_cropped_region) {
+                KeyValueRow("Область поиска",
+                            "x=" + std::to_string(im.crop_x) + " y=" + std::to_string(im.crop_y) +
+                            " (" + std::to_string(im.crop_w) + "x" + std::to_string(im.crop_h) + ")",
+                            status_toast_, toast_timer_, 402, &colors::NeonGreen);
+            }
+            KeyValueRow("MD5", im.md5_hash, status_toast_, toast_timer_, 403);
+            KeyValueRow("SHA256", im.sha256_hash, status_toast_, toast_timer_, 404);
+            KeyValueRow("Perceptual dHash", im.dhash_hex, status_toast_, toast_timer_, 405, &colors::NeonCyan);
+            if (!im.camera_make.empty() || !im.camera_model.empty()) {
+                KeyValueRow("Камера", im.camera_make + " " + im.camera_model, status_toast_, toast_timer_, 406);
+            }
+            if (!im.software.empty()) KeyValueRow("ПО / Редактор", im.software, status_toast_, toast_timer_, 407);
+            if (!im.date_taken.empty()) KeyValueRow("Дата съемки", im.date_taken, status_toast_, toast_timer_, 408);
+            if (im.has_gps) {
+                char gps_buf[64];
+                std::snprintf(gps_buf, sizeof(gps_buf), "%.6f, %.6f", im.gps_lat, im.gps_lon);
+                KeyValueRow("GPS EXIF", gps_buf, status_toast_, toast_timer_, 409, &colors::NeonRed);
+            }
+            if (!im.uploaded_url.empty()) {
+                KeyValueRow("URL фрагмента", im.uploaded_url, status_toast_, toast_timer_, 410, &colors::NeonGreen);
+            }
+            ImGui::EndTable();
+        }
+
+        if (!im.upload_error.empty()) {
+            ImGui::TextColored(colors::NeonAmber, "Ошибка загрузки: %s", im.upload_error.c_str());
+        }
+
+        if (!im.extra_metadata.empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(colors::NeonCyan, "EXTRA EXIF / PNG TAGS:");
+            for (const auto& [k, v] : im.extra_metadata) {
+                ImGui::BulletText("%s: %s", k.c_str(), v.c_str());
+            }
+        }
+
+        ImGui::Spacing();
+        RenderPivotLinks(im.reverse_links);
+        if (im.reverse_links.size() >= 2) {
+            if (ImGui::Button("Открыть все поисковики сразу")) {
+                for (const auto& [lbl, url] : im.reverse_links) {
+                    (void)lbl;
+                    utils::OpenUrlInBrowser(url);
+                }
+            }
+        }
+
+        if (!im.local_matches.empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(colors::NeonGreen, "ЛОКАЛЬНЫЕ СОВПАДЕНИЯ ФРАГМЕНТА (%zu):", im.local_matches.size());
+            for (size_t i = 0; i < im.local_matches.size(); ++i) {
+                const auto& m = im.local_matches[i];
+                ImGui::PushID(static_cast<int>(7000 + i));
+                ImGui::TextColored(colors::NeonGreen, "[%.1f%%]", m.similarity_pct);
+                ImGui::SameLine();
+                ImGui::Text("%s (%d,%d %dx%d)", m.file_name.c_str(), m.match_x, m.match_y, m.match_w, m.match_h);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Open")) {
+                    utils::OpenUrlInBrowser(m.file_path);
+                }
+                ImGui::PopID();
+            }
+        }
     }
 
     ImGui::EndChild();
@@ -1143,7 +1629,7 @@ void AppGui::RenderTabNetWhois(const ScanSession& s) {
 }
 
 void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
-    DrawSectionHeader("06", "INTERACTIVE OSINT LINK GRAPH", mono_font_);
+    DrawSectionHeader("07", "INTERACTIVE OSINT LINK GRAPH", mono_font_);
 
     if (s.id != graph_session_id_ || (graph_nodes_.empty() && !s.target.empty())) {
         RebuildLinkGraph(s);
@@ -1195,7 +1681,6 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
         return;
     }
 
-    // Draw edges
     for (const auto& edge : graph_edges_) {
         const auto& a = graph_nodes_[edge.from];
         const auto& b = graph_nodes_[edge.to];
@@ -1205,7 +1690,6 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
         dl->AddLine(pa, pb, col, 1.4f);
     }
 
-    // Draw nodes & handle click/hover
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const GraphNode* hovered_node = nullptr;
     for (const auto& n : graph_nodes_) {
@@ -1246,26 +1730,20 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
 }
 
 void AppGui::RenderTabHistoryConfig() {
-    DrawSectionHeader("07", "SCAN HISTORY, ENGINE SETTINGS & SOURCES", mono_font_);
+    DrawSectionHeader("08", "SCAN HISTORY, ENGINE SETTINGS & SOURCES", mono_font_);
 
     const float half_w = ImGui::GetContentRegionAvail().x * 0.48f;
     const float avail_h = ImGui::GetContentRegionAvail().y;
 
-    ImGui::BeginChild("##HIST_LEFT", ImVec2(half_w, avail_h), true);
+    ImGui::BeginChild("##HIST_LEFT", ImVec2(half_w, avail_h), ImGuiChildFlags_Borders);
     ImGui::TextColored(colors::NeonCyan, "SESSION HISTORY");
     ImGui::Separator();
 
-    std::vector<ScanSession> hist_copy;
-    {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        hist_copy = history_;
-    }
-
-    if (hist_copy.empty()) {
+    if (history_.empty()) {
         ImGui::TextColored(colors::TextMuted, "История поисков пока пуста.");
     } else {
-        for (size_t i = 0; i < hist_copy.size(); ++i) {
-            const auto& hs = hist_copy[i];
+        for (size_t i = 0; i < history_.size(); ++i) {
+            const auto& hs = history_[i];
             ImGui::PushID(static_cast<int>(10000 + i));
             ImGui::TextColored(colors::NeonGreen, "[%s]", utils::TargetKindLabel(hs.kind).c_str());
             ImGui::SameLine();
@@ -1274,8 +1752,8 @@ void AppGui::RenderTabHistoryConfig() {
             ImGui::TextColored(colors::TextMuted, "(%s)", hs.timestamp.c_str());
             ImGui::SameLine();
             if (ImGui::SmallButton("Load")) {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                current_session_ = hs;
+                history_override_session_ = hs;
+                viewing_history_override_ = true;
                 std::snprintf(input_buf_, sizeof(input_buf_), "%s", hs.target.c_str());
                 active_tab_ = NavTab::FullRecon;
             }
@@ -1285,26 +1763,27 @@ void AppGui::RenderTabHistoryConfig() {
     ImGui::EndChild();
 
     ImGui::SameLine();
-    ImGui::BeginChild("##CFG_RIGHT", ImVec2(0, avail_h), true);
+    ImGui::BeginChild("##CFG_RIGHT", ImVec2(0, avail_h), ImGuiChildFlags_Borders);
     ImGui::TextColored(colors::NeonCyan, "ENGINE & VISUAL SETTINGS");
     ImGui::Separator();
 
-    ImGui::SliderInt("Worker Threads", &settings_.threads, 1, 20);
+    ImGui::SliderInt("Worker Threads", &settings_.threads, 1, 24);
     ImGui::SliderInt("HTTP Timeout (ms)", &settings_.timeout_ms, 2000, 15000);
     ImGui::Checkbox("Matrix Rain Backdrop", &settings_.enable_matrix_bg);
     ImGui::Checkbox("CRT Scanlines Overlay", &settings_.enable_scanlines);
     ImGui::Checkbox("Enable GeoIP/ASN Query", &settings_.enable_online_geo);
-    ImGui::Checkbox("Enable Port 43 WHOIS", &settings_.enable_whois);
+    ImGui::Checkbox("Enable Port 43 WHOIS & RDAP", &settings_.enable_whois);
+    ImGui::Checkbox("Enable CT Subdomains (crt.sh)", &settings_.enable_crt_sh);
 
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::TextColored(colors::NeonCyan, "USERNAME PLATFORMS (%zu)", platforms_.size());
 
-    ImGui::BeginChild("##PLAT_LIST", ImVec2(0, 0), false);
+    ImGui::BeginChild("##PLAT_LIST", ImVec2(0, 0), ImGuiChildFlags_None);
     for (size_t i = 0; i < platforms_.size(); ++i) {
         ImGui::PushID(static_cast<int>(20000 + i));
         ImGui::Checkbox(platforms_[i].name.c_str(), &platforms_[i].enabled);
-        ImGui::SameLine(170.0f);
+        ImGui::SameLine(180.0f * ui_scale_);
         ImGui::TextColored(colors::TextMuted, "[%s]", platforms_[i].category.c_str());
         ImGui::PopID();
     }
@@ -1315,7 +1794,7 @@ void AppGui::RenderTabHistoryConfig() {
 
 void AppGui::RenderBottomConsole() {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.020f, 0.031f, 0.055f, 0.96f));
-    ImGui::BeginChild("##BOTTOM_CONSOLE", ImVec2(0, 0), true, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild("##BOTTOM_CONSOLE", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
 
     if (mono_font_) ImGui::PushFont(mono_font_);
     ImGui::TextColored(colors::NeonGreen, "[LIVE RECON TERMINAL]");
@@ -1330,17 +1809,17 @@ void AppGui::RenderBottomConsole() {
         ImGui::Checkbox("Auto-scroll", &auto_scroll_log_);
         ImGui::SameLine();
         if (ImGui::SmallButton("Clear")) {
-            std::lock_guard<std::mutex> lock(data_mutex_);
+            std::lock_guard<std::mutex> lock(log_mutex_);
             logs_.clear();
         }
 
         ImGui::Separator();
-        ImGui::BeginChild("##LOG_STREAM", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
+        ImGui::BeginChild("##LOG_STREAM", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
         if (mono_font_) ImGui::PushFont(mono_font_);
 
         std::deque<LogEntry> copy;
         {
-            std::lock_guard<std::mutex> lock(data_mutex_);
+            std::lock_guard<std::mutex> lock(log_mutex_);
             copy = logs_;
         }
         for (const auto& entry : copy) {
@@ -1361,4 +1840,4 @@ void AppGui::RenderBottomConsole() {
     ImGui::PopStyleColor();
 }
 
-} // namespace osint::ui
+}

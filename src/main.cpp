@@ -149,9 +149,10 @@ std::string FindSystemFont(std::initializer_list<const wchar_t*> candidates) {
     return {};
 }
 
-} // namespace
+}
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     ImGui_ImplWin32_EnableDpiAwareness();
 
     WNDCLASSEXW wc{};
@@ -171,14 +172,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        1360,
-        840,
+        1380,
+        860,
         nullptr,
         nullptr,
         wc.hInstance,
         nullptr);
 
-    // Enable dark title bar & cyber border on Windows 10/11
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     COLORREF caption_col = RGB(6, 9, 15);
@@ -189,6 +189,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (!CreateDeviceD3D(hwnd)) {
         CleanupDeviceD3D();
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        CoUninitialize();
         return 1;
     }
 
@@ -198,13 +199,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = nullptr; // Do not pollute working directory with imgui.ini
+    io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
     const float dpi_scale = ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd);
     osint::ui::ApplyCyberStyle(dpi_scale);
 
-    // Build comprehensive glyph ranges (Latin + Cyrillic + Geometric/Arrows)
     ImFontGlyphRangesBuilder builder;
     builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
     builder.AddRanges(io.Fonts->GetGlyphRangesCyrillic());
@@ -231,47 +231,49 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
-    osint::ui::AppGui app(hwnd, dpi_scale, ui_font, mono_font, mono_big_font);
-    const auto start_tp = std::chrono::steady_clock::now();
+    {
+        osint::ui::AppGui app(hwnd, g_pd3dDevice, dpi_scale, ui_font, mono_font, mono_big_font);
+        const auto start_tp = std::chrono::steady_clock::now();
 
-    bool done = false;
-    while (!done) {
-        MSG msg{};
-        while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            if (msg.message == WM_QUIT) done = true;
+        bool done = false;
+        while (!done) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if (msg.message == WM_QUIT) done = true;
+            }
+            if (done) break;
+
+            if (g_SwapChainOccluded && g_pSwapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
+                Sleep(10);
+                continue;
+            }
+            g_SwapChainOccluded = false;
+
+            if (g_ResizeWidth != 0 && g_ResizeHeight != 0) {
+                CleanupRenderTarget();
+                g_pSwapChain->ResizeBuffers(0, g_ResizeWidth, g_ResizeHeight, DXGI_FORMAT_UNKNOWN, 0);
+                g_ResizeWidth = g_ResizeHeight = 0;
+                CreateRenderTarget();
+            }
+
+            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            ImGui::NewFrame();
+
+            const float elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - start_tp).count();
+            app.RenderFrame(elapsed, io.DisplaySize.x, io.DisplaySize.y);
+
+            ImGui::Render();
+            const float clear_col[4] = {0.024f, 0.035f, 0.059f, 1.0f};
+            g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
+            g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_col);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+            HRESULT hr = g_pSwapChain->Present(1, 0);
+            g_SwapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);
         }
-        if (done) break;
-
-        if (g_SwapChainOccluded && g_pSwapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
-            Sleep(10);
-            continue;
-        }
-        g_SwapChainOccluded = false;
-
-        if (g_ResizeWidth != 0 && g_ResizeHeight != 0) {
-            CleanupRenderTarget();
-            g_pSwapChain->ResizeBuffers(0, g_ResizeWidth, g_ResizeHeight, DXGI_FORMAT_UNKNOWN, 0);
-            g_ResizeWidth = g_ResizeHeight = 0;
-            CreateRenderTarget();
-        }
-
-        ImGui_ImplDX11_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-
-        const float elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - start_tp).count();
-        app.RenderFrame(elapsed, io.DisplaySize.x, io.DisplaySize.y);
-
-        ImGui::Render();
-        const float clear_col[4] = {0.024f, 0.035f, 0.059f, 1.0f};
-        g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
-        g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_col);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-
-        HRESULT hr = g_pSwapChain->Present(1, 0);
-        g_SwapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);
     }
 
     ImGui_ImplDX11_Shutdown();
@@ -281,5 +283,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     CleanupDeviceD3D();
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    CoUninitialize();
     return 0;
 }

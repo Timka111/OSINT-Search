@@ -1,6 +1,7 @@
 #include "modules/domain_ip_osint.hpp"
 #include "core/crypto_utils.hpp"
 #include "core/http_client.hpp"
+#include "core/json_utils.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <sstream>
 #include <utility>
 
@@ -112,7 +114,7 @@ std::string QueryWhoisSingle(const std::string& server, const std::string& query
         sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (sock == INVALID_SOCKET) continue;
 
-        DWORD tv = static_cast<DWORD>(std::clamp(timeout_ms, 1500, 10000));
+        DWORD tv = static_cast<DWORD>(std::clamp(timeout_ms, 1500, 9000));
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 
@@ -128,7 +130,6 @@ std::string QueryWhoisSingle(const std::string& server, const std::string& query
         return {};
     }
 
-    // ARIN / Verisign friendly query format
     std::string payload = query + "\r\n";
     send(sock, payload.c_str(), static_cast<int>(payload.size()), 0);
 
@@ -179,7 +180,6 @@ void RunWhoisLookup(const std::string& target, int timeout_ms, NetworkIntel& out
             server = refer;
             raw = std::move(sub_raw);
 
-            // Some registrars list an even more specific registrar WHOIS
             std::string refer2 = ExtractWhoisField(raw, {"registrar whois server"});
             if (!refer2.empty() && refer2 != server && refer2.find(' ') == std::string::npos) {
                 std::string sub2 = QueryWhoisSingle(refer2, target, timeout_ms);
@@ -198,7 +198,50 @@ void RunWhoisLookup(const std::string& target, int timeout_ms, NetworkIntel& out
     out.whois_raw = raw.size() > 16000 ? raw.substr(0, 16000) + "\n...[truncated]" : raw;
 }
 
-} // namespace
+void QueryRdap(const std::string& target, bool is_ip, const HttpRequestOptions& req_opts, NetworkIntel& out) {
+    const std::string url = is_ip
+        ? ("https://rdap.org/ip/" + utils::UrlEncode(target))
+        : ("https://rdap.org/domain/" + utils::UrlEncode(target));
+    HttpResponse r = HttpGet(url, req_opts);
+    if (!r.ok || r.status_code != 200) return;
+    auto j = nlohmann::json::parse(r.body, nullptr, false);
+    if (!j.is_object()) return;
+    out.rdap_name = jutil::GetStr(j, "name");
+    out.rdap_handle = jutil::GetStr(j, "handle");
+    out.rdap_country = jutil::GetStr(j, "country");
+}
+
+void QueryCrtShSubdomains(const std::string& domain, const HttpRequestOptions& req_opts, NetworkIntel& out) {
+    HttpRequestOptions crt_opts = req_opts;
+    crt_opts.timeout_ms = std::max(req_opts.timeout_ms, 8500);
+    crt_opts.max_body_bytes = 512 * 1024;
+    const std::string url = "https://crt.sh/?q=%25." + utils::UrlEncode(domain) + "&output=json";
+    HttpResponse r = HttpGet(url, crt_opts);
+    if (!r.ok || r.status_code != 200) return;
+
+    auto j = nlohmann::json::parse(r.body, nullptr, false);
+    if (!j.is_array()) return;
+
+    std::set<std::string> uniq;
+    for (const auto& entry : j) {
+        if (!entry.is_object()) continue;
+        std::string names = jutil::GetStr(entry, "name_value", 300);
+        std::istringstream iss(names);
+        std::string item;
+        while (iss >> item) {
+            std::string low = utils::ToLowerAscii(utils::Trim(item));
+            if (low.empty() || low.find('*') != std::string::npos) continue;
+            if (low.find('.') != std::string::npos) {
+                uniq.insert(low);
+            }
+            if (uniq.size() >= 60) break;
+        }
+        if (uniq.size() >= 60) break;
+    }
+    out.subdomains.assign(uniq.begin(), uniq.end());
+}
+
+}
 
 DnsBundle QueryDnsAll(std::string_view domain) {
     DnsBundle b;
@@ -239,7 +282,6 @@ std::string NormalizeHostTarget(std::string_view raw_input) {
     const size_t qm = s.find('?');
     if (qm != std::string::npos) s = s.substr(0, qm);
 
-    // Strip :port for domain or IPv4 (preserve IPv6 with multiple colons)
     const size_t first_colon = s.find(':');
     const size_t last_colon = s.rfind(':');
     if (first_colon != std::string::npos && first_colon == last_colon) {
@@ -282,7 +324,6 @@ NetworkIntel AnalyzeDomainOrIp(
     req_opts.user_agent = settings.user_agent;
     req_opts.cancel_flag = cancel_flag;
 
-    // GeoIP & ASN intelligence (ip-api.com primary + ipwho.is fallback)
     if (settings.enable_online_geo) {
         const std::string geo_target = out.is_ip
             ? out.target
@@ -294,51 +335,54 @@ NetworkIntel AnalyzeDomainOrIp(
         HttpResponse geo_resp = HttpGet(geo_url, req_opts);
         if (geo_resp.ok && geo_resp.status_code == 200) {
             auto j = nlohmann::json::parse(geo_resp.body, nullptr, false);
-            if (j.is_object() && j.value("status", "") == "success") {
+            if (j.is_object() && jutil::GetStr(j, "status") == "success") {
                 out.geo_ok = true;
-                out.geo_ip = j.value("query", geo_target);
-                out.country = j.value("country", "");
-                out.country_code = j.value("countryCode", "");
-                out.region = j.value("regionName", "");
-                out.city = j.value("city", "");
-                out.isp = j.value("isp", "");
-                out.org = j.value("org", "");
-                out.asn = j.value("as", "");
-                out.timezone = j.value("timezone", "");
-                out.reverse_dns = j.value("reverse", "");
-                out.lat = j.value("lat", 0.0);
-                out.lon = j.value("lon", 0.0);
-                out.is_mobile = j.value("mobile", false);
-                out.is_proxy = j.value("proxy", false);
-                out.is_hosting = j.value("hosting", false);
+                out.geo_ip = jutil::GetStr(j, "query");
+                if (out.geo_ip.empty()) out.geo_ip = geo_target;
+                out.country = jutil::GetStr(j, "country");
+                out.country_code = jutil::GetStr(j, "countryCode");
+                out.region = jutil::GetStr(j, "regionName");
+                out.city = jutil::GetStr(j, "city");
+                out.isp = jutil::GetStr(j, "isp");
+                out.org = jutil::GetStr(j, "org");
+                out.asn = jutil::GetStr(j, "as");
+                out.timezone = jutil::GetStr(j, "timezone");
+                out.reverse_dns = jutil::GetStr(j, "reverse");
+                out.lat = jutil::GetDouble(j, "lat", 0.0);
+                out.lon = jutil::GetDouble(j, "lon", 0.0);
+                out.is_mobile = jutil::GetBool(j, "mobile", false);
+                out.is_proxy = jutil::GetBool(j, "proxy", false);
+                out.is_hosting = jutil::GetBool(j, "hosting", false);
             }
         }
 
         if (!out.geo_ok && !(cancel_flag && cancel_flag->load())) {
             HttpRequestOptions fb_opts = req_opts;
-            fb_opts.timeout_ms = std::max(req_opts.timeout_ms, 10000);
+            fb_opts.timeout_ms = std::max(req_opts.timeout_ms, 9000);
             HttpResponse fb_resp = HttpGet("https://ipwho.is/" + utils::UrlEncode(geo_target), fb_opts);
             if (fb_resp.ok && fb_resp.status_code == 200) {
                 auto j = nlohmann::json::parse(fb_resp.body, nullptr, false);
-                if (j.is_object() && j.value("success", false)) {
+                if (j.is_object() && jutil::GetBool(j, "success", false)) {
                     out.geo_ok = true;
-                    out.geo_ip = j.value("ip", geo_target);
-                    out.country = j.value("country", "");
-                    out.country_code = j.value("country_code", "");
-                    out.region = j.value("region", "");
-                    out.city = j.value("city", "");
-                    out.lat = j.value("latitude", 0.0);
-                    out.lon = j.value("longitude", 0.0);
+                    out.geo_ip = jutil::GetStr(j, "ip");
+                    if (out.geo_ip.empty()) out.geo_ip = geo_target;
+                    out.country = jutil::GetStr(j, "country");
+                    out.country_code = jutil::GetStr(j, "country_code");
+                    out.region = jutil::GetStr(j, "region");
+                    out.city = jutil::GetStr(j, "city");
+                    out.lat = jutil::GetDouble(j, "latitude", 0.0);
+                    out.lon = jutil::GetDouble(j, "longitude", 0.0);
                     if (j.contains("connection") && j["connection"].is_object()) {
                         const auto& conn = j["connection"];
-                        out.isp = conn.value("isp", "");
-                        out.org = conn.value("org", "");
-                        if (conn.contains("asn") && conn["asn"].is_number_integer()) {
-                            out.asn = "AS" + std::to_string(conn["asn"].get<long long>()) + " " + out.org;
+                        out.isp = jutil::GetStr(conn, "isp");
+                        out.org = jutil::GetStr(conn, "org");
+                        long long asn_num = jutil::GetInt(conn, "asn", 0);
+                        if (asn_num > 0) {
+                            out.asn = "AS" + std::to_string(asn_num) + " " + out.org;
                         }
                     }
                     if (j.contains("timezone") && j["timezone"].is_object()) {
-                        out.timezone = j["timezone"].value("id", "");
+                        out.timezone = jutil::GetStr(j["timezone"], "id");
                     }
                 }
             }
@@ -347,15 +391,22 @@ NetworkIntel AnalyzeDomainOrIp(
 
     if (cancel_flag && cancel_flag->load()) return out;
 
-    // WHOIS lookup via TCP port 43
     if (settings.enable_whois) {
         RunWhoisLookup(out.target, settings.timeout_ms, out);
+        if (!(cancel_flag && cancel_flag->load())) {
+            QueryRdap(out.target, out.is_ip, req_opts, out);
+        }
     }
 
     if (cancel_flag && cancel_flag->load()) return out;
 
-    // HTTP/HTTPS banner & security headers audit (for domains or direct web hosts)
     if (!out.is_ip) {
+        if (settings.enable_crt_sh) {
+            QueryCrtShSubdomains(out.target, req_opts, out);
+        }
+
+        if (cancel_flag && cancel_flag->load()) return out;
+
         HttpResponse http_resp = HttpGet("https://" + out.target, req_opts);
         if (!http_resp.ok) {
             http_resp = HttpGet("http://" + out.target, req_opts);
@@ -383,9 +434,14 @@ NetworkIntel AnalyzeDomainOrIp(
                 }
             }
         }
+
+        HttpResponse rob = HttpGet("https://" + out.target + "/robots.txt", req_opts);
+        out.has_robots_txt = (rob.ok && rob.status_code == 200 && !rob.body.empty());
+        HttpResponse sec = HttpGet("https://" + out.target + "/.well-known/security.txt", req_opts);
+        out.has_security_txt = (sec.ok && sec.status_code == 200 && !sec.body.empty());
     }
 
     return out;
 }
 
-} // namespace osint::network
+}

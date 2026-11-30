@@ -8,4 +8,4 @@ namespace osint::phone {
 
 PhoneIntel AnalyzePhoneNumber(std::string_view raw_input);
 
-} // namespace osint::phone
+}

@@ -1,4 +1,3 @@
-# Build outputs
 build/
 build-*/
 out/
@@ -10,14 +9,10 @@ cmake-build-*/
 *.pdb
 *.ilk
 *.log
-
-# IDE / Editor
 .vs/
 .vscode/
 *.user
 *.suo
-
-# Exported user reports
 reports/
 *.html
 !docs/*.html

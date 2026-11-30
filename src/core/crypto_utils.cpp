@@ -12,8 +12,6 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
-#include <iomanip>
-#include <sstream>
 #include <vector>
 
 namespace osint::utils {
@@ -164,7 +162,7 @@ std::string ComputeWinBCryptHash(std::string_view input, LPCWSTR alg_id) {
     return out;
 }
 
-} // namespace
+}
 
 std::string ComputeMd5Hex(std::string_view input) {
     return ComputeWinBCryptHash(input, BCRYPT_MD5_ALGORITHM);
@@ -289,7 +287,6 @@ TargetKind DetectTargetKind(std::string_view input) {
         }
     }
 
-    // Check if phone number (only phone characters and >= 7 digits)
     bool only_phone_chars = true;
     int digit_count = 0;
     for (unsigned char ch : s) {
@@ -304,17 +301,24 @@ TargetKind DetectTargetKind(std::string_view input) {
         return TargetKind::Phone;
     }
 
-    // Check URL or domain or IPv4/IPv6
     std::string lower = ToLowerAscii(s);
+    if (lower.rfind(".png") == lower.size() - 4 ||
+        lower.rfind(".jpg") == lower.size() - 4 ||
+        lower.rfind(".bmp") == lower.size() - 4 ||
+        (lower.size() > 5 && lower.rfind(".jpeg") == lower.size() - 5) ||
+        (lower.size() > 5 && lower.rfind(".webp") == lower.size() - 5)) {
+        if (lower.rfind("http://", 0) != 0 && lower.rfind("https://", 0) != 0) {
+            return TargetKind::Image;
+        }
+    }
+
     if (lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0) {
         return TargetKind::DomainOrIp;
     }
     if (s.find(':') != std::string::npos && s.find(' ') == std::string::npos) {
-        // Likely IPv6
         return TargetKind::DomainOrIp;
     }
     if (s.find('.') != std::string::npos && s.find(' ') == std::string::npos) {
-        // Distinguish domain/IP from usernames with dot (e.g., valid TLD or IPv4)
         bool all_ip = true;
         for (unsigned char c : s) {
             if (!std::isdigit(c) && c != '.') {
@@ -341,6 +345,7 @@ std::string TargetKindLabel(TargetKind kind) {
         case TargetKind::Username: return "USERNAME";
         case TargetKind::Email: return "EMAIL";
         case TargetKind::DomainOrIp: return "DOMAIN/IP";
+        case TargetKind::Image: return "PHOTO/IMG";
     }
     return "UNKNOWN";
 }
@@ -363,4 +368,4 @@ bool OpenUrlInBrowser(std::string_view url) {
     return reinterpret_cast<INT_PTR>(res) > 32;
 }
 
-} // namespace osint::utils
+}

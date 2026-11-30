@@ -1,6 +1,7 @@
 #include "modules/username_osint.hpp"
 #include "core/crypto_utils.hpp"
 #include "core/http_client.hpp"
+#include "core/json_utils.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -22,13 +23,14 @@ namespace {
 
 std::vector<PlatformSpec> BuiltinPlatforms() {
     return {
-        // --- Dev & Security (JSON APIs + HTML) ---
         {"GitHub", "Dev", "https://github.com/{u}", "https://api.github.com/users/{u}", "github",
          {"Not Found", "\"status\": \"404\""}, {}, true},
         {"GitLab", "Dev", "https://gitlab.com/{u}", "https://gitlab.com/api/v4/users?username={u}", "gitlab",
          {}, {}, true},
         {"Codeberg", "Dev", "https://codeberg.org/{u}", "https://codeberg.org/api/v1/users/{u}", "codeberg",
          {"user does not exist"}, {}, true},
+        {"Gitea.com", "Dev", "https://gitea.com/{u}", "https://gitea.com/api/v1/users/{u}", "codeberg",
+         {}, {}, true},
         {"Dev.to", "Dev", "https://dev.to/{u}", "https://dev.to/api/users/by_username?url={u}", "devto",
          {"Not Found"}, {}, true},
         {"HackerNews", "Dev", "https://news.ycombinator.com/user?id={u}", "https://hacker-news.firebaseio.com/v0/user/{u}.json", "hackernews",
@@ -37,59 +39,128 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
          {}, {}, true},
         {"DockerHub", "Dev", "https://hub.docker.com/u/{u}", "https://hub.docker.com/v2/users/{u}/", "dockerhub",
          {"not found"}, {}, true},
-        {"Habr", "Dev", "https://habr.com/ru/users/{u}/", "", "",
-         {"Страница не найдена", "Page not found", "404"}, {"tm-user-card"}, true},
-        {"PyPI", "Dev", "https://pypi.org/user/{u}/", "", "",
-         {"Page Not Found", "404"}, {"author-profile"}, true},
+        {"Crates.io", "Dev", "https://crates.io/users/{u}", "https://crates.io/api/v1/users/{u}", "crates",
+         {}, {}, true},
+        {"RubyGems", "Dev", "https://rubygems.org/profiles/{u}", "https://rubygems.org/api/v1/profiles/{u}.json", "rubygems",
+         {}, {}, true},
+        {"npm", "Dev", "https://www.npmjs.com/~{u}", "https://registry.npmjs.org/-/v1/search?text=maintainer:{u}&size=1", "npm",
+         {}, {}, true},
+        {"StackOverflow", "Dev", "https://stackoverflow.com/users?tab=users&search={u}", "https://api.stackexchange.com/2.3/users?inname={u}&site=stackoverflow", "stackexchange",
+         {}, {}, true},
         {"Codeforces", "Dev", "https://codeforces.com/profile/{u}", "https://codeforces.com/api/user.info?handles={u}", "codeforces",
          {}, {}, true},
+        {"Habr", "Dev", "https://habr.com/ru/users/{u}/", "", "",
+         {"Страница не найдена", "Page not found", "404"}, {"tm-user-card"}, true},
+        {"Habr Freelance", "Dev", "https://freelance.habr.com/freelancers/{u}", "", "",
+         {"Страница не найдена", "404"}, {"user-data"}, true},
+        {"PyPI", "Dev", "https://pypi.org/user/{u}/", "", "",
+         {"Page Not Found", "404"}, {"author-profile"}, true},
+        {"Bitbucket", "Dev", "https://bitbucket.org/{u}/", "", "",
+         {"Repository not found", "Page not found", "404"}, {}, true},
         {"LeetCode", "Dev", "https://leetcode.com/u/{u}/", "", "",
          {"Page Not Found", "404"}, {}, true},
         {"Kaggle", "Dev", "https://www.kaggle.com/{u}", "", "",
          {"We couldn't find that page"}, {}, true},
+        {"CodePen", "Dev", "https://codepen.io/{u}", "", "",
+         {"404", "Page Not Found"}, {}, true},
+        {"Replit", "Dev", "https://replit.com/@{u}", "", "",
+         {"404", "Not Found"}, {}, true},
         {"SourceForge", "Dev", "https://sourceforge.net/u/{u}/profile/", "", "",
          {"Whoops, we can't find that page", "404"}, {}, true},
         {"Keybase", "Security", "https://keybase.io/{u}", "https://keybase.io/_/api/1.0/user/lookup.json?usernames={u}", "keybase",
          {}, {}, true},
+        {"Pastebin", "Security", "https://pastebin.com/u/{u}", "", "",
+         {"Not Found (#404)", "Unknown User"}, {}, true},
+        {"HackerOne", "Security", "https://hackerone.com/{u}", "", "",
+         {"Page not found", "404"}, {}, true},
+        {"Bugcrowd", "Security", "https://bugcrowd.com/{u}", "", "",
+         {"404", "Not Found"}, {}, true},
 
-        // --- Social & Media ---
         {"Telegram", "Social", "https://t.me/{u}", "", "",
          {}, {"tgme_page_title"}, true},
         {"VK", "Social", "https://vk.com/{u}", "", "",
          {"404 Not Found", "Страница удалена", "не существует"}, {}, true},
+        {"OK.ru", "Social", "https://ok.ru/{u}", "", "",
+         {"Страница не найдена", "404"}, {}, true},
         {"Bluesky", "Social", "https://bsky.app/profile/{u}.bsky.social",
          "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor={u}.bsky.social", "bluesky",
          {"Profile not found"}, {}, true},
         {"Mastodon", "Social", "https://mastodon.social/@{u}",
          "https://mastodon.social/api/v1/accounts/lookup?acct={u}", "mastodon",
          {"Record not found"}, {}, true},
+        {"Fosstodon", "Social", "https://fosstodon.org/@{u}",
+         "https://fosstodon.org/api/v1/accounts/lookup?acct={u}", "mastodon",
+         {"Record not found"}, {}, true},
         {"Reddit", "Social", "https://www.reddit.com/user/{u}/",
          "https://www.reddit.com/user/{u}/about.json", "reddit",
          {"not found"}, {}, true},
+        {"Pikabu", "Social", "https://pikabu.ru/@{u}", "", "",
+         {"Пользователь не найден", "Страница не найдена"}, {}, true},
+        {"Linktree", "Social", "https://linktr.ee/{u}", "", "",
+         {"The page you're looking for doesn't exist"}, {}, true},
+        {"About.me", "Social", "https://about.me/{u}", "", "",
+         {"404", "Page not found"}, {}, true},
+        {"Gravatar", "Social", "https://en.gravatar.com/{u}", "https://en.gravatar.com/{u}.json", "gravatar",
+         {"User not found"}, {}, true},
+        {"Duolingo", "Social", "https://www.duolingo.com/profile/{u}",
+         "https://www.duolingo.com/2017-06-30/users?username={u}", "duolingo",
+         {}, {}, true},
+
         {"YouTube", "Media", "https://www.youtube.com/@{u}", "", "",
          {"This page isn't available", "404 Not Found"}, {}, true},
         {"Twitch", "Media", "https://m.twitch.tv/{u}", "", "",
          {"Sorry. Unless you've got a time machine"}, {}, true},
-        {"Pikabu", "Social", "https://pikabu.ru/@{u}", "", "",
-         {"Пользователь не найден", "Страница не найдена"}, {}, true},
         {"SoundCloud", "Media", "https://soundcloud.com/{u}", "", "",
          {"We can't find that user", "404"}, {}, true},
+        {"Mixcloud", "Media", "https://www.mixcloud.com/{u}/", "https://api.mixcloud.com/{u}/", "mixcloud",
+         {}, {}, true},
+        {"Discogs", "Media", "https://www.discogs.com/user/{u}", "https://api.discogs.com/users/{u}", "discogs",
+         {}, {}, true},
+        {"Last.fm", "Media", "https://www.last.fm/user/{u}", "", "",
+         {"Page Not Found", "User not found"}, {}, true},
+        {"Bandcamp", "Media", "https://{u}.bandcamp.com", "", "",
+         {"Sorry, that something isn't here", "404"}, {}, true},
+        {"Vimeo", "Media", "https://vimeo.com/{u}", "", "",
+         {"Sorry, we couldn't find that page", "404"}, {}, true},
         {"Pinterest", "Media", "https://www.pinterest.com/{u}/", "", "",
          {"User not found", "Page not found"}, {}, true},
+        {"Flickr", "Media", "https://www.flickr.com/people/{u}/", "", "",
+         {"Page Not Found", "Oops!"}, {}, true},
+        {"Unsplash", "Media", "https://unsplash.com/@{u}", "", "",
+         {"Page not found", "404"}, {}, true},
+        {"Behance", "Media", "https://www.behance.net/{u}", "", "",
+         {"Oops! We can't find that page", "404"}, {}, true},
+        {"Dribbble", "Media", "https://dribbble.com/{u}", "", "",
+         {"Whoops, that page is gone", "404"}, {}, true},
+        {"DeviantArt", "Media", "https://www.deviantart.com/{u}", "", "",
+         {"DeviantArt: 404", "The page you are looking for"}, {}, true},
         {"Medium", "Media", "https://medium.com/@{u}", "", "",
          {"PAGE NOT FOUND", "404"}, {}, true},
-        {"Linktree", "Social", "https://linktr.ee/{u}", "", "",
-         {"The page you're looking for doesn't exist"}, {}, true},
-        {"Gravatar", "Social", "https://en.gravatar.com/{u}", "https://en.gravatar.com/{u}.json", "gravatar",
-         {"User not found"}, {}, true},
-        {"Pastebin", "Dev", "https://pastebin.com/u/{u}", "", "",
-         {"Not Found (#404)", "Unknown User"}, {}, true},
+        {"Substack", "Media", "https://{u}.substack.com", "", "",
+         {"Not Found", "404"}, {}, true},
         {"Archive.org", "Media", "https://archive.org/details/@{u}", "", "",
          {"Item cannot be found", "404"}, {}, true},
         {"WordPress", "Media", "https://{u}.wordpress.com", "", "",
          {"doesn't exist", "Do you want to register"}, {}, true},
+        {"Blogger", "Media", "https://{u}.blogspot.com", "", "",
+         {"Blog not found", "404"}, {}, true},
+        {"Letterboxd", "Media", "https://letterboxd.com/{u}/", "", "",
+         {"Sorry, we can't find the page", "404"}, {}, true},
+        {"Goodreads", "Media", "https://www.goodreads.com/{u}", "", "",
+         {"Page not found", "404"}, {}, true},
+        {"Wattpad", "Media", "https://www.wattpad.com/user/{u}", "", "",
+         {"User not found", "404"}, {}, true},
+        {"Thingiverse", "Media", "https://www.thingiverse.com/{u}", "", "",
+         {"404", "Nothing found"}, {}, true},
+        {"Patreon", "Media", "https://www.patreon.com/{u}", "", "",
+         {"404", "Page not found"}, {}, true},
+        {"BuyMeACoffee", "Media", "https://buymeacoffee.com/{u}", "", "",
+         {"404", "Page Not Found"}, {}, true},
+        {"Boosty", "Media", "https://boosty.to/{u}", "", "",
+         {"Блог не найден", "404"}, {}, true},
+        {"Itch.io", "Media", "https://{u}.itch.io", "", "",
+         {"404", "couldn't find that page"}, {}, true},
 
-        // --- Gaming ---
         {"Steam", "Gaming", "https://steamcommunity.com/id/{u}", "", "",
          {"The specified profile could not be found", "Указанный профиль не может быть найден"}, {"actual_persona_name"}, true},
         {"Chess.com", "Gaming", "https://www.chess.com/member/{u}", "https://api.chess.com/pub/player/{u}", "chess",
@@ -100,16 +171,14 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
          {}, {}, true},
         {"Scratch", "Gaming", "https://scratch.mit.edu/users/{u}/", "https://api.scratch.mit.edu/users/{u}", "scratch",
          {}, {}, true},
+        {"Modrinth", "Gaming", "https://modrinth.com/user/{u}", "https://api.modrinth.com/v2/user/{u}", "modrinth",
+         {}, {}, true},
+        {"Roblox", "Gaming", "https://www.roblox.com/search/users?keyword={u}",
+         "https://users.roblox.com/v1/users/search?keyword={u}&limit=10", "roblox",
+         {}, {}, true},
+        {"NameMC", "Gaming", "https://namemc.com/profile/{u}", "", "",
+         {"Profile not found", "404"}, {}, true},
     };
-}
-
-std::string SafeJsonStr(const nlohmann::json& j, const char* key) {
-    if (!j.is_object() || !j.contains(key)) return {};
-    const auto& v = j[key];
-    if (v.is_string()) return utils::SanitizeSingleLine(v.get<std::string>(), 180);
-    if (v.is_number_integer()) return std::to_string(v.get<long long>());
-    if (v.is_number_float()) return std::to_string(v.get<double>());
-    return {};
 }
 
 std::string FormatUnixTime(long long epoch) {
@@ -122,7 +191,7 @@ std::string FormatUnixTime(long long epoch) {
     return std::string(buf);
 }
 
-void ParseJsonProfile(const PlatformSpec& spec, std::string_view body, UsernameHit& hit) {
+void ParseJsonProfile(const PlatformSpec& spec, std::string_view username, std::string_view body, UsernameHit& hit) {
     auto trimmed = utils::Trim(body);
     if (trimmed.empty() || trimmed == "null") {
         hit.status = MatchStatus::NotFound;
@@ -138,167 +207,270 @@ void ParseJsonProfile(const PlatformSpec& spec, std::string_view body, UsernameH
 
     const std::string& kind = spec.json_kind;
     if (kind == "github") {
-        if (!j.contains("login")) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || !j.contains("login")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "name");
-        if (hit.display_name.empty()) hit.display_name = SafeJsonStr(j, "login");
-        hit.bio = SafeJsonStr(j, "bio");
-        hit.location = SafeJsonStr(j, "location");
-        hit.avatar_url = SafeJsonStr(j, "avatar_url");
-        hit.extra_info = "Repos: " + SafeJsonStr(j, "public_repos") +
-                         " | Followers: " + SafeJsonStr(j, "followers") +
-                         " | Created: " + SafeJsonStr(j, "created_at").substr(0, 10);
+        hit.display_name = jutil::GetStr(j, "name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "login");
+        hit.bio = jutil::GetStr(j, "bio");
+        hit.location = jutil::GetStr(j, "location");
+        hit.avatar_url = jutil::GetStr(j, "avatar_url");
+        hit.extra_info = "Repos: " + jutil::GetStr(j, "public_repos") +
+                         " | Followers: " + jutil::GetStr(j, "followers") +
+                         " | Created: " + jutil::GetStr(j, "created_at").substr(0, 10);
     } else if (kind == "gitlab") {
-        if (!j.is_array() || j.empty()) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_array() || j.empty() || !j[0].is_object()) { hit.status = MatchStatus::NotFound; return; }
         const auto& u = j[0];
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(u, "name");
-        hit.avatar_url = SafeJsonStr(u, "avatar_url");
-        hit.extra_info = "State: " + SafeJsonStr(u, "state") + " | ID: " + SafeJsonStr(u, "id");
+        hit.display_name = jutil::GetStr(u, "name");
+        hit.avatar_url = jutil::GetStr(u, "avatar_url");
+        hit.extra_info = "State: " + jutil::GetStr(u, "state") + " | ID: " + jutil::GetStr(u, "id");
     } else if (kind == "codeberg") {
-        if (!j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || !j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "full_name");
-        if (hit.display_name.empty()) hit.display_name = SafeJsonStr(j, "username");
-        hit.bio = SafeJsonStr(j, "description");
-        hit.location = SafeJsonStr(j, "location");
-        hit.avatar_url = SafeJsonStr(j, "avatar_url");
-        hit.extra_info = "Followers: " + SafeJsonStr(j, "followers_count");
+        hit.display_name = jutil::GetStr(j, "full_name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "username");
+        hit.bio = jutil::GetStr(j, "description");
+        hit.location = jutil::GetStr(j, "location");
+        hit.avatar_url = jutil::GetStr(j, "avatar_url");
+        hit.extra_info = "Followers: " + jutil::GetStr(j, "followers_count");
     } else if (kind == "devto") {
-        if (!j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || !j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "name");
-        hit.bio = SafeJsonStr(j, "summary");
-        hit.location = SafeJsonStr(j, "location");
-        hit.avatar_url = SafeJsonStr(j, "profile_image");
-        hit.extra_info = "Joined: " + SafeJsonStr(j, "joined_at");
+        hit.display_name = jutil::GetStr(j, "name");
+        hit.bio = jutil::GetStr(j, "summary");
+        hit.location = jutil::GetStr(j, "location");
+        hit.avatar_url = jutil::GetStr(j, "profile_image");
+        hit.extra_info = "Joined: " + jutil::GetStr(j, "joined_at");
     } else if (kind == "hackernews") {
         if (!j.is_object() || !j.contains("id")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "id");
-        hit.bio = SafeJsonStr(j, "about");
-        long long created = j.value("created", 0LL);
-        hit.extra_info = "Karma: " + SafeJsonStr(j, "karma") + " | Created: " + FormatUnixTime(created);
+        hit.display_name = jutil::GetStr(j, "id");
+        hit.bio = jutil::GetStr(j, "about");
+        long long created = jutil::GetInt(j, "created", 0);
+        hit.extra_info = "Karma: " + jutil::GetStr(j, "karma") + " | Created: " + FormatUnixTime(created);
     } else if (kind == "huggingface") {
         if (!j.is_object() || (!j.contains("user") && !j.contains("fullname") && !j.contains("numModels"))) {
             hit.status = MatchStatus::NotFound;
             return;
         }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "fullname");
-        if (hit.display_name.empty()) hit.display_name = SafeJsonStr(j, "user");
-        hit.avatar_url = SafeJsonStr(j, "avatarUrl");
-        hit.extra_info = "Models: " + SafeJsonStr(j, "numModels") +
-                         " | Datasets: " + SafeJsonStr(j, "numDatasets") +
-                         " | Followers: " + SafeJsonStr(j, "numFollowers");
+        hit.display_name = jutil::GetStr(j, "fullname");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "user");
+        hit.avatar_url = jutil::GetStr(j, "avatarUrl");
+        hit.extra_info = "Models: " + jutil::GetStr(j, "numModels") +
+                         " | Datasets: " + jutil::GetStr(j, "numDatasets") +
+                         " | Followers: " + jutil::GetStr(j, "numFollowers");
     } else if (kind == "dockerhub") {
-        if (!j.contains("username") && !j.contains("id")) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || (!j.contains("username") && !j.contains("id"))) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "full_name");
-        if (hit.display_name.empty()) hit.display_name = SafeJsonStr(j, "username");
-        hit.location = SafeJsonStr(j, "location");
-        hit.extra_info = "Joined: " + SafeJsonStr(j, "date_joined").substr(0, 10);
+        hit.display_name = jutil::GetStr(j, "full_name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "username");
+        hit.location = jutil::GetStr(j, "location");
+        hit.extra_info = "Joined: " + jutil::GetStr(j, "date_joined").substr(0, 10);
+    } else if (kind == "crates") {
+        if (!j.is_object() || !j.contains("user") || !j["user"].is_object()) { hit.status = MatchStatus::NotFound; return; }
+        const auto& u = j["user"];
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(u, "name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(u, "login");
+        hit.avatar_url = jutil::GetStr(u, "avatar");
+        hit.extra_info = "Crates.io ID: " + jutil::GetStr(u, "id");
+    } else if (kind == "rubygems") {
+        if (!j.is_object() || !j.contains("handle")) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(j, "handle");
+        std::string pub_email = jutil::GetStr(j, "email");
+        hit.extra_info = pub_email.empty() ? "RubyGems profile" : ("Public email: " + pub_email);
+    } else if (kind == "npm") {
+        if (!j.is_object() || !j.contains("objects") || !j["objects"].is_array() || j["objects"].empty()) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = std::string(username);
+        hit.extra_info = "Maintainer packages found on npm registry";
+    } else if (kind == "stackexchange") {
+        if (!j.is_object() || !j.contains("items") || !j["items"].is_array() || j["items"].empty()) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        bool exact = false;
+        for (const auto& item : j["items"]) {
+            if (!item.is_object()) continue;
+            std::string dn = jutil::GetStr(item, "display_name");
+            if (utils::ToLowerAscii(dn) == utils::ToLowerAscii(username)) {
+                hit.status = MatchStatus::Confirmed;
+                hit.display_name = dn;
+                hit.location = jutil::GetStr(item, "location");
+                hit.avatar_url = jutil::GetStr(item, "profile_image");
+                hit.profile_url = jutil::GetStr(item, "link");
+                hit.extra_info = "Reputation: " + jutil::GetStr(item, "reputation");
+                exact = true;
+                break;
+            }
+        }
+        if (!exact && j["items"][0].is_object()) {
+            const auto& item = j["items"][0];
+            hit.status = MatchStatus::Probable;
+            hit.display_name = jutil::GetStr(item, "display_name");
+            hit.profile_url = jutil::GetStr(item, "link");
+            hit.extra_info = "Similar user | Rep: " + jutil::GetStr(item, "reputation");
+        }
     } else if (kind == "codeforces") {
-        if (SafeJsonStr(j, "status") != "OK" || !j.contains("result") || !j["result"].is_array() || j["result"].empty()) {
+        if (!j.is_object() || jutil::GetStr(j, "status") != "OK" || !j.contains("result") || !j["result"].is_array() || j["result"].empty() || !j["result"][0].is_object()) {
             hit.status = MatchStatus::NotFound;
             return;
         }
         const auto& u = j["result"][0];
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(u, "firstName") + " " + SafeJsonStr(u, "lastName");
-        hit.display_name = utils::Trim(hit.display_name);
-        if (hit.display_name.empty()) hit.display_name = SafeJsonStr(u, "handle");
-        hit.location = SafeJsonStr(u, "city") + (j["result"][0].contains("country") ? (", " + SafeJsonStr(u, "country")) : "");
-        hit.avatar_url = SafeJsonStr(u, "avatar");
-        hit.extra_info = "Rating: " + SafeJsonStr(u, "rating") + " (" + SafeJsonStr(u, "rank") + ")";
+        hit.display_name = utils::Trim(jutil::GetStr(u, "firstName") + " " + jutil::GetStr(u, "lastName"));
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(u, "handle");
+        hit.location = jutil::GetStr(u, "city");
+        std::string country = jutil::GetStr(u, "country");
+        if (!country.empty()) hit.location += (hit.location.empty() ? "" : ", ") + country;
+        hit.avatar_url = jutil::GetStr(u, "avatar");
+        hit.extra_info = "Rating: " + jutil::GetStr(u, "rating") + " (" + jutil::GetStr(u, "rank") + ")";
     } else if (kind == "keybase") {
-        if (!j.contains("them") || !j["them"].is_array() || j["them"].empty() || j["them"][0].is_null()) {
+        if (!j.is_object() || !j.contains("them") || !j["them"].is_array() || j["them"].empty() || !j["them"][0].is_object()) {
             hit.status = MatchStatus::NotFound;
             return;
         }
         const auto& t = j["them"][0];
         hit.status = MatchStatus::Confirmed;
         if (t.contains("profile") && t["profile"].is_object()) {
-            hit.display_name = SafeJsonStr(t["profile"], "full_name");
-            hit.bio = SafeJsonStr(t["profile"], "bio");
-            hit.location = SafeJsonStr(t["profile"], "location");
+            hit.display_name = jutil::GetStr(t["profile"], "full_name");
+            hit.bio = jutil::GetStr(t["profile"], "bio");
+            hit.location = jutil::GetStr(t["profile"], "location");
         }
         hit.extra_info = "Keybase verified identity";
     } else if (kind == "bluesky") {
-        if (!j.contains("handle")) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || !j.contains("handle")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "displayName");
-        if (hit.display_name.empty()) hit.display_name = SafeJsonStr(j, "handle");
-        hit.bio = SafeJsonStr(j, "description");
-        hit.avatar_url = SafeJsonStr(j, "avatar");
-        hit.extra_info = "Followers: " + SafeJsonStr(j, "followersCount") + " | Posts: " + SafeJsonStr(j, "postsCount");
+        hit.display_name = jutil::GetStr(j, "displayName");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "handle");
+        hit.bio = jutil::GetStr(j, "description");
+        hit.avatar_url = jutil::GetStr(j, "avatar");
+        hit.extra_info = "Followers: " + jutil::GetStr(j, "followersCount") + " | Posts: " + jutil::GetStr(j, "postsCount");
     } else if (kind == "mastodon") {
-        if (!j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || !j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "display_name");
-        hit.avatar_url = SafeJsonStr(j, "avatar");
-        hit.extra_info = "Followers: " + SafeJsonStr(j, "followers_count") + " | Statuses: " + SafeJsonStr(j, "statuses_count");
+        hit.display_name = jutil::GetStr(j, "display_name");
+        hit.avatar_url = jutil::GetStr(j, "avatar");
+        hit.extra_info = "Followers: " + jutil::GetStr(j, "followers_count") + " | Statuses: " + jutil::GetStr(j, "statuses_count");
     } else if (kind == "reddit") {
-        if (!j.contains("data") || !j["data"].is_object()) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || !j.contains("data") || !j["data"].is_object()) { hit.status = MatchStatus::NotFound; return; }
         const auto& d = j["data"];
-        if (d.value("is_suspended", false)) {
+        if (jutil::GetBool(d, "is_suspended", false)) {
             hit.status = MatchStatus::Confirmed;
-            hit.display_name = SafeJsonStr(d, "name");
+            hit.display_name = jutil::GetStr(d, "name");
             hit.extra_info = "Account suspended";
             return;
         }
         if (!d.contains("name")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(d, "name");
+        hit.display_name = jutil::GetStr(d, "name");
         if (d.contains("subreddit") && d["subreddit"].is_object()) {
-            hit.bio = SafeJsonStr(d["subreddit"], "public_description");
+            hit.bio = jutil::GetStr(d["subreddit"], "public_description");
         }
-        hit.extra_info = "Karma: " + SafeJsonStr(d, "total_karma");
+        hit.extra_info = "Karma: " + jutil::GetStr(d, "total_karma");
     } else if (kind == "gravatar") {
-        if (!j.contains("entry") || !j["entry"].is_array() || j["entry"].empty()) {
+        if (!j.is_object() || !j.contains("entry") || !j["entry"].is_array() || j["entry"].empty() || !j["entry"][0].is_object()) {
             hit.status = MatchStatus::NotFound;
             return;
         }
         const auto& e = j["entry"][0];
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(e, "displayName");
-        hit.bio = SafeJsonStr(e, "aboutMe");
-        hit.location = SafeJsonStr(e, "currentLocation");
-        hit.avatar_url = SafeJsonStr(e, "thumbnailUrl");
+        hit.display_name = jutil::GetStr(e, "displayName");
+        hit.bio = jutil::GetStr(e, "aboutMe");
+        hit.location = jutil::GetStr(e, "currentLocation");
+        hit.avatar_url = jutil::GetStr(e, "thumbnailUrl");
         hit.extra_info = "Gravatar profile found";
+    } else if (kind == "duolingo") {
+        if (!j.is_object() || !j.contains("users") || !j["users"].is_array() || j["users"].empty() || !j["users"][0].is_object()) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        const auto& u = j["users"][0];
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(u, "name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(u, "username");
+        hit.extra_info = "Streak: " + jutil::GetStr(u, "streak") + " | XP: " + jutil::GetStr(u, "totalXp");
+    } else if (kind == "mixcloud") {
+        if (!j.is_object() || !j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(j, "name");
+        hit.bio = jutil::GetStr(j, "biog");
+        hit.location = jutil::GetStr(j, "city");
+        hit.extra_info = "Followers: " + jutil::GetStr(j, "follower_count");
+    } else if (kind == "discogs") {
+        if (!j.is_object() || !j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(j, "name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "username");
+        hit.location = jutil::GetStr(j, "location");
+        hit.bio = jutil::GetStr(j, "profile");
+        hit.extra_info = "Collection: " + jutil::GetStr(j, "num_collection");
     } else if (kind == "chess") {
-        if (!j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || !j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "name");
-        if (hit.display_name.empty()) hit.display_name = SafeJsonStr(j, "username");
-        hit.avatar_url = SafeJsonStr(j, "avatar");
-        hit.extra_info = "Status: " + SafeJsonStr(j, "status") + " | Followers: " + SafeJsonStr(j, "followers");
+        hit.display_name = jutil::GetStr(j, "name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "username");
+        hit.avatar_url = jutil::GetStr(j, "avatar");
+        hit.extra_info = "Status: " + jutil::GetStr(j, "status") + " | Followers: " + jutil::GetStr(j, "followers");
     } else if (kind == "lichess") {
-        if (!j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || !j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "username");
+        hit.display_name = jutil::GetStr(j, "username");
         if (j.contains("profile") && j["profile"].is_object()) {
-            hit.bio = SafeJsonStr(j["profile"], "bio");
-            hit.location = SafeJsonStr(j["profile"], "location");
+            hit.bio = jutil::GetStr(j["profile"], "bio");
+            hit.location = jutil::GetStr(j["profile"], "location");
         }
         hit.extra_info = "Lichess profile active";
     } else if (kind == "speedrun") {
-        if (!j.contains("data") || !j["data"].is_object()) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || !j.contains("data") || !j["data"].is_object()) { hit.status = MatchStatus::NotFound; return; }
         const auto& d = j["data"];
         hit.status = MatchStatus::Confirmed;
         if (d.contains("names") && d["names"].is_object()) {
-            hit.display_name = SafeJsonStr(d["names"], "international");
+            hit.display_name = jutil::GetStr(d["names"], "international");
         }
-        hit.extra_info = "Role: " + SafeJsonStr(d, "role") + " | Signed up: " + SafeJsonStr(d, "signup").substr(0, 10);
+        hit.extra_info = "Role: " + jutil::GetStr(d, "role") + " | Signed up: " + jutil::GetStr(d, "signup").substr(0, 10);
     } else if (kind == "scratch") {
-        if (!j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
+        if (!j.is_object() || !j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
-        hit.display_name = SafeJsonStr(j, "username");
+        hit.display_name = jutil::GetStr(j, "username");
         if (j.contains("profile") && j["profile"].is_object()) {
-            hit.bio = SafeJsonStr(j["profile"], "bio");
-            hit.location = SafeJsonStr(j["profile"], "country");
+            hit.bio = jutil::GetStr(j["profile"], "bio");
+            hit.location = jutil::GetStr(j["profile"], "country");
         }
-        hit.extra_info = "Joined: " + SafeJsonStr(j["history"], "joined").substr(0, 10);
+        if (j.contains("history") && j["history"].is_object()) {
+            hit.extra_info = "Joined: " + jutil::GetStr(j["history"], "joined").substr(0, 10);
+        }
+    } else if (kind == "modrinth") {
+        if (!j.is_object() || !j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(j, "name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "username");
+        hit.bio = jutil::GetStr(j, "bio");
+        hit.avatar_url = jutil::GetStr(j, "avatar_url");
+        hit.extra_info = "Role: " + jutil::GetStr(j, "role") + " | Created: " + jutil::GetStr(j, "created").substr(0, 10);
+    } else if (kind == "roblox") {
+        if (!j.is_object() || !j.contains("data") || !j["data"].is_array() || j["data"].empty()) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        for (const auto& item : j["data"]) {
+            if (!item.is_object()) continue;
+            std::string n = jutil::GetStr(item, "name");
+            if (utils::ToLowerAscii(n) == utils::ToLowerAscii(username)) {
+                hit.status = MatchStatus::Confirmed;
+                hit.display_name = jutil::GetStr(item, "displayName");
+                std::string uid = jutil::GetStr(item, "id");
+                hit.profile_url = "https://www.roblox.com/users/" + uid + "/profile";
+                hit.extra_info = "Roblox ID: " + uid;
+                return;
+            }
+        }
+        hit.status = MatchStatus::NotFound;
     }
 }
 
@@ -309,12 +481,11 @@ std::filesystem::path GetExeDirectory() {
     return std::filesystem::path(std::wstring(buf, n)).parent_path();
 }
 
-} // namespace
+}
 
 std::vector<PlatformSpec> LoadPlatforms() {
     std::vector<PlatformSpec> list = BuiltinPlatforms();
 
-    // Optional override/extensions from config/platforms.json next to executable or cwd
     std::vector<std::filesystem::path> candidates = {
         GetExeDirectory() / L"config" / L"platforms.json",
         std::filesystem::current_path() / L"config" / L"platforms.json"
@@ -331,12 +502,13 @@ std::vector<PlatformSpec> LoadPlatforms() {
         for (const auto& item : j) {
             if (!item.is_object() || !item.contains("name") || !item.contains("profile_url_template")) continue;
             PlatformSpec spec;
-            spec.name = item.value("name", "");
-            spec.category = item.value("category", "Custom");
-            spec.profile_url_template = item.value("profile_url_template", "");
-            spec.api_url_template = item.value("api_url_template", "");
-            spec.json_kind = item.value("json_kind", "");
-            spec.enabled = item.value("enabled", true);
+            spec.name = jutil::GetStr(item, "name", 80);
+            spec.category = jutil::GetStr(item, "category", 40);
+            if (spec.category.empty()) spec.category = "Custom";
+            spec.profile_url_template = jutil::GetStr(item, "profile_url_template", 300);
+            spec.api_url_template = jutil::GetStr(item, "api_url_template", 300);
+            spec.json_kind = jutil::GetStr(item, "json_kind", 40);
+            spec.enabled = jutil::GetBool(item, "enabled", true);
             if (item.contains("not_found_markers") && item["not_found_markers"].is_array()) {
                 for (const auto& m : item["not_found_markers"]) {
                     if (m.is_string()) spec.not_found_markers.push_back(m.get<std::string>());
@@ -399,9 +571,8 @@ UsernameHit EvaluatePlatformResponse(
         }
     }
 
-    // JSON API path gives deterministic confirmation
     if (!spec.json_kind.empty() && http_code >= 200 && http_code < 300) {
-        ParseJsonProfile(spec, body, hit);
+        ParseJsonProfile(spec, username, body, hit);
         return hit;
     }
 
@@ -410,7 +581,6 @@ UsernameHit EvaluatePlatformResponse(
         return hit;
     }
 
-    // Redirected to login or error page?
     if (utils::ContainsInsensitive(final_url, "/login") ||
         utils::ContainsInsensitive(final_url, "/signin") ||
         utils::ContainsInsensitive(final_url, "/404")) {
@@ -418,7 +588,6 @@ UsernameHit EvaluatePlatformResponse(
         return hit;
     }
 
-    // Check explicit absence markers
     for (const auto& marker : spec.not_found_markers) {
         if (!marker.empty() && utils::ContainsInsensitive(body, marker)) {
             hit.status = MatchStatus::NotFound;
@@ -426,7 +595,6 @@ UsernameHit EvaluatePlatformResponse(
         }
     }
 
-    // Check explicit required presence markers (essential for sites like t.me that return 200 on missing handles)
     if (!spec.found_markers.empty()) {
         bool any_found = false;
         for (const auto& marker : spec.found_markers) {
@@ -441,7 +609,6 @@ UsernameHit EvaluatePlatformResponse(
         }
     }
 
-    // Extract OpenGraph / Title metadata
     std::string og_title = utils::ExtractMetaContent(body, "og:title");
     std::string og_desc = utils::ExtractMetaContent(body, "og:description");
     if (og_desc.empty()) og_desc = utils::ExtractMetaContent(body, "description");
@@ -451,7 +618,6 @@ UsernameHit EvaluatePlatformResponse(
     hit.bio = og_desc;
     hit.avatar_url = utils::ExtractMetaContent(body, "og:image");
 
-    // Heuristic guard against soft-404 pages
     if (utils::ContainsInsensitive(hit.display_name, "404") ||
         utils::ContainsInsensitive(hit.display_name, "Page Not Found") ||
         utils::ContainsInsensitive(hit.display_name, "Not Found")) {
@@ -521,7 +687,6 @@ std::vector<UsernameHit> HuntUsername(
                 resp.body,
                 resp.error_message);
 
-            // If JSON API hit WAF/rate limit (403/429), optionally try fallback HTML profile page once
             if (hit.status == MatchStatus::BlockedOrWaf && !spec.api_url_template.empty() &&
                 !(cancel_flag && cancel_flag->load())) {
                 PlatformSpec html_fallback = spec;
@@ -565,4 +730,4 @@ std::vector<UsernameHit> HuntUsername(
     return results;
 }
 
-} // namespace osint::username
+}

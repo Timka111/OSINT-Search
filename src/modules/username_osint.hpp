@@ -9,10 +9,8 @@
 
 namespace osint::username {
 
-// Returns built-in platforms (and loads overrides/additions from config/platforms.json if present).
 std::vector<PlatformSpec> LoadPlatforms();
 
-// Evaluates an HTML/JSON response against a PlatformSpec (also exported for unit tests).
 UsernameHit EvaluatePlatformResponse(
     const PlatformSpec& spec,
     std::string_view username,
@@ -31,4 +29,4 @@ std::vector<UsernameHit> HuntUsername(
     const std::atomic<bool>* cancel_flag,
     HitCallback on_hit = nullptr);
 
-} // namespace osint::username
+}
