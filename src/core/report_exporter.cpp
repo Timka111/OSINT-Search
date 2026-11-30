@@ -1,0 +1,392 @@
+#include "core/report_exporter.hpp"
+#include "core/crypto_utils.hpp"
+
+#include <nlohmann/json.hpp>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <commdlg.h>
+
+#include <fstream>
+#include <sstream>
+
+namespace osint::report {
+
+namespace {
+
+std::string HtmlEscape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (char c : s) {
+        switch (c) {
+            case '&': out.append("&amp;"); break;
+            case '<': out.append("&lt;"); break;
+            case '>': out.append("&gt;"); break;
+            case '"': out.append("&quot;"); break;
+            case '\'': out.append("&#39;"); break;
+            default: out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::string RenderJson(const ScanSession& session) {
+    nlohmann::json root;
+    root["tool"] = "OSINT-Search v2.0";
+    root["timestamp"] = session.timestamp;
+    root["target"] = session.target;
+    root["kind"] = utils::TargetKindLabel(session.kind);
+    root["duration_ms"] = session.duration_ms;
+
+    if (session.has_phone) {
+        const auto& p = session.phone;
+        nlohmann::json jp;
+        jp["raw_input"] = p.raw_input;
+        jp["e164"] = p.normalized_e164;
+        jp["international"] = p.international_format;
+        jp["national"] = p.national_format;
+        jp["valid_format"] = p.valid_format;
+        jp["country_code"] = p.country_code;
+        jp["country_iso"] = p.country_iso;
+        jp["country_name"] = p.country_name;
+        jp["region"] = p.region;
+        jp["operator"] = p.operator_name;
+        jp["line_type"] = p.line_type;
+        jp["timezone"] = p.timezone;
+        jp["notes"] = p.notes;
+        nlohmann::json links = nlohmann::json::array();
+        for (const auto& [label, url] : p.osint_links) {
+            links.push_back({{"label", label}, {"url", url}});
+        }
+        jp["osint_links"] = links;
+        root["phone_intel"] = jp;
+    }
+
+    if (!session.username_hits.empty()) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& h : session.username_hits) {
+            arr.push_back({
+                {"platform", h.platform},
+                {"category", h.category},
+                {"status", utils::MatchStatusLabel(h.status)},
+                {"url", h.profile_url},
+                {"http_code", h.http_code},
+                {"latency_ms", h.latency_ms},
+                {"display_name", h.display_name},
+                {"bio", h.bio},
+                {"location", h.location},
+                {"extra_info", h.extra_info}
+            });
+        }
+        root["username_hits"] = arr;
+    }
+
+    if (session.has_email) {
+        const auto& e = session.email;
+        root["email_intel"] = {
+            {"email", e.email},
+            {"syntax_valid", e.syntax_valid},
+            {"is_disposable", e.is_disposable},
+            {"provider_hint", e.provider_hint},
+            {"md5", e.md5_hash},
+            {"sha256", e.sha256_hash},
+            {"mx_records", e.mx_records},
+            {"spf_record", e.spf_record},
+            {"dmarc_record", e.dmarc_record},
+            {"gravatar_found", e.gravatar_found},
+            {"gravatar_url", e.gravatar_url},
+            {"gravatar_name", e.gravatar_name},
+            {"gravatar_bio", e.gravatar_bio},
+            {"github_accounts", e.github_accounts}
+        };
+    }
+
+    if (session.has_network) {
+        const auto& n = session.network;
+        nlohmann::json jsec = nlohmann::json::object();
+        for (const auto& [k, v] : n.security_headers) jsec[k] = v;
+
+        root["network_intel"] = {
+            {"target", n.target},
+            {"is_ip", n.is_ip},
+            {"ipv4", n.ipv4_records},
+            {"ipv6", n.ipv6_records},
+            {"mx", n.mx_records},
+            {"ns", n.ns_records},
+            {"txt", n.txt_records},
+            {"geo", {
+                {"ok", n.geo_ok},
+                {"ip", n.geo_ip},
+                {"country", n.country},
+                {"city", n.city},
+                {"isp", n.isp},
+                {"org", n.org},
+                {"asn", n.asn},
+                {"timezone", n.timezone},
+                {"proxy", n.is_proxy},
+                {"hosting", n.is_hosting}
+            }},
+            {"whois", {
+                {"server", n.whois_server},
+                {"registrar", n.registrar},
+                {"creation_date", n.creation_date},
+                {"expiry_date", n.expiry_date}
+            }},
+            {"http_status", n.http_status},
+            {"http_server", n.http_server},
+            {"page_title", n.page_title},
+            {"security_headers", jsec}
+        };
+    }
+
+    return root.dump(2);
+}
+
+std::string RenderMarkdown(const ScanSession& session) {
+    std::ostringstream os;
+    os << "# OSINT-Search // Recon Dossier\n\n";
+    os << "- **Target:** `" << session.target << "`\n";
+    os << "- **Type:** " << utils::TargetKindLabel(session.kind) << "\n";
+    os << "- **Timestamp:** " << session.timestamp << "\n";
+    os << "- **Duration:** " << session.duration_ms << " ms\n\n";
+
+    if (session.has_phone) {
+        const auto& p = session.phone;
+        os << "## Phone Intelligence\n\n";
+        os << "| Field | Value |\n|---|---|\n";
+        os << "| E.164 | `" << p.normalized_e164 << "` |\n";
+        os << "| Country | " << p.country_name << " (" << p.country_iso << ") |\n";
+        os << "| Region | " << p.region << " |\n";
+        os << "| Operator | " << p.operator_name << " |\n";
+        os << "| Line Type | " << p.line_type << " |\n";
+        os << "| Timezone | " << p.timezone << " |\n";
+        os << "| Notes | " << p.notes << " |\n\n";
+        os << "### Pivot Links\n";
+        for (const auto& [label, url] : p.osint_links) {
+            os << "- [" << label << "](" << url << ")\n";
+        }
+        os << "\n";
+    }
+
+    if (!session.username_hits.empty()) {
+        os << "## Username Reconnaissance\n\n";
+        os << "| Platform | Category | Status | URL | Metadata |\n|---|---|---|---|---|\n";
+        for (const auto& h : session.username_hits) {
+            if (h.status != MatchStatus::Confirmed && h.status != MatchStatus::Probable) continue;
+            std::string meta = h.display_name;
+            if (!h.extra_info.empty()) meta += (meta.empty() ? "" : " | ") + h.extra_info;
+            os << "| " << h.platform << " | " << h.category << " | " << utils::MatchStatusLabel(h.status)
+               << " | " << h.profile_url << " | " << meta << " |\n";
+        }
+        os << "\n";
+    }
+
+    if (session.has_email) {
+        const auto& e = session.email;
+        os << "## Email Intelligence\n\n";
+        os << "- **Address:** `" << e.email << "`\n";
+        os << "- **Provider:** " << e.provider_hint << "\n";
+        os << "- **Disposable:** " << (e.is_disposable ? "YES" : "NO") << "\n";
+        os << "- **MD5:** `" << e.md5_hash << "`\n";
+        os << "- **SHA256:** `" << e.sha256_hash << "`\n";
+        os << "- **SPF:** `" << (e.spf_record.empty() ? "None" : e.spf_record) << "`\n";
+        os << "- **DMARC:** `" << (e.dmarc_record.empty() ? "None" : e.dmarc_record) << "`\n";
+        if (e.gravatar_found) {
+            os << "- **Gravatar:** [" << e.gravatar_name << "](" << e.gravatar_url << ") — " << e.gravatar_bio << "\n";
+        }
+        os << "\n";
+    }
+
+    if (session.has_network) {
+        const auto& n = session.network;
+        os << "## Network / Domain / WHOIS\n\n";
+        if (n.geo_ok) {
+            os << "- **GeoIP:** " << n.country << ", " << n.city << " (`" << n.geo_ip << "`)\n";
+            os << "- **ASN / ISP:** " << n.asn << " / " << n.isp << "\n";
+        }
+        if (!n.registrar.empty()) os << "- **Registrar / Org:** " << n.registrar << "\n";
+        if (!n.creation_date.empty()) os << "- **Created:** " << n.creation_date << "\n";
+        if (!n.expiry_date.empty()) os << "- **Expires:** " << n.expiry_date << "\n";
+        if (!n.whois_raw.empty()) {
+            os << "\n### Raw WHOIS\n```text\n" << n.whois_raw << "\n```\n";
+        }
+    }
+
+    return os.str();
+}
+
+std::string RenderHtml(const ScanSession& session) {
+    std::ostringstream os;
+    os << R"HTML(<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>OSINT-Search Dossier — )HTML" << HtmlEscape(session.target) << R"HTML(</title>
+<style>
+  body { background:#06090f; color:#d8e6f3; font-family:'Segoe UI',Consolas,monospace; margin:0; padding:32px; }
+  .wrap { max-width:1100px; margin:0 auto; }
+  .hdr { border:1px solid #00ff9c55; background:#0b121e; padding:20px 24px; border-radius:10px; box-shadow:0 0 24px #00ff9c18; }
+  h1 { margin:0 0 8px 0; color:#00ff9c; font-size:22px; letter-spacing:1px; }
+  .meta { color:#7ea3be; font-size:13px; }
+  .card { margin-top:20px; background:#0b121e; border:1px solid #1b2d42; border-radius:10px; padding:18px 22px; }
+  h2 { margin:0 0 14px 0; color:#00e5ff; font-size:16px; border-bottom:1px solid #1b2d42; padding-bottom:8px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid #162436; vertical-align:top; }
+  th { color:#00e5ff; font-weight:600; }
+  a { color:#00ff9c; text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:4px; font-size:11px; font-weight:700; }
+  .ok { background:#00ff9c22; color:#00ff9c; border:1px solid #00ff9c66; }
+  .prob { background:#ffb80022; color:#ffb800; border:1px solid #ffb80066; }
+  pre { background:#05080d; border:1px solid #18293b; padding:12px; border-radius:6px; overflow-x:auto; color:#9cc2db; font-size:12px; }
+</style>
+</head>
+<body><div class="wrap">
+<div class="hdr">
+  <h1>[ OSINT-SEARCH // RECON DOSSIER ]</h1>
+  <div class="meta">Target: <b>)HTML" << HtmlEscape(session.target)
+       << "</b> &nbsp;|&nbsp; Type: <b>" << HtmlEscape(utils::TargetKindLabel(session.kind))
+       << "</b> &nbsp;|&nbsp; Timestamp: " << HtmlEscape(session.timestamp)
+       << " &nbsp;|&nbsp; Duration: " << session.duration_ms << " ms</div>\n</div>\n";
+
+    if (session.has_phone) {
+        const auto& p = session.phone;
+        os << "<div class=\"card\"><h2>PHONE INTELLIGENCE</h2><table>";
+        os << "<tr><th>E.164</th><td>" << HtmlEscape(p.normalized_e164) << "</td></tr>";
+        os << "<tr><th>Country</th><td>" << HtmlEscape(p.country_name + " (" + p.country_iso + ")") << "</td></tr>";
+        os << "<tr><th>Region</th><td>" << HtmlEscape(p.region) << "</td></tr>";
+        os << "<tr><th>Operator</th><td>" << HtmlEscape(p.operator_name) << "</td></tr>";
+        os << "<tr><th>Line Type</th><td>" << HtmlEscape(p.line_type) << "</td></tr>";
+        os << "<tr><th>Timezone</th><td>" << HtmlEscape(p.timezone) << "</td></tr>";
+        os << "<tr><th>Notes</th><td>" << HtmlEscape(p.notes) << "</td></tr>";
+        os << "</table><p>";
+        for (const auto& [label, url] : p.osint_links) {
+            os << "<a href=\"" << HtmlEscape(url) << "\" target=\"_blank\">[" << HtmlEscape(label) << "]</a> &nbsp; ";
+        }
+        os << "</p></div>\n";
+    }
+
+    if (!session.username_hits.empty()) {
+        os << "<div class=\"card\"><h2>USERNAME HUNTER RESULTS</h2><table>"
+           << "<tr><th>Platform</th><th>Category</th><th>Status</th><th>Profile URL</th><th>Details</th></tr>";
+        for (const auto& h : session.username_hits) {
+            if (h.status != MatchStatus::Confirmed && h.status != MatchStatus::Probable) continue;
+            const char* cls = (h.status == MatchStatus::Confirmed) ? "ok" : "prob";
+            os << "<tr><td>" << HtmlEscape(h.platform) << "</td><td>" << HtmlEscape(h.category)
+               << "</td><td><span class=\"badge " << cls << "\">" << HtmlEscape(utils::MatchStatusLabel(h.status))
+               << "</span></td><td><a href=\"" << HtmlEscape(h.profile_url) << "\" target=\"_blank\">"
+               << HtmlEscape(h.profile_url) << "</a></td><td>"
+               << HtmlEscape(h.display_name + (h.extra_info.empty() ? "" : " — " + h.extra_info))
+               << "</td></tr>";
+        }
+        os << "</table></div>\n";
+    }
+
+    if (session.has_email) {
+        const auto& e = session.email;
+        os << "<div class=\"card\"><h2>EMAIL INTELLIGENCE</h2><table>";
+        os << "<tr><th>Email</th><td>" << HtmlEscape(e.email) << "</td></tr>";
+        os << "<tr><th>Provider</th><td>" << HtmlEscape(e.provider_hint) << "</td></tr>";
+        os << "<tr><th>MD5</th><td>" << HtmlEscape(e.md5_hash) << "</td></tr>";
+        os << "<tr><th>SHA256</th><td>" << HtmlEscape(e.sha256_hash) << "</td></tr>";
+        os << "<tr><th>SPF</th><td>" << HtmlEscape(e.spf_record.empty() ? "None" : e.spf_record) << "</td></tr>";
+        os << "<tr><th>DMARC</th><td>" << HtmlEscape(e.dmarc_record.empty() ? "None" : e.dmarc_record) << "</td></tr>";
+        if (e.gravatar_found) {
+            os << "<tr><th>Gravatar</th><td><a href=\"" << HtmlEscape(e.gravatar_url) << "\">"
+               << HtmlEscape(e.gravatar_name) << "</a> — " << HtmlEscape(e.gravatar_bio) << "</td></tr>";
+        }
+        os << "</table></div>\n";
+    }
+
+    if (session.has_network) {
+        const auto& n = session.network;
+        os << "<div class=\"card\"><h2>NETWORK / DOMAIN / WHOIS</h2><table>";
+        if (n.geo_ok) {
+            os << "<tr><th>GeoIP</th><td>" << HtmlEscape(n.country + ", " + n.city + " (" + n.geo_ip + ")") << "</td></tr>";
+            os << "<tr><th>ASN / ISP</th><td>" << HtmlEscape(n.asn + " / " + n.isp) << "</td></tr>";
+        }
+        if (!n.registrar.empty()) os << "<tr><th>Registrar / Org</th><td>" << HtmlEscape(n.registrar) << "</td></tr>";
+        if (!n.creation_date.empty()) os << "<tr><th>Created</th><td>" << HtmlEscape(n.creation_date) << "</td></tr>";
+        if (!n.expiry_date.empty()) os << "<tr><th>Expires</th><td>" << HtmlEscape(n.expiry_date) << "</td></tr>";
+        os << "</table>";
+        if (!n.whois_raw.empty()) {
+            os << "<pre>" << HtmlEscape(n.whois_raw) << "</pre>";
+        }
+        os << "</div>\n";
+    }
+
+    os << "</div></body></html>\n";
+    return os.str();
+}
+
+bool WriteReportToFile(
+    const std::filesystem::path& path,
+    const ScanSession& session,
+    ExportFormat fmt,
+    std::string* err_out) {
+    std::string content;
+    switch (fmt) {
+        case ExportFormat::Html: content = RenderHtml(session); break;
+        case ExportFormat::Json: content = RenderJson(session); break;
+        case ExportFormat::Markdown: content = RenderMarkdown(session); break;
+    }
+
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (err_out) *err_out = "Cannot open file for writing";
+        return false;
+    }
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    if (!ofs.good()) {
+        if (err_out) *err_out = "Failed writing report bytes";
+        return false;
+    }
+    return true;
+}
+
+std::string PromptAndExportReport(HWND owner, const ScanSession& session, std::string* err_out) {
+    wchar_t file_buf[MAX_PATH] = L"osint_report";
+    std::string clean_target = session.target;
+    for (char& c : clean_target) {
+        if (c == ':' || c == '/' || c == '\\' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            c = '_';
+        }
+    }
+    if (!clean_target.empty()) {
+        std::wstring def_name = utils::Utf8ToWide("osint_" + clean_target);
+        wcsncpy_s(file_buf, def_name.c_str(), MAX_PATH - 1);
+    }
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter =
+        L"HTML Dossier (*.html)\0*.html\0"
+        L"JSON Data (*.json)\0*.json\0"
+        L"Markdown Report (*.md)\0*.md\0\0";
+    ofn.nFilterIndex = 1;
+    ofn.lpstrDefExt = L"html";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+
+    if (!GetSaveFileNameW(&ofn)) {
+        return {};
+    }
+
+    ExportFormat fmt = ExportFormat::Html;
+    if (ofn.nFilterIndex == 2) fmt = ExportFormat::Json;
+    else if (ofn.nFilterIndex == 3) fmt = ExportFormat::Markdown;
+
+    std::filesystem::path out_path(file_buf);
+    if (!WriteReportToFile(out_path, session, fmt, err_out)) {
+        return {};
+    }
+    return utils::WideToUtf8(out_path.wstring());
+}
+
+} // namespace osint::report

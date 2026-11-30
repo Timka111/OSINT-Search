@@ -1,0 +1,23 @@
+# Build outputs
+build/
+build-*/
+out/
+cmake-build-*/
+*.exe
+!release/*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.log
+
+# IDE / Editor
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Exported user reports
+reports/
+*.html
+!docs/*.html

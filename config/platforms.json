@@ -1,0 +1,32 @@
+[
+  {
+    "name": "GitHub",
+    "category": "Dev",
+    "profile_url_template": "https://github.com/{u}",
+    "api_url_template": "https://api.github.com/users/{u}",
+    "json_kind": "github",
+    "not_found_markers": ["Not Found"],
+    "found_markers": [],
+    "enabled": true
+  },
+  {
+    "name": "Telegram",
+    "category": "Social",
+    "profile_url_template": "https://t.me/{u}",
+    "api_url_template": "",
+    "json_kind": "",
+    "not_found_markers": [],
+    "found_markers": ["tgme_page_title"],
+    "enabled": true
+  },
+  {
+    "name": "Habr",
+    "category": "Dev",
+    "profile_url_template": "https://habr.com/ru/users/{u}/",
+    "api_url_template": "",
+    "json_kind": "",
+    "not_found_markers": ["Страница не найдена", "Page not found", "404"],
+    "found_markers": ["tm-user-card"],
+    "enabled": true
+  }
+]

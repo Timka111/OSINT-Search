@@ -1,0 +1,188 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace osint {
+
+enum class TargetKind {
+    Auto,
+    Phone,
+    Username,
+    Email,
+    DomainOrIp
+};
+
+enum class MatchStatus {
+    Confirmed,
+    Probable,
+    NotFound,
+    BlockedOrWaf,
+    Error
+};
+
+enum class LogLevel {
+    Sys,
+    Info,
+    Hit,
+    Warn,
+    Err
+};
+
+struct PhoneIntel {
+    std::string raw_input;
+    std::string normalized_e164;
+    std::string international_format;
+    std::string national_format;
+    bool valid_format = false;
+    bool is_possible = false;
+
+    std::string country_code;
+    std::string country_name;
+    std::string country_iso;
+    std::string region;
+    std::string operator_name;
+    std::string line_type;
+    std::string timezone;
+    std::string notes;
+
+    std::vector<std::pair<std::string, std::string>> osint_links;
+};
+
+struct PlatformSpec {
+    std::string name;
+    std::string category;
+    std::string profile_url_template;
+    std::string api_url_template;
+    std::string json_kind; // "", "github", "bluesky", "chess", "lichess", "keybase", "gravatar", "huggingface", "codeforces", "pypi", "npm", "reddit"
+    std::vector<std::string> not_found_markers;
+    std::vector<std::string> found_markers;
+    bool enabled = true;
+};
+
+struct UsernameHit {
+    std::string platform;
+    std::string category;
+    std::string profile_url;
+    MatchStatus status = MatchStatus::NotFound;
+    int http_code = 0;
+    long long latency_ms = 0;
+
+    std::string display_name;
+    std::string bio;
+    std::string location;
+    std::string avatar_url;
+    std::string extra_info;
+    std::string error_detail;
+};
+
+struct EmailIntel {
+    std::string email;
+    std::string local_part;
+    std::string domain;
+    bool syntax_valid = false;
+    bool is_disposable = false;
+    std::string provider_hint;
+
+    std::string md5_hash;
+    std::string sha256_hash;
+
+    std::vector<std::string> mx_records;
+    std::string spf_record;
+    std::string dmarc_record;
+
+    bool gravatar_found = false;
+    std::string gravatar_url;
+    std::string gravatar_name;
+    std::string gravatar_bio;
+    std::string gravatar_location;
+
+    std::vector<std::string> github_accounts;
+    std::vector<std::pair<std::string, std::string>> osint_links;
+};
+
+struct NetworkIntel {
+    std::string target;
+    bool is_ip = false;
+    bool resolved_ok = false;
+
+    std::vector<std::string> ipv4_records;
+    std::vector<std::string> ipv6_records;
+    std::vector<std::string> mx_records;
+    std::vector<std::string> ns_records;
+    std::vector<std::string> txt_records;
+
+    // GeoIP & ASN
+    bool geo_ok = false;
+    std::string geo_ip;
+    std::string country;
+    std::string country_code;
+    std::string region;
+    std::string city;
+    std::string isp;
+    std::string org;
+    std::string asn;
+    std::string timezone;
+    std::string reverse_dns;
+    double lat = 0.0;
+    double lon = 0.0;
+    bool is_proxy = false;
+    bool is_hosting = false;
+    bool is_mobile = false;
+
+    // WHOIS
+    std::string whois_server;
+    std::string registrar;
+    std::string creation_date;
+    std::string expiry_date;
+    std::string whois_raw;
+
+    // HTTP audit
+    int http_status = 0;
+    std::string http_server;
+    std::string page_title;
+    std::vector<std::pair<std::string, std::string>> security_headers;
+};
+
+struct LogEntry {
+    std::string timestamp;
+    LogLevel level = LogLevel::Info;
+    std::string module;
+    std::string message;
+};
+
+struct ScanSession {
+    int id = 0;
+    std::string timestamp;
+    std::string target;
+    TargetKind kind = TargetKind::Auto;
+    long long duration_ms = 0;
+
+    bool has_phone = false;
+    PhoneIntel phone;
+
+    std::vector<UsernameHit> username_hits;
+
+    bool has_email = false;
+    EmailIntel email;
+
+    bool has_network = false;
+    NetworkIntel network;
+};
+
+struct AppSettings {
+    int threads = 10;
+    int timeout_ms = 6500;
+    bool enable_matrix_bg = true;
+    bool enable_scanlines = true;
+    bool enable_online_geo = true;
+    bool enable_whois = true;
+    bool show_only_hits = false;
+    std::string user_agent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+};
+
+} // namespace osint
