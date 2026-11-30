@@ -27,6 +27,7 @@ enum class NavTab {
     EmailIntel,
     NetWhois,
     PhotoIntel,
+    TelegramRecon,
     LinkGraph,
     HistoryConfig
 };
@@ -110,6 +111,7 @@ private:
     void RenderTabEmail(const ScanSession& s);
     void RenderTabNetWhois(const ScanSession& s);
     void RenderTabPhoto(const ScanSession& s, bool scanning);
+    void RenderTabTelegram(const ScanSession& s, bool scanning);
     void RenderTabLinkGraph(const ScanSession& s, float time_sec);
     void RenderTabHistoryConfig();
 

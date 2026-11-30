@@ -4,6 +4,7 @@
 #include "modules/domain_ip_osint.hpp"
 #include "modules/email_osint.hpp"
 #include "modules/phone_osint.hpp"
+#include "modules/telegram_osint.hpp"
 #include "modules/username_osint.hpp"
 #include "ui/cyber_theme.hpp"
 
@@ -352,6 +353,7 @@ void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
         else if (kind == TargetKind::Username) active_tab_ = NavTab::UserHunter;
         else if (kind == TargetKind::Email) active_tab_ = NavTab::EmailIntel;
         else if (kind == TargetKind::DomainOrIp) active_tab_ = NavTab::NetWhois;
+        else if (kind == TargetKind::Telegram) active_tab_ = NavTab::TelegramRecon;
     }
 
     PushLog(LogLevel::Sys, "TASK#" + std::to_string(task->id),
@@ -414,8 +416,34 @@ void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
                     if (a.status != b.status) return static_cast<int>(a.status) < static_cast<int>(b.status);
                     return a.platform < b.platform;
                 });
-                std::lock_guard<std::mutex> lock(task->mtx);
-                task->session.username_hits = std::move(hits);
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->session.username_hits = std::move(hits);
+                }
+
+                if (!task->cancel.load()) {
+                    TelegramIntel tg = telegram::AnalyzeTelegramProfile(target, cfg, &task->cancel);
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->session.has_telegram = true;
+                    task->session.telegram = tg;
+                }
+            } else if (kind == TargetKind::Telegram) {
+                task->total.store(2);
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->phase = "TELEGRAM PROFILE, BIO & CONTACTS RECON";
+                }
+                TelegramIntel tg = telegram::AnalyzeTelegramProfile(target, cfg, &task->cancel);
+                task->done.store(2);
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    task->session.has_telegram = true;
+                    task->session.telegram = tg;
+                }
+                PushLog(tg.exists ? LogLevel::Hit : LogLevel::Warn, "TG#" + std::to_string(task->id),
+                        "@" + tg.username + " | " + tg.entity_type +
+                        " | Phones found: " + std::to_string(tg.extracted_phones.size()) +
+                        " | Emails: " + std::to_string(tg.extracted_emails.size()));
             } else if (kind == TargetKind::Email) {
                 task->total.store(4);
                 {
@@ -635,6 +663,20 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         }
     }
 
+    if (s.has_telegram && s.telegram.exists) {
+        const auto& tg = s.telegram;
+        leaves.push_back({"t.me/" + tg.username, tg.entity_type, tg.profile_url, {}, colors::NeonCyan, 17.0f, false});
+        for (const auto& ph : tg.extracted_phones) {
+            leaves.push_back({ph, "TG EXTRACTED PHONE", "", {}, colors::NeonRed, 16.0f, false});
+        }
+        for (const auto& em : tg.extracted_emails) {
+            leaves.push_back({em, "TG EXTRACTED EMAIL", "", {}, colors::NeonGreen, 15.0f, false});
+        }
+        for (size_t i = 0; i < std::min<size_t>(tg.extracted_mentions.size(), 6); ++i) {
+            leaves.push_back({tg.extracted_mentions[i], "TG MENTION", "", {}, colors::NeonPurple, 14.0f, false});
+        }
+    }
+
     const size_t count = leaves.size();
     for (size_t i = 0; i < count; ++i) {
         const float angle = (2.0f * 3.1415926f * static_cast<float>(i)) / static_cast<float>(std::max<size_t>(1, count));
@@ -822,6 +864,7 @@ void AppGui::RenderTaskStrip() {
             else if (t->kind == TargetKind::Email) active_tab_ = NavTab::EmailIntel;
             else if (t->kind == TargetKind::DomainOrIp) active_tab_ = NavTab::NetWhois;
             else if (t->kind == TargetKind::Image) active_tab_ = NavTab::PhotoIntel;
+            else if (t->kind == TargetKind::Telegram) active_tab_ = NavTab::TelegramRecon;
         }
         ImGui::PopStyleColor(2);
         if (is_run) {
@@ -853,8 +896,9 @@ void AppGui::RenderSidebar() {
         {NavTab::EmailIntel,    "04", "EMAIL & HASH"},
         {NavTab::NetWhois,      "05", "NET / WHOIS"},
         {NavTab::PhotoIntel,    "06", "PHOTO / CROP"},
-        {NavTab::LinkGraph,     "07", "LINK GRAPH"},
-        {NavTab::HistoryConfig, "08", "HISTORY & CFG"},
+        {NavTab::TelegramRecon, "07", "TG RECON"},
+        {NavTab::LinkGraph,     "08", "LINK GRAPH"},
+        {NavTab::HistoryConfig, "09", "HISTORY & CFG"},
     };
 
     for (const auto& item : items) {
@@ -914,6 +958,7 @@ void AppGui::RenderActiveWorkspace(float time_sec) {
         case NavTab::EmailIntel: RenderTabEmail(snap); break;
         case NavTab::NetWhois: RenderTabNetWhois(snap); break;
         case NavTab::PhotoIntel: RenderTabPhoto(snap, cur_running); break;
+        case NavTab::TelegramRecon: RenderTabTelegram(snap, cur_running); break;
         case NavTab::LinkGraph: RenderTabLinkGraph(snap, time_sec); break;
         case NavTab::HistoryConfig: RenderTabHistoryConfig(); break;
     }
@@ -1038,6 +1083,10 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
         RenderPivotLinks(s.image.reverse_links);
         ImGui::EndChild();
         ImGui::PopStyleColor();
+    }
+
+    if (s.has_telegram) {
+        RenderTabTelegram(s, scanning);
     }
 }
 
@@ -1261,6 +1310,11 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
         }
         if (ImGui::Button("Копировать ссылку", ImVec2(-1.0f, 0.0f))) {
             CopyToClipboard(h.profile_url, status_toast_, toast_timer_);
+        }
+        if (h.platform == "Telegram") {
+            if (ImGui::Button("Открыть TG Recon [07]", ImVec2(-1.0f, 0.0f))) {
+                active_tab_ = NavTab::TelegramRecon;
+            }
         }
     } else {
         ImGui::TextColored(colors::TextMuted, "Кликните по строке в таблице слева, чтобы просмотреть извлеченные метаданные профиля.");
@@ -1719,8 +1773,124 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
     ImGui::PopStyleColor();
 }
 
+void AppGui::RenderTabTelegram(const ScanSession& s, bool scanning) {
+    if (active_tab_ == NavTab::TelegramRecon) {
+        DrawSectionHeader("07", "TELEGRAM RECON (BIO, POSTS & EXTRACTED CONTACTS)", mono_font_);
+        static char tg_buf[160] = "@durov";
+        ImGui::SetNextItemWidth(300.0f * ui_scale_);
+        bool go = ImGui::InputTextWithHint("##TG_IN", "@username или https://t.me/...", tg_buf, sizeof(tg_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        if (ImGui::Button(scanning ? "Сканирование..." : "Scan Telegram") || go) {
+            std::snprintf(input_buf_, sizeof(input_buf_), "%s", tg_buf);
+            StartScan(TargetKind::Telegram, tg_buf);
+        }
+        ImGui::Spacing();
+    }
+
+    if (!s.has_telegram) {
+        ImGui::TextColored(colors::TextMuted, "Введите @username или t.me/... для извлечения профиля, постов, номеров телефонов и поисковых связок.");
+        return;
+    }
+
+    const auto& tg = s.telegram;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+    ImGui::BeginChild("##TG_CARD", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+
+    if (mono_big_font_) ImGui::PushFont(mono_big_font_);
+    ImGui::TextColored(colors::NeonGreen, "@%s", tg.username.c_str());
+    if (mono_big_font_) ImGui::PopFont();
+    ImGui::SameLine();
+    DrawStatusPill(tg.exists ? "PROFILE FOUND" : "NOT FOUND", tg.exists ? colors::NeonGreen : colors::NeonRed);
+    if (!tg.entity_type.empty()) {
+        ImGui::SameLine();
+        DrawStatusPill(tg.entity_type.c_str(), colors::NeonCyan);
+    }
+
+    ImGui::Separator();
+
+    if (ImGui::BeginTable("##TG_TBL", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Параметр", ImGuiTableColumnFlags_WidthFixed, 175.0f * ui_scale_);
+        ImGui::TableSetupColumn("Значение", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthFixed, 68.0f * ui_scale_);
+
+        KeyValueRow("Имя / Название", tg.display_name, status_toast_, toast_timer_, 601, &colors::NeonGreen);
+        KeyValueRow("Тип / Подписчики", tg.entity_type + (tg.extra_counter.empty() ? "" : (" | " + tg.extra_counter)), status_toast_, toast_timer_, 602, &colors::NeonCyan);
+        KeyValueRow("Bio / Описание", tg.bio, status_toast_, toast_timer_, 603);
+        KeyValueRow("Профиль URL", tg.profile_url, status_toast_, toast_timer_, 604);
+        ImGui::EndTable();
+    }
+
+    if (!tg.extracted_phones.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonGreen, "НАЙДЕННЫЕ НОМЕРА ТЕЛЕФОНОВ В ОПИСАНИИ / ПОСТАХ (%zu):", tg.extracted_phones.size());
+        for (size_t i = 0; i < tg.extracted_phones.size(); ++i) {
+            ImGui::PushID(static_cast<int>(8100 + i));
+            ImGui::BulletText("%s", tg.extracted_phones[i].c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Phone Intel ->")) {
+                std::snprintf(input_buf_, sizeof(input_buf_), "%s", tg.extracted_phones[i].c_str());
+                active_tab_ = NavTab::PhoneIntel;
+                StartScan(TargetKind::Phone, tg.extracted_phones[i]);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Copy")) {
+                CopyToClipboard(tg.extracted_phones[i], status_toast_, toast_timer_);
+            }
+            ImGui::PopID();
+        }
+    } else {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::TextMuted, "В открытом описании и постах Telegram номера телефонов не указаны — используйте поисковые дорки ниже.");
+    }
+
+    if (!tg.extracted_emails.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonCyan, "НАЙДЕННЫЕ E-MAIL (%zu):", tg.extracted_emails.size());
+        for (size_t i = 0; i < tg.extracted_emails.size(); ++i) {
+            ImGui::PushID(static_cast<int>(8200 + i));
+            ImGui::BulletText("%s", tg.extracted_emails[i].c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Email Intel ->")) {
+                std::snprintf(input_buf_, sizeof(input_buf_), "%s", tg.extracted_emails[i].c_str());
+                active_tab_ = NavTab::EmailIntel;
+                StartScan(TargetKind::Email, tg.extracted_emails[i]);
+            }
+            ImGui::PopID();
+        }
+    }
+
+    if (!tg.extracted_mentions.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonCyan, "СВЯЗАННЫЕ УПОМИНАНИЯ (%zu):", tg.extracted_mentions.size());
+        for (size_t i = 0; i < tg.extracted_mentions.size(); ++i) {
+            if (i > 0 && i % 4 != 0) ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(8300 + i));
+            if (ImGui::SmallButton(tg.extracted_mentions[i].c_str())) {
+                std::snprintf(input_buf_, sizeof(input_buf_), "%s", tg.extracted_mentions[i].c_str());
+                StartScan(TargetKind::Telegram, tg.extracted_mentions[i]);
+            }
+            ImGui::PopID();
+        }
+    }
+
+    if (!tg.recent_posts.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonCyan, "ПОСЛЕДНИЕ ПУБЛИКАЦИИ КАНАЛА (%zu):", tg.recent_posts.size());
+        ImGui::BeginChild("##TG_POSTS", ImVec2(0, 140.0f * ui_scale_), ImGuiChildFlags_Borders);
+        for (const auto& post : tg.recent_posts) {
+            ImGui::BulletText("%s", post.c_str());
+        }
+        ImGui::EndChild();
+    }
+
+    ImGui::Spacing();
+    RenderPivotLinks(tg.osint_links);
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
 void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
-    DrawSectionHeader("07", "INTERACTIVE OSINT LINK GRAPH", mono_font_);
+    DrawSectionHeader("08", "INTERACTIVE OSINT LINK GRAPH", mono_font_);
 
     if (s.id != graph_session_id_ || (graph_nodes_.empty() && !s.target.empty())) {
         RebuildLinkGraph(s);
@@ -1821,7 +1991,7 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
 }
 
 void AppGui::RenderTabHistoryConfig() {
-    DrawSectionHeader("08", "SCAN HISTORY, ENGINE SETTINGS & SOURCES", mono_font_);
+    DrawSectionHeader("09", "SCAN HISTORY, ENGINE SETTINGS & SOURCES", mono_font_);
 
     const float half_w = ImGui::GetContentRegionAvail().x * 0.48f;
     const float avail_h = ImGui::GetContentRegionAvail().y;

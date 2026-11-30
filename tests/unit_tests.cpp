@@ -5,6 +5,7 @@
 #include "modules/email_osint.hpp"
 #include "modules/image_osint.hpp"
 #include "modules/phone_osint.hpp"
+#include "modules/telegram_osint.hpp"
 #include "modules/username_osint.hpp"
 
 #include <cassert>
@@ -31,6 +32,7 @@ void TestCryptoAndUtils() {
     assert(utils::DetectTargetKind("https://github.com/torvalds") == TargetKind::DomainOrIp);
     assert(utils::DetectTargetKind("torvalds") == TargetKind::Username);
     assert(utils::DetectTargetKind("@durov") == TargetKind::Username);
+    assert(utils::DetectTargetKind("https://t.me/durov") == TargetKind::Telegram);
     assert(utils::DetectTargetKind("C:\\photos\\test.png") == TargetKind::Image);
     assert(utils::DetectTargetKind("\"C:\\photos\\test.webp\"") == TargetKind::Image);
 
@@ -195,6 +197,31 @@ void TestReportExporter() {
     std::cout << "[PASS] TestReportExporter\n";
 }
 
+void TestTelegramOsint() {
+    assert(telegram::NormalizeTelegramUsername("https://t.me/s/durov?q=1") == "durov");
+    assert(telegram::NormalizeTelegramUsername("@test_handle") == "test_handle");
+
+    const std::string prof_html =
+        "<html><head><meta property=\"og:image\" content=\"https://cdn.example/a.jpg\"></head><body>"
+        "<div class=\"tgme_page_title\">Test Channel</div>"
+        "<div class=\"tgme_page_extra\">1 200 subscribers</div>"
+        "<div class=\"tgme_page_description\">Контакт: +7 (916) 555-01-99 или @backup_mgr, почта info@example.org</div>"
+        "<a class=\"tgme_action_button_new\">Preview channel</a>"
+        "</body></html>";
+    const std::string chan_html =
+        "<div class=\"tgme_widget_message_text\">Заказы по номеру 8 (926) 555-01-44</div>";
+
+    auto tg = telegram::ParseTelegramHtml("test_chan", prof_html, chan_html);
+    assert(tg.exists);
+    assert(tg.entity_type == "Публичный канал");
+    assert(tg.extracted_phones.size() == 2);
+    assert(tg.extracted_emails.size() == 1 && tg.extracted_emails[0] == "info@example.org");
+    assert(tg.extracted_mentions.size() == 1 && tg.extracted_mentions[0] == "@backup_mgr");
+    assert(tg.recent_posts.size() == 1);
+    assert(!tg.osint_links.empty());
+    std::cout << "[PASS] TestTelegramOsint\n";
+}
+
 void TestConcurrentTasks() {
     AppSettings cfg;
     cfg.threads = 4;
@@ -255,6 +282,11 @@ void RunLiveSmokeTest() {
     assert(net_ip.is_ip);
     std::cout << "  - 8.8.8.8 GeoOK=" << net_ip.geo_ok << " Country=" << net_ip.country
               << " WHOIS=" << net_ip.whois_server << " RDAP=" << net_ip.rdap_handle << "\n";
+
+    std::cout << "[LIVE] Testing Telegram Deep Recon (durov)...\n";
+    auto tg = telegram::AnalyzeTelegramProfile("https://t.me/durov", settings, nullptr);
+    assert(tg.exists);
+    std::cout << "  - Telegram @" << tg.username << " (" << tg.entity_type << ") posts=" << tg.recent_posts.size() << "\n";
 }
 
 }
@@ -264,6 +296,7 @@ int main(int argc, char** argv) {
     TestPhoneOsint();
     TestUsernameEvaluation();
     TestImageAndCropMatcher();
+    TestTelegramOsint();
     TestReportExporter();
 
     if (argc > 1 && std::string(argv[1]) == "--live") {

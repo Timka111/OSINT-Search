@@ -185,6 +185,23 @@ std::string RenderJson(const ScanSession& session) {
         };
     }
 
+    if (session.has_telegram) {
+        const auto& tg = session.telegram;
+        root["telegram_intel"] = {
+            {"username", tg.username},
+            {"profile_url", tg.profile_url},
+            {"exists", tg.exists},
+            {"entity_type", tg.entity_type},
+            {"display_name", tg.display_name},
+            {"extra_counter", tg.extra_counter},
+            {"bio", tg.bio},
+            {"extracted_phones", tg.extracted_phones},
+            {"extracted_emails", tg.extracted_emails},
+            {"extracted_mentions", tg.extracted_mentions},
+            {"extracted_urls", tg.extracted_urls}
+        };
+    }
+
     return root.dump(2);
 }
 
@@ -281,6 +298,30 @@ std::string RenderMarkdown(const ScanSession& session) {
         }
         for (const auto& [lbl, url] : im.reverse_links) {
             os << "- [" << lbl << "](" << url << ")\n";
+        }
+    }
+
+    if (session.has_telegram) {
+        const auto& tg = session.telegram;
+        os << "\n## Telegram Recon\n\n";
+        os << "- **Handle:** `@" << tg.username << "` (" << tg.entity_type << ")\n";
+        os << "- **Title:** " << tg.display_name << "\n";
+        if (!tg.bio.empty()) os << "- **Bio:** " << tg.bio << "\n";
+        if (!tg.extracted_phones.empty()) {
+            os << "- **Phones in Bio/Posts:** ";
+            for (size_t i = 0; i < tg.extracted_phones.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << "`" << tg.extracted_phones[i] << "`";
+            }
+            os << "\n";
+        }
+        if (!tg.extracted_emails.empty()) {
+            os << "- **Emails in Bio/Posts:** ";
+            for (size_t i = 0; i < tg.extracted_emails.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << "`" << tg.extracted_emails[i] << "`";
+            }
+            os << "\n";
         }
     }
 
@@ -402,6 +443,28 @@ std::string RenderHtml(const ScanSession& session) {
         }
         os << "</table><p>";
         for (const auto& [label, url] : im.reverse_links) {
+            os << "<a href=\"" << HtmlEscape(url) << "\" target=\"_blank\">[" << HtmlEscape(label) << "]</a> &nbsp; ";
+        }
+        os << "</p></div>\n";
+    }
+
+    if (session.has_telegram) {
+        const auto& tg = session.telegram;
+        os << "<div class=\"card\"><h2>TELEGRAM DEEP RECON</h2><table>";
+        os << "<tr><th>Username</th><td>@" << HtmlEscape(tg.username) << "</td></tr>";
+        os << "<tr><th>Type</th><td>" << HtmlEscape(tg.entity_type) << "</td></tr>";
+        os << "<tr><th>Name</th><td>" << HtmlEscape(tg.display_name) << "</td></tr>";
+        os << "<tr><th>Bio</th><td>" << HtmlEscape(tg.bio) << "</td></tr>";
+        if (!tg.extracted_phones.empty()) {
+            os << "<tr><th>Extracted Phones</th><td>";
+            for (size_t i = 0; i < tg.extracted_phones.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << HtmlEscape(tg.extracted_phones[i]);
+            }
+            os << "</td></tr>";
+        }
+        os << "</table><p>";
+        for (const auto& [label, url] : tg.osint_links) {
             os << "<a href=\"" << HtmlEscape(url) << "\" target=\"_blank\">[" << HtmlEscape(label) << "]</a> &nbsp; ";
         }
         os << "</p></div>\n";

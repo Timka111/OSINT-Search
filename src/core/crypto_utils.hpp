@@ -31,6 +31,9 @@ std::string SanitizeSingleLine(std::string_view text, size_t max_len = 220);
 TargetKind DetectTargetKind(std::string_view input);
 std::string TargetKindLabel(TargetKind kind);
 std::string MatchStatusLabel(MatchStatus status);
+std::string SearchCountryLabel(SearchCountry country);
+std::string SearchCountryGoogleGl(SearchCountry country);
+std::string SearchCountryYandexDomain(SearchCountry country);
 
 bool OpenUrlInBrowser(std::string_view url);
 

@@ -13,7 +13,27 @@ enum class TargetKind {
     Username,
     Email,
     DomainOrIp,
-    Image
+    Image,
+    Telegram
+};
+
+enum class SearchCountry {
+    Auto = 0,
+    Russia,
+    Belarus,
+    Ukraine,
+    Kazakhstan,
+    Uzbekistan,
+    Azerbaijan,
+    Armenia,
+    Georgia,
+    Kyrgyzstan,
+    Moldova,
+    Poland,
+    Germany,
+    Turkey,
+    UK,
+    USA
 };
 
 enum class MatchStatus {
@@ -198,6 +218,26 @@ struct ImageIntel {
     std::vector<FragmentMatch> local_matches;
 };
 
+struct TelegramIntel {
+    std::string username;
+    std::string profile_url;
+    std::string preview_url;
+    bool exists = false;
+    std::string entity_type;
+    std::string display_name;
+    std::string extra_counter;
+    std::string bio;
+    std::string avatar_url;
+    std::string action_label;
+
+    std::vector<std::string> extracted_phones;
+    std::vector<std::string> extracted_emails;
+    std::vector<std::string> extracted_mentions;
+    std::vector<std::string> extracted_urls;
+    std::vector<std::string> recent_posts;
+    std::vector<std::pair<std::string, std::string>> osint_links;
+};
+
 struct LogEntry {
     std::string timestamp;
     LogLevel level = LogLevel::Info;
@@ -225,9 +265,13 @@ struct ScanSession {
 
     bool has_image = false;
     ImageIntel image;
+
+    bool has_telegram = false;
+    TelegramIntel telegram;
 };
 
 struct AppSettings {
+    SearchCountry country = SearchCountry::Auto;
     int threads = 12;
     int timeout_ms = 6500;
     bool enable_matrix_bg = true;

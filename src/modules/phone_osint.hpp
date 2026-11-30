@@ -6,6 +6,6 @@
 
 namespace osint::phone {
 
-PhoneIntel AnalyzePhoneNumber(std::string_view raw_input);
+PhoneIntel AnalyzePhoneNumber(std::string_view raw_input, SearchCountry region_hint = SearchCountry::Auto);
 
 }

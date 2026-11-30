@@ -317,6 +317,11 @@ TargetKind DetectTargetKind(std::string_view input) {
         }
     }
 
+    if (lower.rfind("https://t.me/", 0) == 0 || lower.rfind("http://t.me/", 0) == 0 ||
+        lower.rfind("t.me/", 0) == 0 || lower.rfind("https://telegram.me/", 0) == 0 ||
+        lower.rfind("telegram.me/", 0) == 0) {
+        return TargetKind::Telegram;
+    }
     if (lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0) {
         return TargetKind::DomainOrIp;
     }
@@ -351,6 +356,7 @@ std::string TargetKindLabel(TargetKind kind) {
         case TargetKind::Email: return "EMAIL";
         case TargetKind::DomainOrIp: return "DOMAIN/IP";
         case TargetKind::Image: return "PHOTO/IMG";
+        case TargetKind::Telegram: return "TELEGRAM";
     }
     return "UNKNOWN";
 }
@@ -364,6 +370,60 @@ std::string MatchStatusLabel(MatchStatus status) {
         case MatchStatus::Error: return "ERROR";
     }
     return "UNKNOWN";
+}
+
+std::string SearchCountryLabel(SearchCountry country) {
+    switch (country) {
+        case SearchCountry::Auto: return "Авто (по коду)";
+        case SearchCountry::Russia: return "Россия (+7)";
+        case SearchCountry::Belarus: return "Беларусь (+375)";
+        case SearchCountry::Ukraine: return "Украина (+380)";
+        case SearchCountry::Kazakhstan: return "Казахстан (+7 7XX)";
+        case SearchCountry::Uzbekistan: return "Узбекистан (+998)";
+        case SearchCountry::Azerbaijan: return "Азербайджан (+994)";
+        case SearchCountry::Armenia: return "Армения (+374)";
+        case SearchCountry::Georgia: return "Грузия (+995)";
+        case SearchCountry::Kyrgyzstan: return "Кыргызстан (+996)";
+        case SearchCountry::Moldova: return "Молдова (+373)";
+        case SearchCountry::Poland: return "Польша (+48)";
+        case SearchCountry::Germany: return "Германия (+49)";
+        case SearchCountry::Turkey: return "Турция (+90)";
+        case SearchCountry::UK: return "Великобритания (+44)";
+        case SearchCountry::USA: return "США / Канада (+1)";
+    }
+    return "Авто (по коду)";
+}
+
+std::string SearchCountryGoogleGl(SearchCountry country) {
+    switch (country) {
+        case SearchCountry::Auto: return {};
+        case SearchCountry::Russia: return "ru";
+        case SearchCountry::Belarus: return "by";
+        case SearchCountry::Ukraine: return "ua";
+        case SearchCountry::Kazakhstan: return "kz";
+        case SearchCountry::Uzbekistan: return "uz";
+        case SearchCountry::Azerbaijan: return "az";
+        case SearchCountry::Armenia: return "am";
+        case SearchCountry::Georgia: return "ge";
+        case SearchCountry::Kyrgyzstan: return "kg";
+        case SearchCountry::Moldova: return "md";
+        case SearchCountry::Poland: return "pl";
+        case SearchCountry::Germany: return "de";
+        case SearchCountry::Turkey: return "tr";
+        case SearchCountry::UK: return "uk";
+        case SearchCountry::USA: return "us";
+    }
+    return {};
+}
+
+std::string SearchCountryYandexDomain(SearchCountry country) {
+    switch (country) {
+        case SearchCountry::Belarus: return "yandex.by";
+        case SearchCountry::Kazakhstan: return "yandex.kz";
+        case SearchCountry::Uzbekistan: return "yandex.uz";
+        case SearchCountry::Turkey: return "yandex.com.tr";
+        default: return "yandex.ru";
+    }
 }
 
 bool OpenUrlInBrowser(std::string_view url) {
