@@ -151,6 +151,7 @@ private:
     image::LoadedImage loaded_image_;
     ID3D11ShaderResourceView* image_srv_ = nullptr;
     image::CropRectNorm crop_rect_{0.0f, 0.0f, 1.0f, 1.0f};
+    std::vector<FaceCandidate> detected_faces_;
     bool dragging_crop_ = false;
     ImVec2 drag_start_norm_{0.0f, 0.0f};
     std::string image_load_error_;

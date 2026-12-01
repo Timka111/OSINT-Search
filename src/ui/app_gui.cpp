@@ -276,6 +276,7 @@ bool AppGui::ApplyLoadedImage(image::LoadedImage img) {
         std::snprintf(image_path_buf_, sizeof(image_path_buf_), "%s", loaded_image_.file_path.c_str());
     }
     crop_rect_ = {0.0f, 0.0f, 1.0f, 1.0f};
+    detected_faces_ = image::DetectFaceCandidates(loaded_image_);
     shadow_pts_count_ = 0;
     image_load_error_.clear();
 
@@ -2065,7 +2066,45 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
         }
     }
     ImGui::SameLine();
+    if (ImGui::Button("Копировать кроп")) {
+        std::string clip_err;
+        if (image::CopyCropToClipboard(hwnd_, loaded_image_, crop_rect_, &clip_err)) {
+            status_toast_ = "Фрагмент скопирован в буфер (Ctrl+V в поиске лиц)";
+            toast_timer_ = 2.6f;
+        } else {
+            image_load_error_ = clip_err;
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Найти лица")) {
+        if (!loaded_image_.rgba.empty()) {
+            detected_faces_ = image::DetectFaceCandidates(loaded_image_);
+            if (!detected_faces_.empty()) {
+                crop_rect_ = {detected_faces_[0].x0, detected_faces_[0].y0, detected_faces_[0].x1, detected_faces_[0].y1};
+                status_toast_ = "Найдено кандидатов лиц: " + std::to_string(detected_faces_.size());
+            } else {
+                status_toast_ = "Лица автоматически не выделены — выберите область ЛКМ";
+            }
+            toast_timer_ = 2.6f;
+        }
+    }
+    ImGui::SameLine();
     ImGui::Checkbox("Обратный поиск (Yandex/Google/Bing/TinEye)", &reverse_upload_enabled_);
+
+    if (!loaded_image_.rgba.empty() && !detected_faces_.empty()) {
+        ImGui::TextColored(colors::NeonCyan, "Лица (%zu):", detected_faces_.size());
+        for (size_t i = 0; i < detected_faces_.size(); ++i) {
+            ImGui::SameLine();
+            const auto& fc = detected_faces_[i];
+            char btn_lbl[48];
+            std::snprintf(btn_lbl, sizeof(btn_lbl), "Лицо #%zu (%d%%)##FC_%zu", i + 1, static_cast<int>(std::lround(fc.confidence * 100.0f)), i);
+            if (ImGui::SmallButton(btn_lbl)) {
+                crop_rect_ = {fc.x0, fc.y0, fc.x1, fc.y1};
+                status_toast_ = "Выделено лицо #" + std::to_string(i + 1);
+                toast_timer_ = 1.8f;
+            }
+        }
+    }
 
     if (!ImGui::GetIO().WantTextInput && ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V, false)) {
         image::LoadedImage clip_img;
@@ -2163,6 +2202,17 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
             }
         }
 
+        for (size_t i = 0; i < detected_faces_.size(); ++i) {
+            const auto& fc = detected_faces_[i];
+            const ImVec2 f0(img_p0.x + fc.x0 * draw_w, img_p0.y + fc.y0 * draw_h);
+            const ImVec2 f1(img_p0.x + fc.x1 * draw_w, img_p0.y + fc.y1 * draw_h);
+            dl->AddRect(f0, f1, IM_COL32(0, 212, 255, 220), 0.0f, 0, 1.5f);
+            char ftag[24];
+            std::snprintf(ftag, sizeof(ftag), "F%zu %d%%", i + 1, static_cast<int>(std::lround(fc.confidence * 100.0f)));
+            dl->AddRectFilled(f0, ImVec2(f0.x + 52.0f, f0.y + 16.0f), IM_COL32(8, 22, 34, 210));
+            dl->AddText(ImVec2(f0.x + 3.0f, f0.y + 1.0f), IM_COL32(0, 229, 255, 255), ftag);
+        }
+
         const bool has_crop = (crop_rect_.x0 > 0.01f || crop_rect_.y0 > 0.01f || crop_rect_.x1 < 0.99f || crop_rect_.y1 < 0.99f);
         if (has_crop) {
             const ImVec2 r0(img_p0.x + crop_rect_.x0 * draw_w, img_p0.y + crop_rect_.y0 * draw_h);
@@ -2236,13 +2286,24 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
             }
         }
 
+        if (!im.face_candidates.empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(colors::NeonCyan, "ОБНАРУЖЕНО КАНДИДАТОВ ЛИЦ: %zu", im.face_candidates.size());
+        }
+
         ImGui::Spacing();
         RenderPivotLinks(im.reverse_links);
         if (im.reverse_links.size() >= 2) {
-            if (ImGui::Button("Открыть все поисковики сразу")) {
+            if (ImGui::Button("Открыть URL-поисковики сразу")) {
                 for (const auto& [lbl, url] : im.reverse_links) {
-                    (void)lbl;
-                    utils::OpenUrlInBrowser(url);
+                    if (url.find("?url=") != std::string::npos ||
+                        url.find("&url=") != std::string::npos ||
+                        url.find("imgurl:") != std::string::npos ||
+                        url.find("maps.google") != std::string::npos ||
+                        url.find("yandex.ru/maps") != std::string::npos) {
+                        (void)lbl;
+                        utils::OpenUrlInBrowser(url);
+                    }
                 }
             }
         }
@@ -2261,6 +2322,37 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
                     utils::OpenUrlInBrowser(m.file_path);
                 }
                 ImGui::PopID();
+            }
+        }
+    }
+
+    if (!loaded_image_.rgba.empty()) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonCyan, "БАЗЫ ЛИЦ И СОЦСЕТИ (автокопирование кропа -> Ctrl+V):");
+        struct FacePortalItem {
+            const char* label;
+            const char* url;
+        };
+        static const FacePortalItem kFacePortals[] = {
+            {"Search4Faces (VK/OK/TT)", "https://search4faces.com/"},
+            {"FaceCheck.ID", "https://facecheck.id/"},
+            {"PimEyes", "https://pimeyes.com/en"},
+            {"Yandex Images", "https://yandex.ru/images/"},
+            {"Google Lens", "https://lens.google.com/"}
+        };
+        for (size_t i = 0; i < sizeof(kFacePortals) / sizeof(kFacePortals[0]); ++i) {
+            if (i > 0 && i < 4) ImGui::SameLine();
+            if (ImGui::Button(kFacePortals[i].label)) {
+                std::string clip_err;
+                if (image::CopyCropToClipboard(hwnd_, loaded_image_, crop_rect_, &clip_err)) {
+                    status_toast_ = "Кроп в буфере обмена — нажмите Ctrl+V на странице";
+                    toast_timer_ = 3.2f;
+                } else {
+                    image_load_error_ = clip_err;
+                }
+                utils::OpenUrlInBrowser(kFacePortals[i].url);
             }
         }
     }

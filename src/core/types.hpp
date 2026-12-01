@@ -237,6 +237,14 @@ struct FragmentMatch {
     double similarity_pct = 0.0;
 };
 
+struct FaceCandidate {
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    float confidence = 0.0f;
+};
+
 struct ImageIntel {
     std::string file_path;
     std::string file_name;
@@ -270,6 +278,7 @@ struct ImageIntel {
 
     std::string uploaded_url;
     std::string upload_error;
+    std::vector<FaceCandidate> face_candidates;
     std::vector<std::pair<std::string, std::string>> reverse_links;
     std::vector<FragmentMatch> local_matches;
 };

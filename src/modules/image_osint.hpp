@@ -41,6 +41,19 @@ std::vector<uint8_t> EncodeRgbaRegionToPng(
     int* out_w = nullptr,
     int* out_h = nullptr);
 
+std::vector<uint8_t> EncodeRgbaRegionForUploadJpeg(
+    const LoadedImage& img,
+    const CropRectNorm& crop,
+    int max_dim = 1280);
+
+std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img);
+
+bool CopyCropToClipboard(
+    HWND owner,
+    const LoadedImage& img,
+    const CropRectNorm& crop,
+    std::string* err_out = nullptr);
+
 std::string ComputeDHashRgba(
     const uint8_t* rgba,
     int full_w,

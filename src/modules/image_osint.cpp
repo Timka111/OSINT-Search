@@ -20,6 +20,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <vector>
 
 namespace osint::image {
 
@@ -446,7 +448,13 @@ double MatchTemplateZncc(
     return best_score;
 }
 
-std::string UploadTempImageForReverseSearch(const std::vector<uint8_t>& png_bytes, const AppSettings& settings, const std::atomic<bool>* cancel_flag, std::string& err_out) {
+std::string UploadTempImageForReverseSearch(
+    const std::vector<uint8_t>& image_bytes,
+    std::string_view filename,
+    std::string_view mime_type,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag,
+    std::string& err_out) {
     HttpRequestOptions opts;
     opts.timeout_ms = std::max(settings.timeout_ms, 10000);
     opts.user_agent = settings.user_agent;
@@ -456,9 +464,9 @@ std::string UploadTempImageForReverseSearch(const std::vector<uint8_t>& png_byte
         "https://uguu.se/upload",
         {},
         "files[]",
-        "osint_fragment.png",
-        "image/png",
-        png_bytes,
+        filename,
+        mime_type,
+        image_bytes,
         opts);
     if (u1.ok && u1.status_code == 200) {
         auto j = nlohmann::json::parse(u1.body, nullptr, false);
@@ -475,9 +483,9 @@ std::string UploadTempImageForReverseSearch(const std::vector<uint8_t>& png_byte
         "https://tmpfiles.org/api/v1/upload",
         {},
         "file",
-        "osint_fragment.png",
-        "image/png",
-        png_bytes,
+        filename,
+        mime_type,
+        image_bytes,
         opts);
     if (u2.ok && u2.status_code == 200) {
         auto j = nlohmann::json::parse(u2.body, nullptr, false);
@@ -652,6 +660,93 @@ void BuildPreviewRgba(const LoadedImage& img, int max_dim, int& out_w, int& out_
     }
 }
 
+std::unique_ptr<Gdiplus::Bitmap> BuildCropBitmapScaled(
+    const LoadedImage& img,
+    int rx,
+    int ry,
+    int rw,
+    int rh,
+    int out_w,
+    int out_h,
+    bool with_alpha) {
+    if (rw <= 0 || rh <= 0 || out_w <= 0 || out_h <= 0 || img.rgba.empty()) return nullptr;
+    const Gdiplus::PixelFormat fmt = with_alpha ? PixelFormat32bppARGB : PixelFormat24bppRGB;
+    const int bpp = with_alpha ? 4 : 3;
+
+    auto bmp = std::make_unique<Gdiplus::Bitmap>(out_w, out_h, fmt);
+    Gdiplus::Rect rect(0, 0, out_w, out_h);
+    Gdiplus::BitmapData bd{};
+    if (bmp->LockBits(&rect, Gdiplus::ImageLockModeWrite, fmt, &bd) != Gdiplus::Ok) {
+        return nullptr;
+    }
+
+    const bool same_size = (out_w == rw && out_h == rh);
+    for (int y = 0; y < out_h; ++y) {
+        uint8_t* dst = static_cast<uint8_t*>(bd.Scan0) + static_cast<std::ptrdiff_t>(y) * bd.Stride;
+        if (same_size) {
+            const uint8_t* src = img.rgba.data() + static_cast<size_t>((ry + y) * img.width + rx) * 4;
+            for (int x = 0; x < out_w; ++x) {
+                dst[x * bpp + 0] = src[x * 4 + 2];
+                dst[x * bpp + 1] = src[x * 4 + 1];
+                dst[x * bpp + 2] = src[x * 4 + 0];
+                if (with_alpha) dst[x * 4 + 3] = src[x * 4 + 3];
+            }
+        } else {
+            const float fy = (static_cast<float>(y) + 0.5f) * static_cast<float>(rh) / static_cast<float>(out_h) - 0.5f;
+            const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, rh - 1);
+            const int y1 = std::min(y0 + 1, rh - 1);
+            const float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+            for (int x = 0; x < out_w; ++x) {
+                const float fx = (static_cast<float>(x) + 0.5f) * static_cast<float>(rw) / static_cast<float>(out_w) - 0.5f;
+                const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, rw - 1);
+                const int x1 = std::min(x0 + 1, rw - 1);
+                const float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+
+                const uint8_t* p00 = img.rgba.data() + static_cast<size_t>((ry + y0) * img.width + (rx + x0)) * 4;
+                const uint8_t* p10 = img.rgba.data() + static_cast<size_t>((ry + y0) * img.width + (rx + x1)) * 4;
+                const uint8_t* p01 = img.rgba.data() + static_cast<size_t>((ry + y1) * img.width + (rx + x0)) * 4;
+                const uint8_t* p11 = img.rgba.data() + static_cast<size_t>((ry + y1) * img.width + (rx + x1)) * 4;
+
+                auto interp = [&](int ch) -> uint8_t {
+                    float top = static_cast<float>(p00[ch]) * (1.0f - wx) + static_cast<float>(p10[ch]) * wx;
+                    float bot = static_cast<float>(p01[ch]) * (1.0f - wx) + static_cast<float>(p11[ch]) * wx;
+                    return static_cast<uint8_t>(std::clamp(std::lround(top * (1.0f - wy) + bot * wy), 0L, 255L));
+                };
+
+                dst[x * bpp + 0] = interp(2);
+                dst[x * bpp + 1] = interp(1);
+                dst[x * bpp + 2] = interp(0);
+                if (with_alpha) dst[x * 4 + 3] = interp(3);
+            }
+        }
+    }
+    bmp->UnlockBits(&bd);
+    return bmp;
+}
+
+std::vector<uint8_t> EncodeBitmapToMemory(Gdiplus::Bitmap& bmp, const wchar_t* mime_type) {
+    CLSID clsid{};
+    if (!GetEncoderClsid(mime_type, &clsid)) return {};
+
+    IStream* stream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) return {};
+
+    std::vector<uint8_t> bytes;
+    if (bmp.Save(stream, &clsid, nullptr) == Gdiplus::Ok) {
+        HGLOBAL hg = nullptr;
+        if (SUCCEEDED(GetHGlobalFromStream(stream, &hg)) && hg) {
+            SIZE_T sz = GlobalSize(hg);
+            void* ptr = GlobalLock(hg);
+            if (ptr && sz > 0) {
+                bytes.assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+                GlobalUnlock(hg);
+            }
+        }
+    }
+    stream->Release();
+    return bytes;
+}
+
 std::vector<uint8_t> EncodeRgbaRegionToPng(
     const LoadedImage& img,
     const CropRectNorm& crop,
@@ -669,45 +764,306 @@ std::vector<uint8_t> EncodeRgbaRegionToPng(
     if (out_w) *out_w = rw;
     if (out_h) *out_h = rh;
 
-    Gdiplus::Bitmap out_bmp(rw, rh, PixelFormat32bppARGB);
-    Gdiplus::Rect rect(0, 0, rw, rh);
-    Gdiplus::BitmapData bd{};
-    if (out_bmp.LockBits(&rect, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
-        return {};
+    auto bmp = BuildCropBitmapScaled(img, rx, ry, rw, rh, rw, rh, true);
+    if (!bmp) return {};
+    return EncodeBitmapToMemory(*bmp, L"image/png");
+}
+
+std::vector<uint8_t> EncodeRgbaRegionForUploadJpeg(
+    const LoadedImage& img,
+    const CropRectNorm& crop,
+    int max_dim) {
+    EnsureGdiPlus();
+    if (img.width <= 0 || img.height <= 0 || img.rgba.empty()) return {};
+
+    int rx = 0, ry = 0, rw = 0, rh = 0;
+    ComputeCropPixels(img, crop, rx, ry, rw, rh);
+    if (rw <= 0 || rh <= 0) return {};
+
+    int out_w = rw;
+    int out_h = rh;
+    if (max_dim > 0 && std::max(rw, rh) > max_dim) {
+        const float scale = static_cast<float>(max_dim) / static_cast<float>(std::max(rw, rh));
+        out_w = std::max(1, static_cast<int>(std::lround(rw * scale)));
+        out_h = std::max(1, static_cast<int>(std::lround(rh * scale)));
     }
 
-    for (int y = 0; y < rh; ++y) {
-        const uint8_t* src = img.rgba.data() + static_cast<size_t>((ry + y) * img.width + rx) * 4;
-        uint8_t* dst = static_cast<uint8_t*>(bd.Scan0) + static_cast<std::ptrdiff_t>(y) * bd.Stride;
-        for (int x = 0; x < rw; ++x) {
-            dst[x * 4 + 0] = src[x * 4 + 2];
-            dst[x * 4 + 1] = src[x * 4 + 1];
-            dst[x * 4 + 2] = src[x * 4 + 0];
-            dst[x * 4 + 3] = src[x * 4 + 3];
+    auto bmp = BuildCropBitmapScaled(img, rx, ry, rw, rh, out_w, out_h, false);
+    if (!bmp) return {};
+    return EncodeBitmapToMemory(*bmp, L"image/jpeg");
+}
+
+std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
+    std::vector<FaceCandidate> out;
+    if (img.width < 24 || img.height < 24) return out;
+    const size_t expected = static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4;
+    if (img.rgba.size() < expected) return out;
+
+    const int max_side = 200;
+    const float scale = std::min(1.0f, static_cast<float>(max_side) / static_cast<float>(std::max(img.width, img.height)));
+    const int gw = std::max(24, static_cast<int>(std::lround(img.width * scale)));
+    const int gh = std::max(24, static_cast<int>(std::lround(img.height * scale)));
+    const size_t total = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+
+    std::vector<uint8_t> raw_skin(total, 0);
+    std::vector<float> luma(total, 0.0f);
+
+    for (int gy = 0; gy < gh; ++gy) {
+        const int sy = std::clamp((gy * img.height + img.height / (2 * gh)) / gh, 0, img.height - 1);
+        for (int gx = 0; gx < gw; ++gx) {
+            const int sx = std::clamp((gx * img.width + img.width / (2 * gw)) / gw, 0, img.width - 1);
+            const size_t pi = static_cast<size_t>(sy * img.width + sx) * 4;
+            const float r = static_cast<float>(img.rgba[pi + 0]);
+            const float g = static_cast<float>(img.rgba[pi + 1]);
+            const float b = static_cast<float>(img.rgba[pi + 2]);
+            const size_t gi = static_cast<size_t>(gy * gw + gx);
+
+            luma[gi] = 0.299f * r + 0.587f * g + 0.114f * b;
+            const float cb = 128.0f - 0.168736f * r - 0.331264f * g + 0.5f * b;
+            const float cr = 128.0f + 0.5f * r - 0.418688f * g - 0.081312f * b;
+            const float mx = std::max(r, std::max(g, b));
+            const float mn = std::min(r, std::min(g, b));
+
+            const bool rgb_ok = (r > 85.0f && g > 35.0f && b > 18.0f &&
+                                 (mx - mn) > 12.0f && std::abs(r - g) > 10.0f &&
+                                 r > g && r > b);
+            const bool ycc_ok = (cb >= 76.0f && cb <= 129.0f &&
+                                 cr >= 132.0f && cr <= 178.0f &&
+                                 r > g && r > 70.0f && g > 30.0f);
+            raw_skin[gi] = (rgb_ok || ycc_ok) ? 1 : 0;
         }
     }
-    out_bmp.UnlockBits(&bd);
 
-    CLSID png_clsid{};
-    if (!GetEncoderClsid(L"image/png", &png_clsid)) return {};
+    std::vector<uint8_t> skin(total, 0);
+    for (int gy = 0; gy < gh; ++gy) {
+        for (int gx = 0; gx < gw; ++gx) {
+            const size_t gi = static_cast<size_t>(gy * gw + gx);
+            if (!raw_skin[gi]) continue;
+            int neigh = 0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int ny = gy + dy;
+                if (ny < 0 || ny >= gh) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int nx = gx + dx;
+                    if ((dx == 0 && dy == 0) || nx < 0 || nx >= gw) continue;
+                    if (raw_skin[static_cast<size_t>(ny * gw + nx)]) ++neigh;
+                }
+            }
+            if (neigh >= 2) skin[gi] = 1;
+        }
+    }
 
-    IStream* stream = nullptr;
-    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) return {};
+    std::vector<uint8_t> visited(total, 0);
+    std::vector<int> q;
+    const int min_bw = std::max(6, gw / 28);
+    const int min_bh = std::max(7, gh / 24);
+    const int min_area = std::max(28, static_cast<int>(total / 900));
 
-    std::vector<uint8_t> bytes;
-    if (out_bmp.Save(stream, &png_clsid, nullptr) == Gdiplus::Ok) {
-        HGLOBAL hg = nullptr;
-        if (SUCCEEDED(GetHGlobalFromStream(stream, &hg)) && hg) {
-            SIZE_T sz = GlobalSize(hg);
-            void* ptr = GlobalLock(hg);
-            if (ptr && sz > 0) {
-                bytes.assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
-                GlobalUnlock(hg);
+    std::vector<FaceCandidate> raw_candidates;
+    for (int sy = 0; sy < gh; ++sy) {
+        for (int sx = 0; sx < gw; ++sx) {
+            const int start = sy * gw + sx;
+            if (!skin[static_cast<size_t>(start)] || visited[static_cast<size_t>(start)]) continue;
+
+            q.clear();
+            q.push_back(start);
+            visited[static_cast<size_t>(start)] = 1;
+
+            int area = 0;
+            int min_x = sx, max_x = sx, min_y = sy, max_y = sy;
+            for (size_t head = 0; head < q.size(); ++head) {
+                const int cur = q[head];
+                const int cx = cur % gw;
+                const int cy = cur / gw;
+                ++area;
+                min_x = std::min(min_x, cx);
+                max_x = std::max(max_x, cx);
+                min_y = std::min(min_y, cy);
+                max_y = std::max(max_y, cy);
+
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int ny = cy + dy;
+                    if (ny < 0 || ny >= gh) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int nx = cx + dx;
+                        if ((dx == 0 && dy == 0) || nx < 0 || nx >= gw) continue;
+                        const int nxt = ny * gw + nx;
+                        if (skin[static_cast<size_t>(nxt)] && !visited[static_cast<size_t>(nxt)]) {
+                            visited[static_cast<size_t>(nxt)] = 1;
+                            q.push_back(nxt);
+                        }
+                    }
+                }
+            }
+
+            if (area < min_area) continue;
+            const int bw = max_x - min_x + 1;
+            const int bh = max_y - min_y + 1;
+            if (bw < min_bw || bh < min_bh) continue;
+
+            const float raw_fill = static_cast<float>(area) / static_cast<float>(bw * bh);
+            if (raw_fill < 0.28f) continue;
+
+            int head_bh = bh;
+            if (static_cast<float>(bh) / static_cast<float>(bw) > 1.75f) {
+                head_bh = std::max(bw, static_cast<int>(std::lround(static_cast<float>(bw) * 1.42f)));
+            }
+            const int head_max_y = std::min(max_y, min_y + head_bh - 1);
+            const float aspect = static_cast<float>(head_bh) / static_cast<float>(bw);
+            if (aspect < 0.62f || aspect > 2.30f) continue;
+
+            const int box_area = bw * head_bh;
+            int detail_hits = 0;
+            const int detail_y_end = std::min(gh - 2, min_y + (head_bh * 4) / 5);
+            for (int y = min_y; y <= detail_y_end; ++y) {
+                for (int x = min_x; x < std::min(gw - 1, max_x); ++x) {
+                    const size_t gi = static_cast<size_t>(y * gw + x);
+                    const float gx_diff = std::abs(luma[gi] - luma[gi + 1]);
+                    const float gy_diff = std::abs(luma[gi] - luma[gi + static_cast<size_t>(gw)]);
+                    if (gx_diff + gy_diff > 18.0f) ++detail_hits;
+                }
+            }
+            const float detail_ratio = static_cast<float>(detail_hits) / static_cast<float>(std::max(1, box_area));
+            const float area_frac = static_cast<float>(box_area) / static_cast<float>(total);
+            if (area_frac > 0.70f && detail_ratio < 0.015f) continue;
+
+            const float aspect_score = 1.0f - std::min(1.0f, std::abs(aspect - 1.25f) / 1.10f);
+            const float density_score = 1.0f - std::min(1.0f, std::abs(raw_fill - 0.65f) / 0.55f);
+            const float scale_score = std::min(1.0f, std::sqrt(area_frac) * 2.5f);
+            const float detail_score = std::min(1.0f, detail_ratio * 8.0f);
+            const float conf = std::clamp(
+                0.32f * aspect_score + 0.28f * density_score + 0.22f * scale_score + 0.18f * detail_score,
+                0.35f,
+                0.96f);
+
+            const float pad_x = static_cast<float>(bw) * 0.16f;
+            const float pad_top = static_cast<float>(head_bh) * 0.18f;
+            const float pad_bot = static_cast<float>(head_bh) * 0.12f;
+
+            FaceCandidate cand;
+            cand.x0 = std::clamp((static_cast<float>(min_x) - pad_x) / static_cast<float>(gw), 0.0f, 1.0f);
+            cand.y0 = std::clamp((static_cast<float>(min_y) - pad_top) / static_cast<float>(gh), 0.0f, 1.0f);
+            cand.x1 = std::clamp((static_cast<float>(max_x + 1) + pad_x) / static_cast<float>(gw), 0.0f, 1.0f);
+            cand.y1 = std::clamp((static_cast<float>(head_max_y + 1) + pad_bot) / static_cast<float>(gh), 0.0f, 1.0f);
+            cand.confidence = conf;
+            if (cand.x1 - cand.x0 > 0.02f && cand.y1 - cand.y0 > 0.02f) {
+                raw_candidates.push_back(cand);
             }
         }
     }
-    stream->Release();
-    return bytes;
+
+    std::sort(raw_candidates.begin(), raw_candidates.end(), [](const FaceCandidate& a, const FaceCandidate& b) {
+        return a.confidence > b.confidence;
+    });
+
+    auto calc_iou = [](const FaceCandidate& a, const FaceCandidate& b) -> float {
+        const float ix0 = std::max(a.x0, b.x0);
+        const float iy0 = std::max(a.y0, b.y0);
+        const float ix1 = std::min(a.x1, b.x1);
+        const float iy1 = std::min(a.y1, b.y1);
+        if (ix1 <= ix0 || iy1 <= iy0) return 0.0f;
+        const float inter = (ix1 - ix0) * (iy1 - iy0);
+        const float ua = (a.x1 - a.x0) * (a.y1 - a.y0);
+        const float ub = (b.x1 - b.x0) * (b.y1 - b.y0);
+        const float denom = ua + ub - inter;
+        return denom > 1e-6f ? (inter / denom) : 0.0f;
+    };
+
+    for (const auto& c : raw_candidates) {
+        bool suppressed = false;
+        for (const auto& kept : out) {
+            if (calc_iou(c, kept) > 0.42f) {
+                suppressed = true;
+                break;
+            }
+        }
+        if (!suppressed) {
+            out.push_back(c);
+            if (out.size() >= 6) break;
+        }
+    }
+    return out;
+}
+
+bool CopyCropToClipboard(
+    HWND owner,
+    const LoadedImage& img,
+    const CropRectNorm& crop,
+    std::string* err_out) {
+    if (img.width <= 0 || img.height <= 0 || img.rgba.empty()) {
+        if (err_out) *err_out = "Изображение не загружено";
+        return false;
+    }
+
+    int rx = 0, ry = 0, rw = 0, rh = 0;
+    ComputeCropPixels(img, crop, rx, ry, rw, rh);
+    if (rw <= 0 || rh <= 0) {
+        if (err_out) *err_out = "Пустая область выделения";
+        return false;
+    }
+
+    const size_t pixel_bytes = static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4;
+    const size_t total_bytes = sizeof(BITMAPINFOHEADER) + pixel_bytes;
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
+    if (!hmem) {
+        if (err_out) *err_out = "Не удалось выделить память для буфера обмена";
+        return false;
+    }
+
+    void* ptr = GlobalLock(hmem);
+    if (!ptr) {
+        GlobalFree(hmem);
+        if (err_out) *err_out = "Ошибка блокировки памяти буфера обмена";
+        return false;
+    }
+
+    std::memset(ptr, 0, sizeof(BITMAPINFOHEADER));
+    auto* bih = static_cast<BITMAPINFOHEADER*>(ptr);
+    bih->biSize = sizeof(BITMAPINFOHEADER);
+    bih->biWidth = rw;
+    bih->biHeight = rh;
+    bih->biPlanes = 1;
+    bih->biBitCount = 32;
+    bih->biCompression = BI_RGB;
+    bih->biSizeImage = static_cast<DWORD>(pixel_bytes);
+
+    uint8_t* dst = static_cast<uint8_t*>(ptr) + sizeof(BITMAPINFOHEADER);
+    for (int y = 0; y < rh; ++y) {
+        const int sy = ry + (rh - 1 - y);
+        const uint8_t* src_row = img.rgba.data() + static_cast<size_t>(sy * img.width + rx) * 4;
+        uint8_t* dst_row = dst + static_cast<size_t>(y) * static_cast<size_t>(rw) * 4;
+        for (int x = 0; x < rw; ++x) {
+            dst_row[x * 4 + 0] = src_row[x * 4 + 2];
+            dst_row[x * 4 + 1] = src_row[x * 4 + 1];
+            dst_row[x * 4 + 2] = src_row[x * 4 + 0];
+            dst_row[x * 4 + 3] = src_row[x * 4 + 3];
+        }
+    }
+    GlobalUnlock(hmem);
+
+    bool opened = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (OpenClipboard(owner)) {
+            opened = true;
+            break;
+        }
+        Sleep(10);
+    }
+    if (!opened) {
+        GlobalFree(hmem);
+        if (err_out) *err_out = "Буфер обмена занят другим процессом";
+        return false;
+    }
+
+    EmptyClipboard();
+    if (!SetClipboardData(CF_DIB, hmem)) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        if (err_out) *err_out = "Не удалось записать изображение в буфер обмена";
+        return false;
+    }
+    CloseClipboard();
+    return true;
 }
 
 std::string ComputeDHashRgba(const uint8_t* rgba, int full_w, int full_h, int rx, int ry, int rw, int rh) {
@@ -830,13 +1186,20 @@ std::string UploadCropForSearch(
     const AppSettings& settings,
     const std::atomic<bool>* cancel_flag,
     std::string* err_out) {
+    std::vector<uint8_t> jpeg_bytes = EncodeRgbaRegionForUploadJpeg(img, crop, 1280);
+    if (!jpeg_bytes.empty()) {
+        std::string up_err;
+        std::string url = UploadTempImageForReverseSearch(jpeg_bytes, "osint_fragment.jpg", "image/jpeg", settings, cancel_flag, up_err);
+        if (err_out) *err_out = up_err;
+        return url;
+    }
     std::vector<uint8_t> png_bytes = EncodeRgbaRegionToPng(img, crop);
     if (png_bytes.empty()) {
         if (err_out) *err_out = "Empty image region";
         return {};
     }
     std::string up_err;
-    std::string url = UploadTempImageForReverseSearch(png_bytes, settings, cancel_flag, up_err);
+    std::string url = UploadTempImageForReverseSearch(png_bytes, "osint_fragment.png", "image/png", settings, cancel_flag, up_err);
     if (err_out) *err_out = up_err;
     return url;
 }
@@ -863,6 +1226,7 @@ ImageIntel AnalyzeAndReverseSearchImage(
     out.crop_y = ry;
     out.crop_w = rw;
     out.crop_h = rh;
+    out.face_candidates = DetectFaceCandidates(img);
 
     if (!png_bytes.empty()) {
         std::string_view sv(reinterpret_cast<const char*>(png_bytes.data()), png_bytes.size());
@@ -887,10 +1251,18 @@ ImageIntel AnalyzeAndReverseSearchImage(
 
     if (do_upload_reverse_search && !png_bytes.empty()) {
         std::string up_err;
-        out.uploaded_url = UploadTempImageForReverseSearch(png_bytes, settings, cancel_flag, up_err);
+        std::vector<uint8_t> upload_bytes = EncodeRgbaRegionForUploadJpeg(img, crop, 1280);
+        if (!upload_bytes.empty()) {
+            out.uploaded_url = UploadTempImageForReverseSearch(upload_bytes, "osint_fragment.jpg", "image/jpeg", settings, cancel_flag, up_err);
+        } else {
+            out.uploaded_url = UploadTempImageForReverseSearch(png_bytes, "osint_fragment.png", "image/png", settings, cancel_flag, up_err);
+        }
         if (!out.uploaded_url.empty()) {
             const std::string enc = utils::UrlEncode(out.uploaded_url);
             out.reverse_links.emplace_back("Yandex Images (Reverse)", "https://yandex.ru/images/search?rpt=imageview&url=" + enc);
+            out.reverse_links.emplace_back("Yandex Similar (Faces/Objects)", "https://yandex.ru/images/search?rpt=imagelike&url=" + enc);
+            out.reverse_links.emplace_back("Yandex -> VK (vk.com)", "https://yandex.ru/images/search?rpt=imageview&url=" + enc + "&site=vk.com");
+            out.reverse_links.emplace_back("Yandex -> OK (ok.ru)", "https://yandex.ru/images/search?rpt=imageview&url=" + enc + "&site=ok.ru");
             out.reverse_links.emplace_back("Google Lens (Reverse)", "https://lens.google.com/uploadbyurl?url=" + enc);
             out.reverse_links.emplace_back("Bing Visual Search", "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:" + enc);
             out.reverse_links.emplace_back("TinEye Search", "https://tineye.com/search?url=" + enc);
@@ -899,6 +1271,10 @@ ImageIntel AnalyzeAndReverseSearchImage(
             out.upload_error = up_err;
         }
     }
+
+    out.reverse_links.emplace_back("Search4Faces (VK / OK / TikTok)", "https://search4faces.com/");
+    out.reverse_links.emplace_back("FaceCheck.ID (Face DB)", "https://facecheck.id/");
+    out.reverse_links.emplace_back("PimEyes (Face Search)", "https://pimeyes.com/en");
 
     if (cancel_flag && cancel_flag->load()) return out;
 

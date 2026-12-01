@@ -67,6 +67,22 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
          {"404", "Not Found"}, {}, true},
         {"SourceForge", "Dev", "https://sourceforge.net/u/{u}/profile/", "", "",
          {"Whoops, we can't find that page", "404"}, {}, true},
+        {"Codewars", "Dev", "https://www.codewars.com/users/{u}", "https://www.codewars.com/api/v1/users/{u}", "codewars",
+         {}, {}, true},
+        {"Launchpad", "Dev", "https://launchpad.net/~{u}", "https://api.launchpad.net/1.0/~{u}", "launchpad",
+         {}, {}, true},
+        {"Trello", "Dev", "https://trello.com/u/{u}", "https://api.trello.com/1/members/{u}", "trello",
+         {}, {}, true},
+        {"Packagist", "Dev", "https://packagist.org/users/{u}/", "https://packagist.org/users/{u}/packages.json", "packagist",
+         {}, {}, true},
+        {"WordPress.org", "Dev", "https://profiles.wordpress.org/{u}/", "", "",
+         {"That page cannot be found", "The page you were looking for could not be found", "404"}, {}, true},
+        {"SourceHut", "Dev", "https://sr.ht/~{u}", "", "",
+         {"404 Not Found", "not found"}, {}, true},
+        {"NuGet", "Dev", "https://www.nuget.org/profiles/{u}", "", "",
+         {"404", "Page Not Found", "User not found"}, {}, true},
+        {"WakaTime", "Dev", "https://wakatime.com/@{u}", "", "",
+         {"404", "Page Not Found", "User not found"}, {}, true},
         {"Keybase", "Security", "https://keybase.io/{u}", "https://keybase.io/_/api/1.0/user/lookup.json?usernames={u}", "keybase",
          {}, {}, true},
         {"Pastebin", "Security", "https://pastebin.com/u/{u}", "", "",
@@ -105,11 +121,23 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
         {"Duolingo", "Social", "https://www.duolingo.com/profile/{u}",
          "https://www.duolingo.com/2017-06-30/users?username={u}", "duolingo",
          {}, {}, true},
+        {"Lemmy.world", "Social", "https://lemmy.world/u/{u}",
+         "https://lemmy.world/api/v3/user?username={u}", "lemmy",
+         {}, {}, true},
+        {"Drive2", "Social", "https://www.drive2.ru/users/{u}/", "", "",
+         {"404", "Страница не найдена"}, {}, true},
 
         {"YouTube", "Media", "https://www.youtube.com/@{u}", "", "",
          {"This page isn't available", "404 Not Found"}, {}, true},
-        {"Twitch", "Media", "https://m.twitch.tv/{u}", "", "",
-         {"Sorry. Unless you've got a time machine"}, {}, true},
+        {"Twitch", "Media", "https://www.twitch.tv/{u}", "https://api.ivr.fi/v2/twitch/user?login={u}", "twitch_ivr",
+         {}, {}, true},
+        {"Kick", "Media", "https://kick.com/{u}", "https://kick.com/api/v2/channels/{u}", "kick",
+         {}, {}, true},
+        {"Civitai", "Media", "https://civitai.com/user/{u}", "https://civitai.com/api/v1/creators?query={u}&limit=10", "civitai",
+         {}, {}, true},
+        {"Dailymotion", "Media", "https://www.dailymotion.com/{u}",
+         "https://api.dailymotion.com/user/{u}?fields=screenname,username,description,avatar_240_url,followers_total,views_total", "dailymotion",
+         {}, {}, true},
         {"SoundCloud", "Media", "https://soundcloud.com/{u}", "", "",
          {"We can't find that user", "404"}, {}, true},
         {"Mixcloud", "Media", "https://www.mixcloud.com/{u}/", "https://api.mixcloud.com/{u}/", "mixcloud",
@@ -150,6 +178,10 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
          {"Page not found", "404"}, {}, true},
         {"Wattpad", "Media", "https://www.wattpad.com/user/{u}", "", "",
          {"User not found", "404"}, {}, true},
+        {"MyAnimeList", "Media", "https://myanimelist.net/profile/{u}", "", "",
+         {"404 Not Found", "This page doesn't exist"}, {}, true},
+        {"Freesound", "Media", "https://freesound.org/people/{u}/", "", "",
+         {"404", "Page not found"}, {}, true},
         {"Thingiverse", "Media", "https://www.thingiverse.com/{u}", "", "",
          {"404", "Nothing found"}, {}, true},
         {"Patreon", "Media", "https://www.patreon.com/{u}", "", "",
@@ -167,6 +199,8 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
          {"User not found"}, {}, true},
         {"Lichess", "Gaming", "https://lichess.org/@/{u}", "https://lichess.org/api/user/{u}", "lichess",
          {"No such user"}, {}, true},
+        {"Monkeytype", "Gaming", "https://monkeytype.com/profile/{u}", "https://api.monkeytype.com/users/{u}/profile", "monkeytype",
+         {}, {}, true},
         {"Speedrun.com", "Gaming", "https://www.speedrun.com/users/{u}", "https://www.speedrun.com/api/v1/users/{u}", "speedrun",
          {}, {}, true},
         {"Scratch", "Gaming", "https://scratch.mit.edu/users/{u}/", "https://api.scratch.mit.edu/users/{u}", "scratch",
@@ -471,6 +505,120 @@ void ParseJsonProfile(const PlatformSpec& spec, std::string_view username, std::
             }
         }
         hit.status = MatchStatus::NotFound;
+    } else if (kind == "codewars") {
+        if (!j.is_object() || jutil::GetStr(j, "username").empty()) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(j, "name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "username");
+        std::string rank_name;
+        if (j.contains("ranks") && j["ranks"].is_object() &&
+            j["ranks"].contains("overall") && j["ranks"]["overall"].is_object()) {
+            rank_name = jutil::GetStr(j["ranks"]["overall"], "name");
+        }
+        hit.extra_info = "Honor: " + std::to_string(jutil::GetInt(j, "honor"));
+        if (!rank_name.empty()) hit.extra_info += " | Rank: " + rank_name;
+        std::string clan = jutil::GetStr(j, "clan");
+        if (!clan.empty()) hit.extra_info += " | Clan: " + clan;
+    } else if (kind == "kick") {
+        if (!j.is_object() || !j.contains("id")) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        if (j.contains("user") && j["user"].is_object()) {
+            hit.display_name = jutil::GetStr(j["user"], "username");
+            hit.bio = jutil::GetStr(j["user"], "bio");
+            hit.avatar_url = jutil::GetStr(j["user"], "profile_pic", 260);
+        }
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "slug");
+        hit.extra_info = "Followers: " + std::to_string(jutil::GetInt(j, "followers_count"));
+    } else if (kind == "monkeytype") {
+        if (!j.is_object() || !j.contains("data") || !j["data"].is_object()) { hit.status = MatchStatus::NotFound; return; }
+        const auto& d = j["data"];
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(d, "name");
+        if (d.contains("details") && d["details"].is_object()) {
+            hit.bio = jutil::GetStr(d["details"], "bio");
+        }
+        long long tests_done = 0;
+        if (d.contains("typingStats") && d["typingStats"].is_object()) {
+            tests_done = jutil::GetInt(d["typingStats"], "completedTests");
+        }
+        hit.extra_info = "XP: " + std::to_string(jutil::GetInt(d, "xp")) + " | Tests: " + std::to_string(tests_done);
+    } else if (kind == "launchpad") {
+        if (!j.is_object() || jutil::GetStr(j, "name").empty()) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(j, "display_name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "name");
+        hit.bio = jutil::GetStr(j, "description");
+        hit.extra_info = "Karma: " + std::to_string(jutil::GetInt(j, "karma")) + " | Created: " + jutil::GetStr(j, "date_created").substr(0, 10);
+    } else if (kind == "trello") {
+        if (!j.is_object() || jutil::GetStr(j, "username").empty()) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(j, "fullName");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "username");
+        hit.bio = jutil::GetStr(j, "bio");
+        std::string av = jutil::GetStr(j, "avatarUrl", 260);
+        if (!av.empty() && av.find(".png") == std::string::npos) av += "/170.png";
+        hit.avatar_url = av;
+        hit.extra_info = "Trello ID: " + jutil::GetStr(j, "id");
+    } else if (kind == "lemmy") {
+        if (!j.is_object() || !j.contains("person_view") || !j["person_view"].is_object()) { hit.status = MatchStatus::NotFound; return; }
+        const auto& pv = j["person_view"];
+        if (!pv.contains("person") || !pv["person"].is_object()) { hit.status = MatchStatus::NotFound; return; }
+        const auto& p = pv["person"];
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(p, "display_name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(p, "name");
+        hit.bio = jutil::GetStr(p, "bio");
+        hit.avatar_url = jutil::GetStr(p, "avatar", 260);
+        if (pv.contains("counts") && pv["counts"].is_object()) {
+            hit.extra_info = "Posts: " + std::to_string(jutil::GetInt(pv["counts"], "post_count")) +
+                             " | Comments: " + std::to_string(jutil::GetInt(pv["counts"], "comment_count"));
+        }
+    } else if (kind == "twitch_ivr") {
+        if (!j.is_array() || j.empty() || !j[0].is_object()) { hit.status = MatchStatus::NotFound; return; }
+        const auto& u = j[0];
+        if (jutil::GetStr(u, "login").empty()) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(u, "displayName");
+        hit.bio = jutil::GetStr(u, "description");
+        hit.avatar_url = jutil::GetStr(u, "logo", 260);
+        hit.extra_info = "Twitch ID: " + jutil::GetStr(u, "id") +
+                         " | Followers: " + std::to_string(jutil::GetInt(u, "followers"));
+    } else if (kind == "civitai") {
+        if (!j.is_object() || !j.contains("items") || !j["items"].is_array() || j["items"].empty()) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        for (const auto& item : j["items"]) {
+            if (!item.is_object()) continue;
+            std::string n = jutil::GetStr(item, "username");
+            if (utils::ToLowerAscii(n) == utils::ToLowerAscii(username)) {
+                hit.status = MatchStatus::Confirmed;
+                hit.display_name = n;
+                hit.avatar_url = jutil::GetStr(item, "image", 260);
+                hit.extra_info = "Models: " + std::to_string(jutil::GetInt(item, "modelCount"));
+                return;
+            }
+        }
+        hit.status = MatchStatus::NotFound;
+    } else if (kind == "packagist") {
+        if (!j.is_object() || !j.contains("packages")) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = std::string(username);
+        if (j["packages"].is_object() || j["packages"].is_array()) {
+            hit.extra_info = "Packages: " + std::to_string(j["packages"].size());
+        }
+    } else if (kind == "dailymotion") {
+        if (!j.is_object() || j.contains("error") || jutil::GetStr(j, "username").empty()) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(j, "screenname");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "username");
+        hit.bio = jutil::GetStr(j, "description");
+        hit.avatar_url = jutil::GetStr(j, "avatar_240_url", 260);
+        hit.extra_info = "Followers: " + std::to_string(jutil::GetInt(j, "followers_total")) +
+                         " | Views: " + std::to_string(jutil::GetInt(j, "views_total"));
     }
 }
 

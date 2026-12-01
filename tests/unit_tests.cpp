@@ -90,7 +90,11 @@ void TestPhoneOsint() {
     assert(by_80.valid_format);
     assert(by_80.normalized_e164 == "+375291234567");
     assert(by_80.country_iso == "BY");
-    assert(by_80.operator_name == "МТС / A1 (velcom)");
+    assert(by_80.operator_name == "A1 Беларусь");
+
+    auto by_mts = phone::AnalyzePhoneNumber("+375 29 723-45-67", SearchCountry::Belarus);
+    assert(by_mts.valid_format);
+    assert(by_mts.operator_name == "МТС Беларусь");
 
     auto by_minsk = phone::AnalyzePhoneNumber("17 200-00-00", SearchCountry::Belarus);
     assert(by_minsk.valid_format);
@@ -98,6 +102,10 @@ void TestPhoneOsint() {
     assert(by_minsk.country_iso == "BY");
     assert(by_minsk.line_type == "Fixed-Line");
     assert(by_minsk.region == "Минск и Минская обл.");
+
+    auto by_bar = phone::AnalyzePhoneNumber("163 41-00-00", SearchCountry::Belarus);
+    assert(by_bar.valid_format);
+    assert(by_bar.region.find("Барановичи") != std::string::npos);
 
     auto ua_local = phone::AnalyzePhoneNumber("067 123-45-67", SearchCountry::Ukraine);
     assert(ua_local.valid_format);
@@ -110,6 +118,11 @@ void TestPhoneOsint() {
     }
     assert(has_olx_ua);
 
+    auto ua_lviv = phone::AnalyzePhoneNumber("0322 22-33-44", SearchCountry::Ukraine);
+    assert(ua_lviv.valid_format);
+    assert(ua_lviv.line_type == "Fixed-Line");
+    assert(ua_lviv.region.find("Львов") != std::string::npos);
+
     auto kz_local = phone::AnalyzePhoneNumber("701 123-45-67", SearchCountry::Kazakhstan);
     assert(kz_local.valid_format);
     assert(kz_local.normalized_e164 == "+77011234567");
@@ -120,6 +133,24 @@ void TestPhoneOsint() {
         if (l.second.find("olx.kz") != std::string::npos) has_olx_kz = true;
     }
     assert(has_olx_kz);
+
+    auto kz_kar = phone::AnalyzePhoneNumber("+7 721 241 00 00");
+    assert(kz_kar.valid_format);
+    assert(kz_kar.country_iso == "KZ");
+    assert(kz_kar.region == "Караганда");
+
+    auto ru_nvr = phone::AnalyzePhoneNumber("+7 861 760 11 22");
+    assert(ru_nvr.valid_format);
+    assert(ru_nvr.region == "Новороссийск");
+
+    auto sm = phone::AnalyzePhoneNumber("+378 0549 881234");
+    assert(sm.country_iso == "SM");
+
+    bool has_social_dork = false;
+    for (const auto& l : ru.osint_links) {
+        if (l.second.find("vk.com") != std::string::npos) has_social_dork = true;
+    }
+    assert(has_social_dork);
 
     auto de_local = phone::AnalyzePhoneNumber("0151 12345678", SearchCountry::Germany);
     assert(de_local.valid_format);
@@ -139,7 +170,7 @@ void TestPhoneOsint() {
 
 void TestUsernameEvaluation() {
     auto all = username::LoadPlatforms();
-    assert(all.size() >= 70);
+    assert(all.size() >= 85);
 
     PlatformSpec tg{"Telegram", "Social", "https://t.me/{u}", "", "", {}, {"tgme_page_title"}, true};
     auto tg_miss = username::EvaluatePlatformResponse(
@@ -171,6 +202,49 @@ void TestUsernameEvaluation() {
     PlatformSpec gl{"GitLab", "Dev", "https://gitlab.com/{u}", "https://gitlab.com/api/v4/users?username={u}", "gitlab", {}, {}, true};
     auto gl_miss = username::EvaluatePlatformResponse(gl, "nobody_999", 200, 30, "", "[]", "");
     assert(gl_miss.status == MatchStatus::NotFound);
+
+    PlatformSpec cw{"Codewars", "Dev", "https://www.codewars.com/users/{u}", "", "codewars", {}, {}, true};
+    auto cw_hit = username::EvaluatePlatformResponse(
+        cw, "g964", 200, 20, "", R"({"username":"g964","name":"g964","honor":1500,"clan":"C++","ranks":{"overall":{"name":"1 dan"}}})", "");
+    assert(cw_hit.status == MatchStatus::Confirmed);
+    assert(cw_hit.extra_info.find("1500") != std::string::npos);
+
+    PlatformSpec tw{"Twitch", "Media", "https://www.twitch.tv/{u}", "", "twitch_ivr", {}, {}, true};
+    auto tw_hit = username::EvaluatePlatformResponse(
+        tw, "shroud", 200, 20, "", R"([{"id":"1","login":"shroud","displayName":"shroud","description":"fps","followers":100}])", "");
+    assert(tw_hit.status == MatchStatus::Confirmed);
+    auto tw_miss = username::EvaluatePlatformResponse(tw, "nobody_xyz", 200, 20, "", "[]", "");
+    assert(tw_miss.status == MatchStatus::NotFound);
+
+    PlatformSpec lm{"Lemmy.world", "Social", "https://lemmy.world/u/{u}", "", "lemmy", {}, {}, true};
+    auto lm_hit = username::EvaluatePlatformResponse(
+        lm, "nutomic", 200, 20, "", R"({"person_view":{"person":{"name":"nutomic","display_name":"Nutomic","bio":"dev"},"counts":{"post_count":10,"comment_count":20}}})", "");
+    assert(lm_hit.status == MatchStatus::Confirmed);
+    assert(lm_hit.display_name == "Nutomic");
+
+    PlatformSpec tr{"Trello", "Dev", "https://trello.com/u/{u}", "", "trello", {}, {}, true};
+    auto tr_hit = username::EvaluatePlatformResponse(
+        tr, "jdoe", 200, 20, "", R"({"id":"1","username":"jdoe","fullName":"John Doe","avatarUrl":"https://trello-members.s3.amazonaws.com/abc"})", "");
+    assert(tr_hit.status == MatchStatus::Confirmed);
+    assert(tr_hit.avatar_url == "https://trello-members.s3.amazonaws.com/abc/170.png");
+
+    PlatformSpec cv{"Civitai", "Media", "https://civitai.com/user/{u}", "", "civitai", {}, {}, true};
+    auto cv_hit = username::EvaluatePlatformResponse(
+        cv, "artuser", 200, 20, "", R"({"items":[{"username":"other"},{"username":"ArtUser","modelCount":12}]})", "");
+    assert(cv_hit.status == MatchStatus::Confirmed);
+    auto cv_miss = username::EvaluatePlatformResponse(
+        cv, "nobody", 200, 20, "", R"({"items":[{"username":"ArtUser","modelCount":12}]})", "");
+    assert(cv_miss.status == MatchStatus::NotFound);
+
+    PlatformSpec kk{"Kick", "Media", "https://kick.com/{u}", "", "kick", {}, {}, true};
+    auto kk_hit = username::EvaluatePlatformResponse(
+        kk, "xqc", 200, 20, "", R"({"id":123,"slug":"xqc","followers_count":500,"user":{"username":"xQc","bio":"live","profile_pic":"https://a/b.jpg"}})", "");
+    assert(kk_hit.status == MatchStatus::Confirmed);
+
+    PlatformSpec mt{"Monkeytype", "Gaming", "https://monkeytype.com/profile/{u}", "", "monkeytype", {}, {}, true};
+    auto mt_hit = username::EvaluatePlatformResponse(
+        mt, "miodec", 200, 20, "", R"({"data":{"name":"miodec","xp":9000,"typingStats":{"completedTests":50},"details":{"bio":"dev"}}})", "");
+    assert(mt_hit.status == MatchStatus::Confirmed);
 
     auto waf = username::EvaluatePlatformResponse(tg, "x", 429, 25, "", "rate limit", "");
     assert(waf.status == MatchStatus::BlockedOrWaf);
@@ -228,6 +302,51 @@ void TestImageAndCropMatcher() {
     assert(!intel.dhash_hex.empty());
     assert(!intel.md5_hash.empty());
     assert(!intel.local_matches.empty());
+    bool has_s4f = false;
+    for (const auto& rl : intel.reverse_links) {
+        if (rl.second.find("search4faces.com") != std::string::npos) has_s4f = true;
+    }
+    assert(has_s4f);
+
+    image::LoadedImage large_img;
+    large_img.width = 1400;
+    large_img.height = 700;
+    large_img.rgba.assign(static_cast<size_t>(1400) * 700 * 4, 128);
+    auto jpg = image::EncodeRgbaRegionForUploadJpeg(large_img, {0.0f, 0.0f, 1.0f, 1.0f}, 640);
+    assert(jpg.size() > 100);
+    assert(jpg[0] == 0xFF && jpg[1] == 0xD8);
+
+    image::LoadedImage face_scene;
+    face_scene.width = 160;
+    face_scene.height = 160;
+    face_scene.rgba.resize(160 * 160 * 4);
+    for (int y = 0; y < 160; ++y) {
+        for (int x = 0; x < 160; ++x) {
+            size_t idx = static_cast<size_t>((y * 160 + x) * 4);
+            double dx = (x - 80.0) / 28.0;
+            double dy = (y - 76.0) / 36.0;
+            bool in_face = (dx * dx + dy * dy) <= 1.0;
+            bool eye_l = ((x - 69) * (x - 69) + (y - 66) * (y - 66)) <= 20;
+            bool eye_r = ((x - 91) * (x - 91) + (y - 66) * (y - 66)) <= 20;
+            bool mouth = (std::abs(x - 80) <= 10 && std::abs(y - 94) <= 2);
+            if (in_face && !eye_l && !eye_r && !mouth) {
+                face_scene.rgba[idx + 0] = 218;
+                face_scene.rgba[idx + 1] = 165;
+                face_scene.rgba[idx + 2] = 130;
+            } else {
+                face_scene.rgba[idx + 0] = 28;
+                face_scene.rgba[idx + 1] = 32;
+                face_scene.rgba[idx + 2] = 44;
+            }
+            face_scene.rgba[idx + 3] = 255;
+        }
+    }
+    auto faces = image::DetectFaceCandidates(face_scene);
+    assert(!faces.empty());
+    float cx = 0.5f * (faces[0].x0 + faces[0].x1);
+    float cy = 0.5f * (faces[0].y0 + faces[0].y1);
+    assert(cx > 0.35f && cx < 0.65f);
+    assert(cy > 0.30f && cy < 0.70f);
 
     std::filesystem::remove_all(tmp_dir);
     std::cout << "[PASS] TestImageAndCropMatcher\n";
@@ -536,6 +655,35 @@ void RunLiveSmokeTest() {
         if (h.status == MatchStatus::Confirmed) ++confirmed;
     }
     assert(confirmed >= 1);
+
+    std::cout << "[LIVE] Testing new verified APIs (Codewars, Twitch IVR, Monkeytype, Launchpad, Lemmy.world)...\n";
+    std::vector<PlatformSpec> new_apis;
+    for (const auto& p : all_platforms) {
+        if (p.name == "Twitch" || p.name == "Codewars" || p.name == "Monkeytype" ||
+            p.name == "Launchpad" || p.name == "Lemmy.world") {
+            new_apis.push_back(p);
+        }
+    }
+    assert(new_apis.size() == 5);
+    auto new_hits = username::HuntUsername("shroud", new_apis, settings, nullptr);
+    int new_ok = 0;
+    for (const auto& h : new_hits) {
+        std::cout << "  - " << h.platform << ": " << utils::MatchStatusLabel(h.status)
+                  << " (HTTP " << h.http_code << ", " << h.latency_ms << "ms) "
+                  << (h.error_detail.empty() ? h.display_name : ("ERR=" + h.error_detail)) << "\n";
+        if (h.status == MatchStatus::Confirmed || h.status == MatchStatus::NotFound) ++new_ok;
+    }
+    assert(new_ok >= 3);
+
+    std::cout << "[LIVE] Testing compact JPEG reverse upload...\n";
+    image::LoadedImage live_img;
+    live_img.width = 96;
+    live_img.height = 96;
+    live_img.rgba.assign(96 * 96 * 4, 200);
+    std::string up_err;
+    std::string up_url = image::UploadCropForSearch(live_img, {0.0f, 0.0f, 1.0f, 1.0f}, settings, nullptr, &up_err);
+    std::cout << "  - Upload URL=" << (up_url.empty() ? ("FAILED: " + up_err) : up_url) << "\n";
+    assert(up_url.rfind("http", 0) == 0);
 
     std::cout << "[LIVE] Testing Email OSINT (DNS, Breaches, Stealers, PGP, Gravatar)...\n";
     auto em = email::AnalyzeEmail("octocat@github.com", settings, nullptr);
