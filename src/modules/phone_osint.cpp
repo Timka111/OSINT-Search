@@ -950,20 +950,83 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input, SearchCountry region_h
             : "Длина номера отличается от стандартной для выбранного кода страны.";
     }
 
-    const std::string q_e164 = utils::UrlEncode("\"" + out.normalized_e164 + "\"");
-    const std::string q_digits = utils::UrlEncode("\"" + digits + "\"");
-    std::string dork = q_e164 + "+OR+" + q_digits;
-    if (!out.national_format.empty() && out.national_format != digits) {
-        dork += "+OR+" + utils::UrlEncode("\"" + out.national_format + "\"");
+    std::string intl_spaced;
+    std::string nat_plain;
+    std::string nat_spaced;
+    std::string nat_alt;
+    std::string tail_dashed;
+    std::string op_code;
+
+    const std::string cc_str = matched ? std::string(matched->code) : std::string{};
+    if (cc_str == "7" && digits.size() == 11) {
+        op_code = digits.substr(1, 3);
+        tail_dashed = digits.substr(4, 3) + "-" + digits.substr(7, 2) + "-" + digits.substr(9, 2);
+        intl_spaced = "+7 " + op_code + " " + tail_dashed;
+        nat_plain = "8" + digits.substr(1);
+        nat_spaced = "8 " + op_code + " " + tail_dashed;
+    } else if (cc_str == "1" && digits.size() == 11) {
+        op_code = digits.substr(1, 3);
+        tail_dashed = digits.substr(4, 3) + "-" + digits.substr(7, 4);
+        intl_spaced = "+1 " + op_code + " " + tail_dashed;
+        nat_plain = digits.substr(1);
+        nat_spaced = op_code + "-" + tail_dashed;
+    } else if ((cc_str == "375" || cc_str == "380" || cc_str == "998" ||
+                cc_str == "994" || cc_str == "995" || cc_str == "996") && digits.size() == 12) {
+        op_code = digits.substr(3, 2);
+        tail_dashed = digits.substr(5, 3) + "-" + digits.substr(8, 2) + "-" + digits.substr(10, 2);
+        intl_spaced = "+" + cc_str + " " + op_code + " " + tail_dashed;
+        if (cc_str == "375") {
+            nat_plain = "80" + digits.substr(3);
+            nat_alt = "0" + digits.substr(3);
+            nat_spaced = "80" + op_code + " " + tail_dashed;
+        } else {
+            nat_plain = "0" + digits.substr(3);
+            nat_spaced = "0" + op_code + " " + tail_dashed;
+        }
     }
-    if (matched && std::string_view(matched->code) == "7" && digits.size() == 11) {
-        dork += "+OR+" + utils::UrlEncode("\"8" + digits.substr(1) + "\"");
-    } else if (matched && std::string_view(matched->code) == "375" && digits.size() == 12) {
-        dork += "+OR+" + utils::UrlEncode("\"80" + digits.substr(3) + "\"") +
-                "+OR+" + utils::UrlEncode("\"0" + digits.substr(3) + "\"");
-    } else if (matched && std::string_view(matched->code) == "380" && digits.size() == 12) {
-        dork += "+OR+" + utils::UrlEncode("\"0" + digits.substr(3) + "\"");
+
+    auto append_unique = [](std::vector<std::string>& dst, std::string val) {
+        if (val.empty()) return;
+        for (const auto& existing : dst) {
+            if (existing == val) return;
+        }
+        dst.push_back(std::move(val));
+    };
+
+    std::vector<std::string> google_terms;
+    append_unique(google_terms, digits);
+    if (!intl_spaced.empty()) append_unique(google_terms, "\"" + intl_spaced + "\"");
+    if (!nat_plain.empty()) append_unique(google_terms, nat_plain);
+    if (!nat_alt.empty()) append_unique(google_terms, nat_alt);
+
+    std::vector<std::string> ya_terms;
+    append_unique(ya_terms, digits);
+    append_unique(ya_terms, "\"" + out.normalized_e164 + "\"");
+    if (!intl_spaced.empty()) append_unique(ya_terms, "\"" + intl_spaced + "\"");
+    if (!out.international_format.empty() && out.international_format != out.normalized_e164) {
+        append_unique(ya_terms, "\"" + out.international_format + "\"");
     }
+    if (!nat_plain.empty()) append_unique(ya_terms, nat_plain);
+    if (!nat_spaced.empty()) append_unique(ya_terms, "\"" + nat_spaced + "\"");
+    if (!tail_dashed.empty() && !op_code.empty()) {
+        append_unique(ya_terms, "\"" + op_code + " " + tail_dashed + "\"");
+    }
+
+    auto join_terms = [](const std::vector<std::string>& terms, std::string_view sep) {
+        std::string out_q;
+        for (size_t i = 0; i < terms.size(); ++i) {
+            if (i > 0) out_q += sep;
+            out_q += terms[i];
+        }
+        return out_q;
+    };
+
+    const std::string g_query_raw = join_terms(google_terms, " OR ");
+    const std::string y_query_raw = join_terms(ya_terms, " | ");
+    const std::string g_dork = utils::UrlEncode(g_query_raw);
+    const std::string y_dork = utils::UrlEncode(y_query_raw);
+    const std::string ddg_dork = utils::UrlEncode(
+        digits + (intl_spaced.empty() ? "" : (" OR \"" + intl_spaced + "\"")));
 
     const SearchCountry pivot_country = ResolvePivotCountry(region_hint, out.country_iso);
     const std::string gl = utils::SearchCountryGoogleGl(pivot_country);
@@ -981,37 +1044,57 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input, SearchCountry region_h
     out.osint_links.emplace_back("Telegram (t.me/+...)", "https://t.me/+" + digits);
     out.osint_links.emplace_back("WhatsApp (wa.me/...)", "https://wa.me/" + digits);
     out.osint_links.emplace_back("Viber (chat link)", "https://vb.me/" + digits);
-    out.osint_links.emplace_back("Google Dork", "https://www.google.com/search?q=" + dork + gl_param);
-    out.osint_links.emplace_back("Yandex (" + ya_dom + ")", "https://" + ya_dom + "/search/?text=" + dork);
-    out.osint_links.emplace_back("DuckDuckGo Search", "https://duckduckgo.com/?q=" + dork);
-    out.osint_links.emplace_back("Bing Search", "https://www.bing.com/search?q=" + dork);
-    out.osint_links.emplace_back("Social Dork (VK / OK / TG / Inst)",
-                                 "https://www.google.com/search?q=(site:vk.com+OR+site:ok.ru+OR+site:t.me+OR+site:instagram.com)+(" + dork + ")" + gl_param);
-    out.osint_links.emplace_back("Caller / Spam DB (KtoZvonit / Zvonili / Mysmsbox)",
-                                 "https://www.google.com/search?q=(site:ktozvonit.ru+OR+site:zvonili.com+OR+site:mysmsbox.ru+OR+site:neberitrubku.ru)+(" + dork + ")");
+    out.osint_links.emplace_back("Google (Все форматы)", "https://www.google.com/search?q=" + g_dork + gl_param);
+    out.osint_links.emplace_back("Yandex (" + ya_dom + ")", "https://" + ya_dom + "/search/?text=" + y_dork);
+    if (!tail_dashed.empty() && !op_code.empty()) {
+        const std::string flex_q = utils::UrlEncode("\"" + tail_dashed + "\" " + op_code);
+        out.osint_links.emplace_back("Google (Хвост " + tail_dashed + ")", "https://www.google.com/search?q=" + flex_q + gl_param);
+    }
+    out.osint_links.emplace_back("Bing Search", "https://www.bing.com/search?q=" + g_dork);
+    out.osint_links.emplace_back("DuckDuckGo Search", "https://duckduckgo.com/?q=" + ddg_dork);
+    out.osint_links.emplace_back("VK (Прямой поиск)", "https://vk.com/search?c[section]=auto&c[q]=" + utils::UrlEncode(digits));
+    out.osint_links.emplace_back("Yandex: VK / OK / TG",
+                                 "https://" + ya_dom + "/search/?text=" +
+                                 utils::UrlEncode("(" + y_query_raw + ") (site:vk.com | site:ok.ru | site:t.me)"));
     out.osint_links.emplace_back("Truecaller (Web Lookup)", "https://www.truecaller.com/search/" + tc_iso + "/" + digits);
 
     if (pivot_country == SearchCountry::Belarus) {
-        out.osint_links.emplace_back("Kufar / Onliner / Rabota (BY)",
-                                     "https://www.google.com/search?gl=by&q=(site:kufar.by+OR+site:onliner.by+OR+site:av.by+OR+site:rabota.by)+(" + dork + ")");
+        out.osint_links.emplace_back("Kufar.by (Прямой поиск)", "https://www.kufar.by/l?query=" + utils::UrlEncode(digits));
+        out.osint_links.emplace_back("Yandex BY: Kufar / Onliner / AV",
+                                     "https://yandex.by/search/?text=" +
+                                     utils::UrlEncode("(" + y_query_raw + ") (site:kufar.by | site:onliner.by | site:av.by | site:rabota.by)"));
     } else if (pivot_country == SearchCountry::Ukraine) {
-        out.osint_links.emplace_back("OLX / Prom / Work.ua (UA)",
-                                     "https://www.google.com/search?gl=ua&q=(site:olx.ua+OR+site:prom.ua+OR+site:work.ua)+(" + dork + ")");
+        const std::string ua_pair = nat_plain.empty() ? digits : ("(" + digits + " OR " + nat_plain + ")");
+        out.osint_links.emplace_back("OLX.ua (Прямой поиск)", "https://www.olx.ua/list/q-" + digits + "/");
+        out.osint_links.emplace_back("Google UA: OLX / Prom / Work",
+                                     "https://www.google.com/search?gl=ua&q=" +
+                                     utils::UrlEncode(ua_pair + " (site:olx.ua OR site:prom.ua OR site:work.ua)"));
     } else if (pivot_country == SearchCountry::Kazakhstan) {
-        out.osint_links.emplace_back("OLX / Kolesa / Krisha (KZ)",
-                                     "https://www.google.com/search?gl=kz&q=(site:olx.kz+OR+site:kolesa.kz+OR+site:krisha.kz+OR+site:hh.kz)+(" + dork + ")");
+        out.osint_links.emplace_back("OLX.kz (Прямой поиск)", "https://www.olx.kz/list/q-" + digits + "/");
+        out.osint_links.emplace_back("Yandex KZ: Kolesa / Krisha / HH",
+                                     "https://yandex.kz/search/?text=" +
+                                     utils::UrlEncode("(" + y_query_raw + ") (site:olx.kz | site:kolesa.kz | site:krisha.kz | site:hh.kz)"));
     } else if (pivot_country == SearchCountry::Uzbekistan) {
-        out.osint_links.emplace_back("OLX / HH (UZ)",
-                                     "https://www.google.com/search?gl=uz&q=(site:olx.uz+OR+site:hh.uz)+(" + dork + ")");
+        out.osint_links.emplace_back("Yandex UZ: OLX / HH",
+                                     "https://yandex.uz/search/?text=" +
+                                     utils::UrlEncode("(" + y_query_raw + ") (site:olx.uz | site:hh.uz)"));
     } else if (pivot_country == SearchCountry::Poland) {
-        out.osint_links.emplace_back("OLX / Allegro (PL)",
-                                     "https://www.google.com/search?gl=pl&q=(site:olx.pl+OR+site:allegro.pl)+(" + dork + ")");
+        out.osint_links.emplace_back("OLX.pl (Прямой поиск)", "https://www.olx.pl/oferty/q-" + digits + "/");
+        out.osint_links.emplace_back("Google PL: OLX / Allegro",
+                                     "https://www.google.com/search?gl=pl&q=" +
+                                     utils::UrlEncode(digits + " (site:olx.pl OR site:allegro.pl)"));
     } else if (pivot_country == SearchCountry::Germany) {
         out.osint_links.emplace_back("Kleinanzeigen (DE)",
-                                     "https://www.google.com/search?gl=de&q=site:kleinanzeigen.de+(" + dork + ")");
+                                     "https://www.google.com/search?gl=de&q=" + utils::UrlEncode(digits + " site:kleinanzeigen.de"));
     } else {
-        out.osint_links.emplace_back("Avito / Youla / Auto / HH (RU)",
-                                     "https://www.google.com/search?gl=ru&q=(site:avito.ru+OR+site:youla.ru+OR+site:auto.ru+OR+site:hh.ru+OR+site:drive2.ru)+(" + dork + ")");
+        const std::string ru_pair = nat_plain.empty() ? digits : (digits + " | " + nat_plain);
+        out.osint_links.emplace_back("Avito (Прямой поиск)", "https://www.avito.ru/all?q=" + utils::UrlEncode(digits));
+        out.osint_links.emplace_back("Yandex RU: Avito / Youla / Auto / HH",
+                                     "https://yandex.ru/search/?text=" +
+                                     utils::UrlEncode("(" + y_query_raw + ") (site:avito.ru | site:youla.ru | site:auto.ru | site:hh.ru | site:drive2.ru)"));
+        out.osint_links.emplace_back("Yandex: Отзывы о номере",
+                                     "https://yandex.ru/search/?text=" +
+                                     utils::UrlEncode(ru_pair + " отзывы кто звонил"));
     }
 
     return out;

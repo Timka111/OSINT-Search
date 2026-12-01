@@ -10,11 +10,70 @@
 #include <cctype>
 #include <ctime>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace osint::email {
+
+std::string NormalizeBreachKey(std::string_view name_or_source) {
+    std::string s = utils::ToLowerAscii(utils::Trim(name_or_source));
+    const size_t paren = s.find(" (");
+    if (paren != std::string::npos) {
+        s.resize(paren);
+    }
+    static constexpr const char* kTlds[] = {
+        ".com", ".ru", ".me", ".net", ".org", ".io", ".ua", ".by", ".kz",
+        ".co", ".biz", ".info", ".tv", ".de", ".pl", ".xyz", ".gg", ".cc"
+    };
+    for (const char* tld : kTlds) {
+        const std::string_view tv(tld);
+        if (s.size() > tv.size() && s.compare(s.size() - tv.size(), tv.size(), tv) == 0) {
+            s.resize(s.size() - tv.size());
+            break;
+        }
+    }
+    std::string key;
+    key.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isalnum(c)) key.push_back(static_cast<char>(c));
+    }
+    return key;
+}
+
+std::string StripHtmlTags(std::string_view html, size_t max_len) {
+    std::string text;
+    text.reserve(html.size());
+    bool in_tag = false;
+    for (size_t i = 0; i < html.size(); ++i) {
+        const char c = html[i];
+        if (c == '<') {
+            in_tag = true;
+            if (!text.empty() && text.back() != ' ') text.push_back(' ');
+            continue;
+        }
+        if (in_tag) {
+            if (c == '>') in_tag = false;
+            continue;
+        }
+        if (c == '&') {
+            const std::string_view rest = html.substr(i);
+            if (rest.rfind("&quot;", 0) == 0) { text.push_back('"'); i += 5; continue; }
+            if (rest.rfind("&amp;", 0) == 0) { text.push_back('&'); i += 4; continue; }
+            if (rest.rfind("&apos;", 0) == 0) { text.push_back('\''); i += 5; continue; }
+            if (rest.rfind("&#39;", 0) == 0) { text.push_back('\''); i += 4; continue; }
+            if (rest.rfind("&lt;", 0) == 0) { text.push_back('<'); i += 3; continue; }
+            if (rest.rfind("&gt;", 0) == 0) { text.push_back('>'); i += 3; continue; }
+            if (rest.rfind("&ndash;", 0) == 0) { text.push_back('-'); i += 6; continue; }
+            if (rest.rfind("&mdash;", 0) == 0) { text.push_back('-'); i += 6; continue; }
+            if (rest.rfind("&nbsp;", 0) == 0) { text.push_back(' '); i += 5; continue; }
+        }
+        text.push_back(c);
+    }
+    return utils::SanitizeSingleLine(text, max_len);
+}
 
 namespace {
 
@@ -196,18 +255,195 @@ void AddUniquePair(std::vector<std::pair<std::string, std::string>>& vec,
     vec.emplace_back(cl, cv);
 }
 
+bool IsGenericIndexNote(std::string_view s) {
+    return s.empty() || s == "LeakCheck Index" || s == "XposedOrNot Index" || s == "Public Paste Dump";
+}
+
 void AddUniqueBreach(std::vector<EmailBreachRecord>& vec, const EmailBreachRecord& rec) {
     if (rec.source.empty()) return;
-    const std::string key = utils::ToLowerAscii(rec.source);
+    const std::string key = NormalizeBreachKey(rec.source);
+    const std::string dom_key = !rec.domain.empty() ? NormalizeBreachKey(rec.domain) : std::string{};
+    const std::string fallback_key = utils::ToLowerAscii(rec.source);
+
     for (auto& existing : vec) {
-        if (utils::ToLowerAscii(existing.source) == key) {
-            if (existing.date.empty()) existing.date = rec.date;
-            if (existing.exposed_data.empty()) existing.exposed_data = rec.exposed_data;
-            if (existing.details.empty()) existing.details = rec.details;
+        const std::string ex_key = NormalizeBreachKey(existing.source);
+        const std::string ex_dom = !existing.domain.empty() ? NormalizeBreachKey(existing.domain) : std::string{};
+        const bool match = (!key.empty() && !ex_key.empty() && key == ex_key) ||
+                           (!dom_key.empty() && !ex_dom.empty() && dom_key == ex_dom) ||
+                           utils::ToLowerAscii(existing.source) == fallback_key;
+        if (match) {
+            if (existing.domain.empty() && !rec.domain.empty()) existing.domain = rec.domain;
+            if (existing.date.empty() || rec.date.size() > existing.date.size()) {
+                if (!rec.date.empty()) existing.date = rec.date;
+            }
+            if (existing.record_count <= 0 && rec.record_count > 0) existing.record_count = rec.record_count;
+            if (existing.industry.empty() && !rec.industry.empty()) existing.industry = rec.industry;
+            if ((existing.password_risk.empty() || existing.password_risk == "unknown") &&
+                !rec.password_risk.empty() && rec.password_risk != "unknown") {
+                existing.password_risk = rec.password_risk;
+            }
+            if (IsGenericIndexNote(existing.exposed_data) && !IsGenericIndexNote(rec.exposed_data)) {
+                existing.exposed_data = rec.exposed_data;
+            } else if (existing.exposed_data.empty() && !rec.exposed_data.empty()) {
+                existing.exposed_data = rec.exposed_data;
+            }
+            if (!rec.details.empty() && rec.details.size() > existing.details.size()) {
+                existing.details = rec.details;
+            }
+            if (rec.source.find(" (") != std::string::npos && existing.source.find(" (") == std::string::npos) {
+                existing.source = rec.source;
+            }
             return;
         }
     }
     vec.push_back(rec);
+}
+
+struct CatalogMeta {
+    std::string title;
+    std::string domain;
+    std::string date;
+    long long records = 0;
+    std::string industry;
+    std::string password_risk;
+    std::string exposed_data;
+    std::string description;
+};
+
+std::mutex g_catalog_mtx;
+std::unordered_map<std::string, CatalogMeta> g_catalog_map;
+bool g_catalog_loaded = false;
+size_t g_catalog_count = 0;
+
+std::string JoinStringArray(const nlohmann::json& arr, std::string_view sep, size_t max_items = 20) {
+    if (!arr.is_array()) return {};
+    std::string out;
+    size_t count = 0;
+    for (const auto& item : arr) {
+        if (!item.is_string()) continue;
+        const std::string clean = utils::SanitizeSingleLine(item.get<std::string>(), 48);
+        if (clean.empty()) continue;
+        if (!out.empty()) out += sep;
+        out += clean;
+        if (++count >= max_items) break;
+    }
+    return out;
+}
+
+void UpsertCatalogEntry(
+    std::unordered_map<std::string, CatalogMeta>& tbl,
+    std::string_view key_raw,
+    const CatalogMeta& incoming) {
+    const std::string key = NormalizeBreachKey(key_raw);
+    if (key.empty()) return;
+    auto it = tbl.find(key);
+    if (it == tbl.end()) {
+        tbl.emplace(key, incoming);
+        return;
+    }
+    CatalogMeta& dst = it->second;
+    if (dst.title.empty()) dst.title = incoming.title;
+    if (dst.domain.empty()) dst.domain = incoming.domain;
+    if (dst.date.empty() || incoming.date.size() > dst.date.size()) {
+        if (!incoming.date.empty()) dst.date = incoming.date;
+    }
+    if (incoming.records > dst.records) dst.records = incoming.records;
+    if (dst.industry.empty()) dst.industry = incoming.industry;
+    if ((dst.password_risk.empty() || dst.password_risk == "unknown") &&
+        !incoming.password_risk.empty() && incoming.password_risk != "unknown") {
+        dst.password_risk = incoming.password_risk;
+    }
+    if (incoming.exposed_data.size() > dst.exposed_data.size()) dst.exposed_data = incoming.exposed_data;
+    if (incoming.description.size() > dst.description.size()) dst.description = incoming.description;
+}
+
+void EnsureBreachCatalogLoaded(const AppSettings& settings, const std::atomic<bool>* cancel_flag) {
+    {
+        std::lock_guard<std::mutex> lock(g_catalog_mtx);
+        if (g_catalog_loaded) return;
+    }
+    if (cancel_flag && cancel_flag->load()) return;
+
+    HttpRequestOptions cat_opts;
+    cat_opts.timeout_ms = std::clamp(settings.timeout_ms, 5000, 10000);
+    cat_opts.max_body_bytes = 12 * 1024 * 1024;
+    cat_opts.user_agent = settings.user_agent;
+    cat_opts.cancel_flag = cancel_flag;
+
+    std::string hibp_body;
+    std::string xon_body;
+    std::thread t1([&]() {
+        HttpResponse r = HttpGet("https://haveibeenpwned.com/api/v3/breaches", cat_opts);
+        if (r.ok && r.status_code == 200) hibp_body = std::move(r.body);
+    });
+    std::thread t2([&]() {
+        HttpResponse r = HttpGet("https://api.xposedornot.com/v1/breaches", cat_opts);
+        if (r.ok && r.status_code == 200) xon_body = std::move(r.body);
+    });
+    if (t1.joinable()) t1.join();
+    if (t2.joinable()) t2.join();
+
+    if (hibp_body.empty() && xon_body.empty()) return;
+
+    std::unordered_map<std::string, CatalogMeta> local_map;
+    size_t unique_entries = 0;
+
+    if (!hibp_body.empty()) {
+        auto hj = nlohmann::json::parse(hibp_body, nullptr, false);
+        if (hj.is_array()) {
+            for (const auto& item : hj) {
+                if (!item.is_object()) continue;
+                CatalogMeta m;
+                m.title = jutil::GetStr(item, "Title", 90);
+                if (m.title.empty()) m.title = jutil::GetStr(item, "Name", 90);
+                m.domain = jutil::GetStr(item, "Domain", 90);
+                m.date = jutil::GetStr(item, "BreachDate", 24);
+                m.records = jutil::GetInt(item, "PwnCount", 0);
+                if (item.contains("DataClasses")) {
+                    m.exposed_data = JoinStringArray(item["DataClasses"], ", ");
+                }
+                m.description = StripHtmlTags(jutil::GetStr(item, "Description", 1200), 520);
+                if (m.title.empty()) continue;
+                ++unique_entries;
+                UpsertCatalogEntry(local_map, jutil::GetStr(item, "Name", 90), m);
+                UpsertCatalogEntry(local_map, m.title, m);
+                if (!m.domain.empty()) UpsertCatalogEntry(local_map, m.domain, m);
+            }
+        }
+    }
+
+    if (!xon_body.empty()) {
+        auto xj = nlohmann::json::parse(xon_body, nullptr, false);
+        if (xj.is_object() && xj.contains("exposedBreaches") && xj["exposedBreaches"].is_array()) {
+            for (const auto& item : xj["exposedBreaches"]) {
+                if (!item.is_object()) continue;
+                CatalogMeta m;
+                m.title = jutil::GetStr(item, "breachID", 90);
+                m.domain = jutil::GetStr(item, "domain", 90);
+                m.date = jutil::GetStr(item, "breachedDate", 24).substr(0, 10);
+                m.industry = jutil::GetStr(item, "industry", 60);
+                m.password_risk = jutil::GetStr(item, "passwordRisk", 40);
+                m.records = jutil::GetInt(item, "exposedRecords", 0);
+                if (item.contains("exposedData")) {
+                    m.exposed_data = JoinStringArray(item["exposedData"], ", ");
+                }
+                m.description = StripHtmlTags(jutil::GetStr(item, "exposureDescription", 1200), 520);
+                if (m.title.empty()) continue;
+                ++unique_entries;
+                UpsertCatalogEntry(local_map, m.title, m);
+                if (!m.domain.empty()) UpsertCatalogEntry(local_map, m.domain, m);
+            }
+        }
+    }
+
+    if (!local_map.empty()) {
+        std::lock_guard<std::mutex> lock(g_catalog_mtx);
+        if (!g_catalog_loaded) {
+            g_catalog_map = std::move(local_map);
+            g_catalog_count = unique_entries;
+            g_catalog_loaded = true;
+        }
+    }
 }
 
 void ExtractHandlesAndHints(std::string_view local, EmailIntel& out) {
@@ -430,13 +666,31 @@ void ParseXposedOrNotAnalyticsJson(std::string_view json_body, EmailIntel& out) 
                 if (!b.is_object()) continue;
                 EmailBreachRecord rec;
                 rec.source = jutil::GetStr(b, "breach", 90);
-                const std::string bdom = jutil::GetStr(b, "domain", 90);
-                if (!bdom.empty() && utils::ToLowerAscii(rec.source) != utils::ToLowerAscii(bdom)) {
-                    rec.source += " (" + bdom + ")";
+                rec.domain = jutil::GetStr(b, "domain", 90);
+                if (!rec.domain.empty() && utils::ToLowerAscii(rec.source) != utils::ToLowerAscii(rec.domain)) {
+                    rec.source += " (" + rec.domain + ")";
                 }
                 rec.date = jutil::GetStr(b, "xposed_date", 40);
-                rec.exposed_data = jutil::GetStr(b, "xposed_data", 160);
-                rec.details = jutil::GetStr(b, "details", 240);
+                rec.record_count = jutil::GetInt(b, "xposed_records", 0);
+                rec.industry = jutil::GetStr(b, "industry", 60);
+                rec.password_risk = jutil::GetStr(b, "password_risk", 40);
+                rec.exposed_data = jutil::GetStr(b, "xposed_data", 220);
+                rec.details = StripHtmlTags(jutil::GetStr(b, "details", 1000), 520);
+                AddUniqueBreach(out.breaches, rec);
+            }
+        }
+    }
+
+    if (j.contains("BreachesSummary") && j["BreachesSummary"].is_object()) {
+        out.breach_checked = true;
+        const std::string sites = jutil::GetStr(j["BreachesSummary"], "site", 1200);
+        if (!sites.empty()) {
+            for (auto sv : SplitFields(sites, ';')) {
+                const std::string clean = utils::SanitizeSingleLine(sv, 90);
+                if (clean.empty()) continue;
+                EmailBreachRecord rec;
+                rec.source = clean;
+                rec.exposed_data = "XposedOrNot Index";
                 AddUniqueBreach(out.breaches, rec);
             }
         }
@@ -878,36 +1132,47 @@ EmailIntel AnalyzeEmail(
     }
     if (!webfinger_body.empty()) ParseWebFingerJson(webfinger_body, out);
 
-    const std::string q_email = utils::UrlEncode("\"" + out.email + "\"");
-    const std::string q_canon = utils::UrlEncode("\"" + out.canonical_email + "\"");
     const std::string gl = utils::SearchCountryGoogleGl(settings.country);
     const std::string gl_param = gl.empty() ? "" : ("&gl=" + gl);
     const std::string ya_dom = utils::SearchCountryYandexDomain(settings.country);
 
-    std::string social_sites = "(site:vk.com OR site:t.me OR site:ok.ru OR site:habr.com OR site:github.com OR site:linkedin.com)";
+    const std::string q_raw_email = utils::UrlEncode(out.email);
+    const std::string q_broad_email = utils::UrlEncode(out.email + " OR \"" + out.email + "\"");
+    const std::string q_handle = utils::UrlEncode(
+        !out.gravatar_name.empty() && utils::ToLowerAscii(out.gravatar_name) != utils::ToLowerAscii(out.local_part)
+            ? (out.local_part + " OR \"" + out.gravatar_name + "\"")
+            : out.local_part);
+    const std::string q_ya_email = utils::UrlEncode(
+        "\"" + out.email + "\" | " + out.email + " | \"" + out.local_part + "\"");
+
+    std::string ya_sites = "(site:vk.com | site:t.me | site:ok.ru | site:habr.com | site:github.com)";
     if (settings.country == SearchCountry::Belarus) {
-        social_sites = "(site:kufar.by OR site:onliner.by OR site:rabota.by OR site:vk.com OR site:t.me OR site:linkedin.com)";
+        ya_sites = "(site:kufar.by | site:onliner.by | site:rabota.by | site:vk.com | site:t.me)";
     } else if (settings.country == SearchCountry::Ukraine) {
-        social_sites = "(site:olx.ua OR site:work.ua OR site:rabota.ua OR site:dou.ua OR site:t.me OR site:linkedin.com)";
+        ya_sites = "(site:olx.ua | site:work.ua | site:rabota.ua | site:dou.ua | site:t.me)";
     } else if (settings.country == SearchCountry::Kazakhstan) {
-        social_sites = "(site:olx.kz OR site:hh.kz OR site:kolesa.kz OR site:vk.com OR site:t.me OR site:linkedin.com)";
+        ya_sites = "(site:olx.kz | site:hh.kz | site:kolesa.kz | site:vk.com | site:t.me)";
     }
 
-    out.osint_links.emplace_back("Gravatar Avatar Check", "https://www.gravatar.com/avatar/" + grav_hash_used + "?d=404");
-    out.osint_links.emplace_back("Google Dork", "https://www.google.com/search?q=" + q_email + gl_param);
+    out.osint_links.emplace_back("Google (Все упоминания)", "https://www.google.com/search?q=" + q_broad_email + gl_param);
+    out.osint_links.emplace_back("Yandex (" + ya_dom + ")", "https://" + ya_dom + "/search/?text=" + q_ya_email);
+    out.osint_links.emplace_back("Google: По логину / имени", "https://www.google.com/search?q=" + q_handle + gl_param);
     if (out.canonical_email != out.email) {
-        out.osint_links.emplace_back("Google Canonical", "https://www.google.com/search?q=" + q_canon + gl_param);
+        out.osint_links.emplace_back("Google Canonical", "https://www.google.com/search?q=" + utils::UrlEncode(out.canonical_email) + gl_param);
     }
-    out.osint_links.emplace_back("Yandex (" + ya_dom + ")", "https://" + ya_dom + "/search/?text=" + q_email);
-    out.osint_links.emplace_back("Google: Соцсети/Форумы", "https://www.google.com/search?q=" + q_email + "+" + utils::UrlEncode(social_sites) + gl_param);
-    out.osint_links.emplace_back("Google: Документы (PDF/XLS)", "https://www.google.com/search?q=" + q_email + "+" + utils::UrlEncode("(filetype:pdf OR filetype:xlsx OR filetype:docx OR filetype:txt)") + gl_param);
-    out.osint_links.emplace_back("GitHub Code & Commits", "https://github.com/search?q=" + q_email + "&type=commits");
-    out.osint_links.emplace_back("Paste Sites Dork", "https://www.google.com/search?q=" + q_email + "+" + utils::UrlEncode("(site:pastebin.com OR site:gist.github.com OR site:rentry.co)"));
-    out.osint_links.emplace_back("DuckDuckGo Search", "https://duckduckgo.com/?q=" + q_email);
-    out.osint_links.emplace_back("HaveIBeenPwned", "https://haveibeenpwned.com/unifiedsearch/" + utils::UrlEncode(out.email));
-    out.osint_links.emplace_back("Epieos Lookup", "https://epieos.com/?q=" + utils::UrlEncode(out.email) + "&t=email");
-    out.osint_links.emplace_back("Keys.OpenPGP.org", "https://keys.openpgp.org/search?q=" + utils::UrlEncode(out.email));
-    out.osint_links.emplace_back("Ubuntu PGP Index", "https://keyserver.ubuntu.com/pks/lookup?search=" + utils::UrlEncode(out.email) + "&fingerprint=on&op=index");
+    out.osint_links.emplace_back("Yandex: Соцсети / Площадки",
+                                 "https://" + ya_dom + "/search/?text=" +
+                                 utils::UrlEncode("(" + out.email + " | \"" + out.local_part + "\") " + ya_sites));
+    out.osint_links.emplace_back("Bing Search", "https://www.bing.com/search?q=" + q_raw_email);
+    out.osint_links.emplace_back("DuckDuckGo Search", "https://duckduckgo.com/?q=" + q_raw_email);
+    out.osint_links.emplace_back("GitHub (Логин / Код)", "https://github.com/search?q=" + utils::UrlEncode(out.local_part) + "&type=users");
+    out.osint_links.emplace_back("Google: Файлы / Утечки",
+                                 "https://www.google.com/search?q=" + utils::UrlEncode("\"" + out.email + "\" (site:pastebin.com OR filetype:pdf OR filetype:txt)") + gl_param);
+    out.osint_links.emplace_back("Gravatar Avatar Check", "https://www.gravatar.com/avatar/" + grav_hash_used + "?d=404");
+    out.osint_links.emplace_back("HaveIBeenPwned", "https://haveibeenpwned.com/unifiedsearch/" + q_raw_email);
+    out.osint_links.emplace_back("Epieos Lookup", "https://epieos.com/?q=" + q_raw_email + "&t=email");
+    out.osint_links.emplace_back("Keys.OpenPGP.org", "https://keys.openpgp.org/search?q=" + q_raw_email);
+    out.osint_links.emplace_back("Ubuntu PGP Index", "https://keyserver.ubuntu.com/pks/lookup?search=" + q_raw_email + "&fingerprint=on&op=index");
 
     return out;
 }

@@ -270,38 +270,48 @@ TelegramIntel ParseTelegramHtml(
     out.extracted_mentions.assign(mentions.begin(), mentions.end());
     out.extracted_urls.assign(urls.begin(), urls.end());
 
-    const std::string q_at = utils::UrlEncode("\"@" + out.username + "\"");
-    const std::string q_tme = utils::UrlEncode("\"t.me/" + out.username + "\"");
+    const std::string at_handle = "@" + out.username;
+    const std::string tme_handle = "t.me/" + out.username;
 
-    std::string phone_mask = "(\"+7\" OR \"89\" OR \"whatsapp\" OR \"viber\" OR \"тел\" OR \"phone\")";
-    std::string sites_mask = "(site:avito.ru OR site:hh.ru OR site:habr.com OR site:vk.com)";
+    std::string ya_phone_mask = "(\"+7\" | \"89\" | whatsapp | viber | тел | phone)";
+    std::string ya_sites_mask = "(site:avito.ru | site:hh.ru | site:habr.com | site:vk.com | site:ok.ru)";
     if (country == SearchCountry::Belarus) {
-        phone_mask = "(\"+375\" OR \"8029\" OR \"8033\" OR \"8044\" OR \"viber\" OR \"тел\")";
-        sites_mask = "(site:kufar.by OR site:onliner.by OR site:rabota.by OR site:vk.com)";
+        ya_phone_mask = "(\"+375\" | \"8029\" | \"8033\" | \"8044\" | viber | тел)";
+        ya_sites_mask = "(site:kufar.by | site:onliner.by | site:rabota.by | site:vk.com)";
     } else if (country == SearchCountry::Ukraine) {
-        phone_mask = "(\"+380\" OR \"067\" OR \"050\" OR \"093\" OR \"viber\" OR \"тел\")";
-        sites_mask = "(site:olx.ua OR site:work.ua OR site:rabota.ua OR site:prom.ua)";
+        ya_phone_mask = "(\"+380\" | \"067\" | \"050\" | \"093\" | viber | тел)";
+        ya_sites_mask = "(site:olx.ua | site:work.ua | site:rabota.ua | site:prom.ua)";
     } else if (country == SearchCountry::Kazakhstan) {
-        phone_mask = "(\"+77\" OR \"8701\" OR \"8707\" OR \"whatsapp\" OR \"тел\")";
-        sites_mask = "(site:olx.kz OR site:kolesa.kz OR site:hh.kz)";
+        ya_phone_mask = "(\"+77\" | \"8701\" | \"8707\" | whatsapp | тел)";
+        ya_sites_mask = "(site:olx.kz | site:kolesa.kz | site:hh.kz)";
     } else if (country == SearchCountry::Uzbekistan) {
-        phone_mask = "(\"+998\" OR \"90\" OR \"99\" OR \"telegram\" OR \"тел\")";
-        sites_mask = "(site:olx.uz OR site:hh.uz)";
+        ya_phone_mask = "(\"+998\" | \"90\" | \"99\" | telegram | тел)";
+        ya_sites_mask = "(site:olx.uz | site:hh.uz)";
     }
 
-    const std::string q_phone = utils::UrlEncode(phone_mask);
-    const std::string q_sites = utils::UrlEncode(sites_mask);
     const std::string gl = utils::SearchCountryGoogleGl(country);
     const std::string gl_param = gl.empty() ? "" : ("&gl=" + gl);
     const std::string ya_dom = utils::SearchCountryYandexDomain(country);
 
-    out.osint_links.emplace_back("Google: @username + Телефон", "https://www.google.com/search?q=" + q_at + "+" + q_phone + gl_param);
-    out.osint_links.emplace_back("Google: t.me/username + Телефон", "https://www.google.com/search?q=" + q_tme + "+" + q_phone + gl_param);
-    out.osint_links.emplace_back("Yandex (" + ya_dom + "): @ + Тел", "https://" + ya_dom + "/search/?text=" + q_at + "+" + q_phone);
-    out.osint_links.emplace_back("DuckDuckGo: @username + Phone", "https://duckduckgo.com/?q=" + q_at + "+phone+OR+whatsapp");
-    out.osint_links.emplace_back("Google: Объявления/Резюме", "https://www.google.com/search?q=(" + q_at + "+OR+" + q_tme + ")+" + q_sites + gl_param);
     out.osint_links.emplace_back("Открыть t.me/" + out.username, out.profile_url);
+    out.osint_links.emplace_back("Google (Все упоминания ника)",
+                                 "https://www.google.com/search?q=" +
+                                 utils::UrlEncode("\"" + at_handle + "\" OR \"" + tme_handle + "\" OR (" + out.username + " telegram)") + gl_param);
+    out.osint_links.emplace_back("Yandex (" + ya_dom + "): Ник в сети",
+                                 "https://" + ya_dom + "/search/?text=" +
+                                 utils::UrlEncode("\"" + at_handle + "\" | \"" + tme_handle + "\" | (" + out.username + " telegram)"));
+    out.osint_links.emplace_back("Bing Search",
+                                 "https://www.bing.com/search?q=" + utils::UrlEncode("\"" + at_handle + "\" OR \"" + tme_handle + "\""));
+    out.osint_links.emplace_back("DuckDuckGo Search",
+                                 "https://duckduckgo.com/?q=" + utils::UrlEncode("\"" + at_handle + "\" OR \"" + tme_handle + "\""));
+    out.osint_links.emplace_back("Yandex: Соцсети и Доски",
+                                 "https://" + ya_dom + "/search/?text=" +
+                                 utils::UrlEncode("(\"" + at_handle + "\" | \"" + tme_handle + "\" | \"" + out.username + "\") " + ya_sites_mask));
+    out.osint_links.emplace_back("Yandex: Ник + Контакт/Тел",
+                                 "https://" + ya_dom + "/search/?text=" +
+                                 utils::UrlEncode("(\"" + at_handle + "\" | \"" + tme_handle + "\") " + ya_phone_mask));
     out.osint_links.emplace_back("TGStat", "https://tgstat.ru/channel/@" + out.username);
+    out.osint_links.emplace_back("Telemetr", "https://telemetr.me/@" + out.username);
 
     return out;
 }

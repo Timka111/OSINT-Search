@@ -64,11 +64,6 @@ HttpResponse ExecuteWinHttp(
     const auto t0 = std::chrono::steady_clock::now();
     res.final_url = std::string(url);
 
-    auto record_latency = [&]() {
-        const auto t1 = std::chrono::steady_clock::now();
-        res.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-    };
-
     if (opts.cancel_flag && opts.cancel_flag->load()) {
         res.error_message = "Cancelled";
         return res;
@@ -100,163 +95,175 @@ HttpResponse ExecuteWinHttp(
     const std::wstring wua = utils::Utf8ToWide(
         opts.user_agent.empty() ? "OSINT-Search/2.0" : opts.user_agent);
 
-    HINTERNET hSession = WinHttpOpen(
-        wua.c_str(),
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-        WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
-        0);
-    if (!hSession) {
-        hSession = WinHttpOpen(
+    auto run_attempt = [&](DWORD access_type) -> HttpResponse {
+        HttpResponse attempt;
+        attempt.final_url = std::string(url);
+
+        HINTERNET hSession = WinHttpOpen(
             wua.c_str(),
-            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            access_type,
             WINHTTP_NO_PROXY_NAME,
             WINHTTP_NO_PROXY_BYPASS,
             0);
-    }
-    if (!hSession) {
-        res.error_message = WinHttpErrorString(GetLastError());
-        record_latency();
-        return res;
-    }
+        if (!hSession) {
+            attempt.error_message = WinHttpErrorString(GetLastError());
+            const auto t1 = std::chrono::steady_clock::now();
+            attempt.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+            return attempt;
+        }
 
-    HINTERNET hConnect = nullptr;
-    HINTERNET hRequest = nullptr;
-    auto cleanup = [&]() {
-        if (hRequest) WinHttpCloseHandle(hRequest);
-        if (hConnect) WinHttpCloseHandle(hConnect);
-        if (hSession) WinHttpCloseHandle(hSession);
-    };
+        HINTERNET hConnect = nullptr;
+        HINTERNET hRequest = nullptr;
+        auto cleanup = [&]() {
+            if (hRequest) WinHttpCloseHandle(hRequest);
+            if (hConnect) WinHttpCloseHandle(hConnect);
+            if (hSession) WinHttpCloseHandle(hSession);
+        };
 
-    const int timeout = opts.timeout_ms > 500 ? opts.timeout_ms : 3000;
-    const int connect_timeout = std::min(timeout, 4500);
-    WinHttpSetTimeouts(hSession, 3000, connect_timeout, timeout, timeout);
+        const int timeout = opts.timeout_ms > 500 ? opts.timeout_ms : 6000;
+        const int resolve_timeout = std::clamp(timeout, 4000, 8000);
+        const int connect_timeout = std::clamp(timeout, 4500, 9000);
+        WinHttpSetTimeouts(hSession, resolve_timeout, connect_timeout, timeout, timeout);
 
-    hConnect = WinHttpConnect(hSession, uc.lpszHostName, uc.nPort, 0);
-    if (!hConnect) {
-        res.error_message = WinHttpErrorString(GetLastError());
-        record_latency();
-        cleanup();
-        return res;
-    }
+        hConnect = WinHttpConnect(hSession, uc.lpszHostName, uc.nPort, 0);
+        if (!hConnect) {
+            attempt.error_message = WinHttpErrorString(GetLastError());
+            const auto t1 = std::chrono::steady_clock::now();
+            attempt.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+            cleanup();
+            return attempt;
+        }
 
-    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    const wchar_t* req_path = (uc.lpszUrlPath && uc.lpszUrlPath[0] != L'\0') ? uc.lpszUrlPath : L"/";
-    hRequest = WinHttpOpenRequest(
-        hConnect,
-        verb,
-        req_path,
-        nullptr,
-        WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES,
-        flags);
-    if (!hRequest) {
-        res.error_message = WinHttpErrorString(GetLastError());
-        record_latency();
-        cleanup();
-        return res;
-    }
+        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        const wchar_t* req_path = (uc.lpszUrlPath && uc.lpszUrlPath[0] != L'\0') ? uc.lpszUrlPath : L"/";
+        hRequest = WinHttpOpenRequest(
+            hConnect,
+            verb,
+            req_path,
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            flags);
+        if (!hRequest) {
+            attempt.error_message = WinHttpErrorString(GetLastError());
+            const auto t1 = std::chrono::steady_clock::now();
+            attempt.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+            cleanup();
+            return attempt;
+        }
 
-    DWORD redirect_policy = opts.follow_redirects
-        ? WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
-        : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
+        DWORD redirect_policy = opts.follow_redirects
+            ? WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
+            : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
 
 #ifdef WINHTTP_OPTION_DECOMPRESSION
-    DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+        DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
 #endif
 
-    if (!WinHttpSendRequest(
-            hRequest,
-            extra_headers.c_str(),
-            static_cast<DWORD>(extra_headers.size()),
-            const_cast<void*>(post_data),
-            post_size,
-            post_size,
-            0)) {
-        res.error_message = WinHttpErrorString(GetLastError());
-        record_latency();
-        cleanup();
-        return res;
-    }
-
-    if (!WinHttpReceiveResponse(hRequest, nullptr)) {
-        res.error_message = WinHttpErrorString(GetLastError());
-        record_latency();
-        cleanup();
-        return res;
-    }
-
-    DWORD status_code = 0;
-    DWORD status_size = sizeof(status_code);
-    if (WinHttpQueryHeaders(
-            hRequest,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX,
-            &status_code,
-            &status_size,
-            WINHTTP_NO_HEADER_INDEX)) {
-        res.status_code = static_cast<int>(status_code);
-    }
-
-    DWORD final_url_bytes = 0;
-    WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, nullptr, &final_url_bytes);
-    if (final_url_bytes > 0) {
-        std::wstring final_w(final_url_bytes / sizeof(wchar_t), L'\0');
-        if (WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, final_w.data(), &final_url_bytes)) {
-            while (!final_w.empty() && final_w.back() == L'\0') final_w.pop_back();
-            res.final_url = utils::WideToUtf8(final_w);
+        if (!WinHttpSendRequest(
+                hRequest,
+                extra_headers.c_str(),
+                static_cast<DWORD>(extra_headers.size()),
+                const_cast<void*>(post_data),
+                post_size,
+                post_size,
+                0)) {
+            attempt.error_message = WinHttpErrorString(GetLastError());
+            const auto t1 = std::chrono::steady_clock::now();
+            attempt.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+            cleanup();
+            return attempt;
         }
-    }
 
-    DWORD raw_hdr_bytes = 0;
-    WinHttpQueryHeaders(
-        hRequest,
-        WINHTTP_QUERY_RAW_HEADERS_CRLF,
-        WINHTTP_HEADER_NAME_BY_INDEX,
-        nullptr,
-        &raw_hdr_bytes,
-        WINHTTP_NO_HEADER_INDEX);
-    if (raw_hdr_bytes > 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-        std::wstring raw_hdr(raw_hdr_bytes / sizeof(wchar_t), L'\0');
+        if (!WinHttpReceiveResponse(hRequest, nullptr)) {
+            attempt.error_message = WinHttpErrorString(GetLastError());
+            const auto t1 = std::chrono::steady_clock::now();
+            attempt.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+            cleanup();
+            return attempt;
+        }
+
+        DWORD status_code = 0;
+        DWORD status_size = sizeof(status_code);
         if (WinHttpQueryHeaders(
                 hRequest,
-                WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 WINHTTP_HEADER_NAME_BY_INDEX,
-                raw_hdr.data(),
-                &raw_hdr_bytes,
+                &status_code,
+                &status_size,
                 WINHTTP_NO_HEADER_INDEX)) {
-            ParseRawHeaders(raw_hdr, res.headers);
+            attempt.status_code = static_cast<int>(status_code);
         }
-    }
 
-    std::string body;
-    std::vector<char> chunk(16384);
-    DWORD available = 0;
-    while (WinHttpQueryDataAvailable(hRequest, &available) && available > 0) {
-        if (opts.cancel_flag && opts.cancel_flag->load()) {
-            res.error_message = "Cancelled";
-            cleanup();
-            return res;
+        DWORD final_url_bytes = 0;
+        WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, nullptr, &final_url_bytes);
+        if (final_url_bytes > 0) {
+            std::wstring final_w(final_url_bytes / sizeof(wchar_t), L'\0');
+            if (WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, final_w.data(), &final_url_bytes)) {
+                while (!final_w.empty() && final_w.back() == L'\0') final_w.pop_back();
+                attempt.final_url = utils::WideToUtf8(final_w);
+            }
         }
-        DWORD to_read = available > chunk.size() ? static_cast<DWORD>(chunk.size()) : available;
-        DWORD read_bytes = 0;
-        if (!WinHttpReadData(hRequest, chunk.data(), to_read, &read_bytes) || read_bytes == 0) {
-            break;
-        }
-        if (body.size() + read_bytes > opts.max_body_bytes) {
-            size_t take = opts.max_body_bytes > body.size() ? opts.max_body_bytes - body.size() : 0;
-            body.append(chunk.data(), take);
-            break;
-        }
-        body.append(chunk.data(), read_bytes);
-    }
 
-    res.body = std::move(body);
-    res.ok = true;
-    record_latency();
-    cleanup();
+        DWORD raw_hdr_bytes = 0;
+        WinHttpQueryHeaders(
+            hRequest,
+            WINHTTP_QUERY_RAW_HEADERS_CRLF,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            nullptr,
+            &raw_hdr_bytes,
+            WINHTTP_NO_HEADER_INDEX);
+        if (raw_hdr_bytes > 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+            std::wstring raw_hdr(raw_hdr_bytes / sizeof(wchar_t), L'\0');
+            if (WinHttpQueryHeaders(
+                    hRequest,
+                    WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                    WINHTTP_HEADER_NAME_BY_INDEX,
+                    raw_hdr.data(),
+                    &raw_hdr_bytes,
+                    WINHTTP_NO_HEADER_INDEX)) {
+                ParseRawHeaders(raw_hdr, attempt.headers);
+            }
+        }
+
+        std::string body;
+        std::vector<char> chunk(16384);
+        DWORD available = 0;
+        while (WinHttpQueryDataAvailable(hRequest, &available) && available > 0) {
+            if (opts.cancel_flag && opts.cancel_flag->load()) {
+                attempt.error_message = "Cancelled";
+                const auto t1 = std::chrono::steady_clock::now();
+                attempt.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+                cleanup();
+                return attempt;
+            }
+            DWORD to_read = available > chunk.size() ? static_cast<DWORD>(chunk.size()) : available;
+            DWORD read_bytes = 0;
+            if (!WinHttpReadData(hRequest, chunk.data(), to_read, &read_bytes) || read_bytes == 0) {
+                break;
+            }
+            if (body.size() + read_bytes > opts.max_body_bytes) {
+                size_t take = opts.max_body_bytes > body.size() ? opts.max_body_bytes - body.size() : 0;
+                body.append(chunk.data(), take);
+                break;
+            }
+            body.append(chunk.data(), read_bytes);
+        }
+
+        attempt.body = std::move(body);
+        attempt.ok = true;
+        const auto t1 = std::chrono::steady_clock::now();
+        attempt.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        cleanup();
+        return attempt;
+    };
+
+    res = run_attempt(WINHTTP_ACCESS_TYPE_DEFAULT_PROXY);
+    if (!res.ok && res.status_code == 0 && !(opts.cancel_flag && opts.cancel_flag->load())) {
+        res = run_attempt(WINHTTP_ACCESS_TYPE_NO_PROXY);
+    }
     return res;
 }
 

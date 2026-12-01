@@ -1261,8 +1261,6 @@ ImageIntel AnalyzeAndReverseSearchImage(
             const std::string enc = utils::UrlEncode(out.uploaded_url);
             out.reverse_links.emplace_back("Yandex Images (Reverse)", "https://yandex.ru/images/search?rpt=imageview&url=" + enc);
             out.reverse_links.emplace_back("Yandex Similar (Faces/Objects)", "https://yandex.ru/images/search?rpt=imagelike&url=" + enc);
-            out.reverse_links.emplace_back("Yandex -> VK (vk.com)", "https://yandex.ru/images/search?rpt=imageview&url=" + enc + "&site=vk.com");
-            out.reverse_links.emplace_back("Yandex -> OK (ok.ru)", "https://yandex.ru/images/search?rpt=imageview&url=" + enc + "&site=ok.ru");
             out.reverse_links.emplace_back("Google Lens (Reverse)", "https://lens.google.com/uploadbyurl?url=" + enc);
             out.reverse_links.emplace_back("Bing Visual Search", "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:" + enc);
             out.reverse_links.emplace_back("TinEye Search", "https://tineye.com/search?url=" + enc);

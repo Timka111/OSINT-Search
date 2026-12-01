@@ -53,6 +53,17 @@ enum class LogLevel {
     Err
 };
 
+struct EmailBreachRecord {
+    std::string source;
+    std::string domain;
+    std::string date;
+    long long record_count = 0;
+    std::string industry;
+    std::string password_risk;
+    std::string exposed_data;
+    std::string details;
+};
+
 struct PhoneIntel {
     std::string raw_input;
     std::string normalized_e164;
@@ -69,6 +80,11 @@ struct PhoneIntel {
     std::string line_type;
     std::string timezone;
     std::string notes;
+
+    bool breach_checked = false;
+    int leakcheck_count = 0;
+    std::vector<std::string> exposed_fields;
+    std::vector<EmailBreachRecord> breaches;
 
     std::vector<std::pair<std::string, std::string>> osint_links;
 };
@@ -98,13 +114,6 @@ struct UsernameHit {
     std::string avatar_url;
     std::string extra_info;
     std::string error_detail;
-};
-
-struct EmailBreachRecord {
-    std::string source;
-    std::string date;
-    std::string exposed_data;
-    std::string details;
 };
 
 struct EmailPgpKeyInfo {
@@ -177,6 +186,9 @@ struct EmailIntel {
 
     std::vector<std::pair<std::string, std::string>> webfinger_links;
     std::vector<std::string> github_accounts;
+    std::vector<std::string> github_commit_handles;
+    std::string reputation_summary;
+    std::vector<std::string> reputation_profiles;
     std::vector<std::pair<std::string, std::string>> osint_links;
 };
 
@@ -225,6 +237,7 @@ struct NetworkIntel {
     bool has_robots_txt = false;
     bool has_security_txt = false;
     std::vector<std::pair<std::string, std::string>> security_headers;
+    std::vector<std::pair<std::string, std::string>> osint_links;
 };
 
 struct FragmentMatch {
@@ -396,6 +409,12 @@ struct LogEntry {
     std::string message;
 };
 
+struct GraphPivotLink {
+    std::string from_key;
+    std::string to_key;
+    std::string relation;
+};
+
 struct ScanSession {
     int id = 0;
     std::string timestamp;
@@ -407,6 +426,13 @@ struct ScanSession {
     PhoneIntel phone;
 
     std::vector<UsernameHit> username_hits;
+    bool username_exposure_checked = false;
+    int username_leakcheck_count = 0;
+    std::vector<std::string> username_exposed_fields;
+    std::vector<EmailBreachRecord> username_breaches;
+    bool username_stealer_found = false;
+    std::string username_stealer_summary;
+    std::vector<EmailStealerEntry> username_stealer_entries;
 
     bool has_email = false;
     EmailIntel email;
@@ -422,6 +448,8 @@ struct ScanSession {
 
     bool has_geoint = false;
     GeoIntIntel geoint;
+
+    std::vector<GraphPivotLink> pivot_links;
 };
 
 struct AppSettings {
@@ -433,6 +461,7 @@ struct AppSettings {
     bool enable_online_geo = true;
     bool enable_whois = true;
     bool enable_crt_sh = true;
+    bool enable_auto_chain = true;
     bool show_only_hits = false;
     std::string user_agent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

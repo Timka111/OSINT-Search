@@ -152,6 +152,22 @@ void TestPhoneOsint() {
     }
     assert(has_social_dork);
 
+    auto by_flex = phone::AnalyzePhoneNumber("+375333630802", SearchCountry::Belarus);
+    bool has_kufar_direct = false;
+    bool has_yandex_pipe = false;
+    bool has_tail = false;
+    for (const auto& l : by_flex.osint_links) {
+        if (l.second == "https://www.kufar.by/l?query=375333630802") has_kufar_direct = true;
+        if (l.second.find("yandex.by") != std::string::npos) {
+            assert(l.second.find("+OR+") == std::string::npos);
+            if (l.second.find("%7C") != std::string::npos) has_yandex_pipe = true;
+        }
+        if (l.second.find("363-08-02") != std::string::npos) has_tail = true;
+    }
+    assert(has_kufar_direct);
+    assert(has_yandex_pipe);
+    assert(has_tail);
+
     auto de_local = phone::AnalyzePhoneNumber("0151 12345678", SearchCountry::Germany);
     assert(de_local.valid_format);
     assert(de_local.normalized_e164 == "+4915112345678");
@@ -403,14 +419,20 @@ void TestTelegramOsint() {
     bool tg_has_by_site = false;
     bool tg_has_yandex_by = false;
     bool tg_has_375_dork = false;
+    bool tg_has_broad = false;
     for (const auto& l : tg_by.osint_links) {
         if (l.second.find("kufar.by") != std::string::npos) tg_has_by_site = true;
-        if (l.second.find("yandex.by") != std::string::npos) tg_has_yandex_by = true;
+        if (l.second.find("yandex.by") != std::string::npos) {
+            assert(l.second.find("+OR+") == std::string::npos);
+            tg_has_yandex_by = true;
+        }
         if (l.second.find("8029") != std::string::npos) tg_has_375_dork = true;
+        if (l.second.find("test_chan+telegram") != std::string::npos) tg_has_broad = true;
     }
     assert(tg_has_by_site);
     assert(tg_has_yandex_by);
     assert(tg_has_375_dork);
+    assert(tg_has_broad);
 
     std::cout << "[PASS] TestTelegramOsint\n";
 }

@@ -1311,7 +1311,7 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
         ImGui::TextColored(colors::NeonGreen, ">> SYSTEM READY FOR OSINT COLLECTION");
         if (mono_big_font_) ImGui::PopFont();
         ImGui::Spacing();
-        ImGui::BulletText("Phone Intel: выбор страны поиска (BY, RU, UA, KZ и 120+ стран), коды DEF/ABC, форматы и локальные площадки.");
+        ImGui::BulletText("Phone Intel: выбор страны поиска (BY, RU, UA, KZ и 180+ стран), коды DEF/ABC, форматы и локальные площадки.");
         ImGui::BulletText("Username Hunter: параллельный поиск по %zu+ площадкам и JSON API.", platforms_.size());
         ImGui::BulletText("Email & Hash: MX/SPF/DMARC/DKIM/BIMI, базы утечек (XposedOrNot + LeakCheck + Cavalier), PGP-ключи, Gravatar/WebFinger и дорки.");
         ImGui::BulletText("Net / WHOIS: DNS, мульти-провайдер GeoIP/ASN, WHOIS порт 43, RDAP и поддомены из CT-логов crt.sh.");
@@ -1471,7 +1471,9 @@ void AppGui::RenderTabPhone(const ScanSession& s) {
 }
 
 void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
-    DrawSectionHeader("03", "USERNAME HUNTER (70+ PLATFORMS & PUBLIC APIs)", mono_font_);
+    char uh_title[96];
+    std::snprintf(uh_title, sizeof(uh_title), "USERNAME HUNTER (%zu PLATFORMS & PUBLIC APIs)", platforms_.size());
+    DrawSectionHeader("03", uh_title, mono_font_);
 
     static char u_buf[128] = "torvalds";
     ImGui::SetNextItemWidth(240.0f * ui_scale_);
@@ -1629,6 +1631,28 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
         }
     } else {
         ImGui::TextColored(colors::TextMuted, "Кликните по строке в таблице слева, чтобы просмотреть извлеченные метаданные профиля.");
+    }
+
+    std::string pivot_u = utils::Trim(
+        (s.kind == TargetKind::Username && !s.target.empty()) ? std::string_view(s.target) : std::string_view(u_buf));
+    if (!pivot_u.empty() && pivot_u.front() == '@') pivot_u.erase(pivot_u.begin());
+    if (!pivot_u.empty()) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        const std::string enc_u = utils::UrlEncode(pivot_u);
+        const std::string ya_dom = utils::SearchCountryYandexDomain(settings_.country);
+        const std::string gl = utils::SearchCountryGoogleGl(settings_.country);
+        const std::string gl_param = gl.empty() ? "" : ("&gl=" + gl);
+        std::vector<std::pair<std::string, std::string>> u_links = {
+            {"Google: Ник", "https://www.google.com/search?q=" + utils::UrlEncode("\"@" + pivot_u + "\" OR \"" + pivot_u + "\"") + gl_param},
+            {"Yandex: Ник", "https://" + ya_dom + "/search/?text=" + utils::UrlEncode("\"" + pivot_u + "\" | \"@" + pivot_u + "\"")},
+            {"Bing Search", "https://www.bing.com/search?q=" + utils::UrlEncode("\"" + pivot_u + "\"")},
+            {"DuckDuckGo", "https://duckduckgo.com/?q=" + utils::UrlEncode("\"" + pivot_u + "\"")},
+            {"VK (Люди)", "https://vk.com/search?c[section]=people&c[q]=" + enc_u},
+            {"GitHub Search", "https://github.com/search?q=" + enc_u + "&type=users"}
+        };
+        RenderPivotLinks(u_links);
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -2031,6 +2055,9 @@ void AppGui::RenderTabNetWhois(const ScanSession& s) {
         ImGui::EndChild();
         ImGui::PopStyleColor();
     }
+
+    ImGui::Spacing();
+    RenderPivotLinks(n.osint_links);
 
     ImGui::EndChild();
     ImGui::PopStyleColor();

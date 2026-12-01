@@ -441,6 +441,24 @@ NetworkIntel AnalyzeDomainOrIp(
         out.has_security_txt = (sec.ok && sec.status_code == 200 && !sec.body.empty());
     }
 
+    const std::string enc = utils::UrlEncode(out.target);
+    const std::string ya_dom = utils::SearchCountryYandexDomain(settings.country);
+    const std::string gl = utils::SearchCountryGoogleGl(settings.country);
+    const std::string gl_param = gl.empty() ? "" : ("&gl=" + gl);
+    const std::string idx_q = utils::UrlEncode(out.is_ip ? out.target : ("site:" + out.target));
+
+    out.osint_links.emplace_back("Shodan", "https://www.shodan.io/search?query=" + enc);
+    out.osint_links.emplace_back("Censys", "https://search.censys.io/search?resource=hosts&q=" + enc);
+    out.osint_links.emplace_back(
+        "VirusTotal",
+        std::string(out.is_ip ? "https://www.virustotal.com/gui/ip-address/" : "https://www.virustotal.com/gui/domain/") + enc);
+    if (!out.is_ip) {
+        out.osint_links.emplace_back("crt.sh", "https://crt.sh/?q=" + enc);
+        out.osint_links.emplace_back("Wayback Machine", "https://web.archive.org/web/*/" + enc);
+    }
+    out.osint_links.emplace_back("Google (Индекс)", "https://www.google.com/search?q=" + idx_q + gl_param);
+    out.osint_links.emplace_back("Yandex (" + ya_dom + ")", "https://" + ya_dom + "/search/?text=" + idx_q);
+
     return out;
 }
 
