@@ -35,19 +35,23 @@ enum class NavTab {
 };
 
 struct GraphNode {
+    std::string key;
     std::string label;
     std::string sublabel;
     std::string url;
+    std::string details;
     ImVec2 pos{0, 0};
     ImVec4 color{0, 1, 0.6f, 1};
     float radius = 14.0f;
     bool is_root = false;
+    int depth = 0;
 };
 
 struct GraphEdge {
     size_t from = 0;
     size_t to = 0;
     ImVec4 color{0, 0.9f, 1.0f, 0.4f};
+    std::string relation;
 };
 
 struct ScanTask {
@@ -85,6 +89,11 @@ private:
     };
 
     void StartScan(TargetKind forced_kind, const std::string& raw_target);
+    void StartChainPivot(
+        TargetKind pivot_kind,
+        const std::string& raw_target,
+        const std::string& from_key,
+        const std::string& relation);
     void StartImageScan(bool upload_reverse_search, const std::string& local_folder);
     void StartGeoIntScan(const geoint::GeoIntRequest& req);
     void AbortTask(int task_id);
@@ -138,11 +147,15 @@ private:
     char image_path_buf_[512]{};
     char local_folder_buf_[512]{};
     char geo_clues_buf_[256]{};
+    char phone_chain_buf_[160]{};
+    char graph_chain_buf_[256]{};
     PendingDialog pending_dialog_ = PendingDialog::None;
     std::string pending_dropped_path_;
     bool reverse_upload_enabled_ = true;
     int selected_category_idx_ = 0;
     int selected_hit_idx_ = -1;
+    int selected_email_breach_idx_ = 0;
+    int graph_chain_kind_idx_ = 0;
     bool show_console_ = true;
     bool auto_scroll_log_ = true;
     std::string status_toast_;
@@ -177,6 +190,7 @@ private:
     std::vector<GraphNode> graph_nodes_;
     std::vector<GraphEdge> graph_edges_;
     int graph_session_id_ = -1;
+    size_t graph_data_sig_ = 0;
 
     AppSettings settings_;
     std::vector<PlatformSpec> platforms_;

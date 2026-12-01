@@ -460,10 +460,14 @@ void TestEmailOsint() {
     assert(em.gravatar_job == "Lead Dev @ Acme");
     assert(em.gravatar_accounts.size() == 2);
 
+    assert(email::NormalizeBreachKey("Crunchbase (crunchbase.com)") == "crunchbase");
+    assert(email::NormalizeBreachKey("Crunchbase.com") == "crunchbase");
+    assert(email::StripHtmlTags("<a href=\"https://x\">Yahoo</a> &amp; Co") == "Yahoo & Co");
+
     const std::string xon_json = R"({
         "BreachMetrics": {"risk": [{"risk_label": "High", "risk_score": 82}]},
         "ExposedBreaches": {"breaches_details": [
-            {"breach": "Adobe", "domain": "adobe.com", "xposed_date": "2013", "xposed_data": "Emails;Passwords", "details": "Leak dump"}
+            {"breach": "Adobe", "domain": "adobe.com", "xposed_date": "2013", "xposed_records": 152445165, "industry": "Software", "password_risk": "easytocrack", "xposed_data": "Emails;Passwords", "details": "Leak dump"}
         ]}
     })";
     email::ParseXposedOrNotAnalyticsJson(xon_json, em);
@@ -471,20 +475,24 @@ void TestEmailOsint() {
     assert(em.risk_label == "High");
     assert(em.risk_score == 82);
     assert(em.breaches.size() == 1);
+    assert(em.breaches[0].record_count == 152445165);
+    assert(em.breaches[0].industry == "Software");
 
     const std::string lc_json = R"({
         "success": true,
         "found": 2,
         "fields": ["password", "phone", "username"],
         "sources": [
-            {"name": "Adobe", "date": "2013-10"},
+            {"name": "Adobe.com", "date": "2013-10"},
             {"name": "Canva", "date": "2019-05"}
         ]
     })";
     email::ParseLeakCheckJson(lc_json, em);
     assert(em.leakcheck_count == 2);
     assert(em.exposed_fields.size() == 3);
-    assert(em.breaches.size() == 3 || em.breaches.size() == 2);
+    assert(em.breaches.size() == 2);
+    assert(em.breaches[0].exposed_data == "Emails;Passwords");
+    assert(em.breaches[0].details == "Leak dump");
 
     const std::string hr_json = R"({
         "message": "Found",
@@ -707,19 +715,30 @@ void RunLiveSmokeTest() {
     std::cout << "  - Upload URL=" << (up_url.empty() ? ("FAILED: " + up_err) : up_url) << "\n";
     assert(up_url.rfind("http", 0) == 0);
 
-    std::cout << "[LIVE] Testing Email OSINT (DNS, Breaches, Stealers, PGP, Gravatar)...\n";
+    std::cout << "[LIVE] Testing Email OSINT (DNS, Breaches + 1800+ Catalog, Stealers, PGP, Gravatar)...\n";
     auto em = email::AnalyzeEmail("octocat@github.com", settings, nullptr);
     assert(em.syntax_valid);
     assert(!em.mx_records.empty());
     assert(!em.candidate_usernames.empty());
     assert(!em.osint_links.empty());
     std::cout << "  - octocat@github.com provider=" << em.provider_hint
+              << " catalog=" << email::GetCachedBreachCatalogSize()
               << " breachChecked=" << em.breach_checked
               << " stealerChecked=" << em.stealer_intel_checked
               << " breaches=" << em.breaches.size()
               << " risk=" << (em.risk_label.empty() ? "N/A" : em.risk_label)
-              << " pgp=" << em.pgp_keys.size()
-              << " Cavalier=" << em.stealer_intel_summary << "\n";
+              << " pgp=" << em.pgp_keys.size() << "\n";
+    if (!em.breaches.empty()) {
+        std::cout << "  - Sample breach: " << em.breaches[0].source
+                  << " [" << em.breaches[0].date << "] -> " << em.breaches[0].details.substr(0, 80) << "\n";
+    }
+
+    std::cout << "[LIVE] Testing Phone Breach Enrichment (+79165550199)...\n";
+    auto ph_live = phone::AnalyzePhoneNumber("+79165550199", SearchCountry::Russia);
+    phone::EnrichPhoneBreachesOnline(ph_live, settings, nullptr);
+    std::cout << "  - Phone breachChecked=" << ph_live.breach_checked
+              << " leakcheckCount=" << ph_live.leakcheck_count
+              << " breaches=" << ph_live.breaches.size() << "\n";
 
     std::cout << "[LIVE] Testing Domain/IP OSINT (8.8.8.8)...\n";
     auto net_ip = network::AnalyzeDomainOrIp("8.8.8.8", settings, nullptr);

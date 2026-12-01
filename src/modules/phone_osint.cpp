@@ -1,4 +1,5 @@
 #include "modules/phone_osint.hpp"
+#include "modules/email_osint.hpp"
 #include "core/crypto_utils.hpp"
 
 #include <algorithm>
@@ -1098,6 +1099,35 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input, SearchCountry region_h
     }
 
     return out;
+}
+
+void EnrichPhoneBreachesOnline(
+    PhoneIntel& out,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag) {
+    const std::string digits = utils::DigitsOnly(out.normalized_e164);
+    if (digits.size() < 7 || (cancel_flag && cancel_flag->load())) return;
+
+    email::QueryLeakCheckSubject(
+        digits,
+        settings,
+        cancel_flag,
+        out.breach_checked,
+        out.leakcheck_count,
+        out.exposed_fields,
+        out.breaches);
+
+    if (out.breaches.empty() && !out.normalized_e164.empty() &&
+        out.normalized_e164 != digits && !(cancel_flag && cancel_flag->load())) {
+        email::QueryLeakCheckSubject(
+            out.normalized_e164,
+            settings,
+            cancel_flag,
+            out.breach_checked,
+            out.leakcheck_count,
+            out.exposed_fields,
+            out.breaches);
+    }
 }
 
 }

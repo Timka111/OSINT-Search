@@ -735,17 +735,22 @@ void ParseXposedOrNotCheckJson(std::string_view json_body, EmailIntel& out) {
     }
 }
 
-void ParseLeakCheckJson(std::string_view json_body, EmailIntel& out) {
+void ParseLeakCheckPayload(
+    std::string_view json_body,
+    bool& checked_out,
+    int& found_count_out,
+    std::vector<std::string>& exposed_fields_out,
+    std::vector<EmailBreachRecord>& breaches_out) {
     auto j = nlohmann::json::parse(json_body, nullptr, false);
     if (!j.is_object()) return;
     if (!jutil::GetBool(j, "success", false)) return;
 
-    out.breach_checked = true;
-    out.leakcheck_count = static_cast<int>(jutil::GetInt(j, "found", 0));
+    checked_out = true;
+    found_count_out = std::max(found_count_out, static_cast<int>(jutil::GetInt(j, "found", 0)));
 
     if (j.contains("fields") && j["fields"].is_array()) {
         for (const auto& f : j["fields"]) {
-            if (f.is_string()) AddUniqueString(out.exposed_fields, f.get<std::string>(), 40);
+            if (f.is_string()) AddUniqueString(exposed_fields_out, f.get<std::string>(), 40);
         }
     }
     if (j.contains("sources") && j["sources"].is_array()) {
@@ -755,19 +760,24 @@ void ParseLeakCheckJson(std::string_view json_body, EmailIntel& out) {
             rec.source = jutil::GetStr(s, "name", 90);
             rec.date = jutil::GetStr(s, "date", 32);
             rec.exposed_data = "LeakCheck Index";
-            AddUniqueBreach(out.breaches, rec);
+            AddUniqueBreach(breaches_out, rec);
         }
     }
 }
 
-void ParseHudsonRockJson(std::string_view json_body, EmailIntel& out) {
+void ParseHudsonRockPayload(
+    std::string_view json_body,
+    bool& checked_out,
+    bool& found_out,
+    std::string& summary_out,
+    std::vector<EmailStealerEntry>& entries_out) {
     auto j = nlohmann::json::parse(json_body, nullptr, false);
     if (!j.is_object()) return;
 
-    out.stealer_intel_checked = true;
+    checked_out = true;
     const std::string msg = jutil::GetStr(j, "message", 220);
     if (j.contains("stealers") && j["stealers"].is_array() && !j["stealers"].empty()) {
-        out.stealer_intel_found = true;
+        found_out = true;
         for (const auto& st : j["stealers"]) {
             if (!st.is_object()) continue;
             EmailStealerEntry entry;
@@ -785,16 +795,23 @@ void ParseHudsonRockJson(std::string_view json_body, EmailIntel& out) {
                     if (av.is_string()) AddUniqueString(entry.antiviruses, av.get<std::string>(), 8);
                 }
             }
-            out.stealer_entries.push_back(std::move(entry));
-            if (out.stealer_entries.size() >= 12) break;
+            entries_out.push_back(std::move(entry));
+            if (entries_out.size() >= 12) break;
         }
-        out.stealer_intel_summary = "Обнаружены заражения стиллерами (" +
-                                    std::to_string(out.stealer_entries.size()) + ")";
-        if (!msg.empty()) out.stealer_intel_summary += " — " + msg;
+        summary_out = "Обнаружены заражения стиллерами (" + std::to_string(entries_out.size()) + ")";
+        if (!msg.empty()) summary_out += " — " + msg;
     } else {
-        out.stealer_intel_found = false;
-        out.stealer_intel_summary = msg.empty() ? "В индексах стиллеров не обнаружен" : msg;
+        found_out = false;
+        summary_out = msg.empty() ? "В индексах стиллеров не обнаружен" : msg;
     }
+}
+
+void ParseLeakCheckJson(std::string_view json_body, EmailIntel& out) {
+    ParseLeakCheckPayload(json_body, out.breach_checked, out.leakcheck_count, out.exposed_fields, out.breaches);
+}
+
+void ParseHudsonRockJson(std::string_view json_body, EmailIntel& out) {
+    ParseHudsonRockPayload(json_body, out.stealer_intel_checked, out.stealer_intel_found, out.stealer_intel_summary, out.stealer_entries);
 }
 
 void ParseHkpIndex(std::string_view body,
@@ -903,6 +920,137 @@ void ParseWebFingerJson(std::string_view json_body, EmailIntel& out) {
     }
 }
 
+bool IsFreeEmailDomain(std::string_view domain) {
+    return IsFreeWebmailDomain(utils::ToLowerAscii(domain));
+}
+
+size_t GetCachedBreachCatalogSize() {
+    std::lock_guard<std::mutex> lock(g_catalog_mtx);
+    return g_catalog_count;
+}
+
+void EnrichBreachesFromCatalog(
+    std::vector<EmailBreachRecord>& breaches,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag) {
+    if (breaches.empty()) return;
+    EnsureBreachCatalogLoaded(settings, cancel_flag);
+
+    std::lock_guard<std::mutex> lock(g_catalog_mtx);
+    if (g_catalog_map.empty()) return;
+
+    for (auto& br : breaches) {
+        const std::string k1 = NormalizeBreachKey(br.source);
+        auto it = g_catalog_map.find(k1);
+        if (it == g_catalog_map.end() && !br.domain.empty()) {
+            it = g_catalog_map.find(NormalizeBreachKey(br.domain));
+        }
+        if (it == g_catalog_map.end()) continue;
+
+        const CatalogMeta& cm = it->second;
+        if (br.domain.empty() && !cm.domain.empty()) {
+            br.domain = cm.domain;
+            if (utils::ToLowerAscii(br.source) != utils::ToLowerAscii(cm.domain) &&
+                br.source.find('(') == std::string::npos) {
+                br.source += " (" + cm.domain + ")";
+            }
+        }
+        if (br.date.empty() || cm.date.size() > br.date.size()) {
+            if (!cm.date.empty()) br.date = cm.date;
+        }
+        if (br.record_count <= 0 && cm.records > 0) br.record_count = cm.records;
+        if (br.industry.empty() && !cm.industry.empty()) br.industry = cm.industry;
+        if ((br.password_risk.empty() || br.password_risk == "unknown") &&
+            !cm.password_risk.empty() && cm.password_risk != "unknown") {
+            br.password_risk = cm.password_risk;
+        }
+        if (IsGenericIndexNote(br.exposed_data) && !cm.exposed_data.empty()) {
+            br.exposed_data = cm.exposed_data;
+        } else if (br.exposed_data.empty() && !cm.exposed_data.empty()) {
+            br.exposed_data = cm.exposed_data;
+        }
+        if (br.details.empty() && !cm.description.empty()) {
+            br.details = cm.description;
+        }
+    }
+}
+
+void QueryLeakCheckSubject(
+    std::string_view subject,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag,
+    bool& checked_out,
+    int& found_count_out,
+    std::vector<std::string>& exposed_fields_out,
+    std::vector<EmailBreachRecord>& breaches_out) {
+    if (subject.empty() || (cancel_flag && cancel_flag->load())) return;
+    HttpRequestOptions opts;
+    opts.timeout_ms = settings.timeout_ms;
+    opts.user_agent = settings.user_agent;
+    opts.cancel_flag = cancel_flag;
+
+    HttpResponse r = HttpGet("https://leakcheck.io/api/public?check=" + utils::UrlEncode(subject), opts);
+    if (r.ok && r.status_code == 200) {
+        ParseLeakCheckPayload(r.body, checked_out, found_count_out, exposed_fields_out, breaches_out);
+        if (!breaches_out.empty()) {
+            EnrichBreachesFromCatalog(breaches_out, settings, cancel_flag);
+        }
+    }
+}
+
+void QueryUsernameExposure(
+    std::string_view username,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag,
+    bool& checked_out,
+    int& leakcheck_count_out,
+    std::vector<std::string>& exposed_fields_out,
+    std::vector<EmailBreachRecord>& breaches_out,
+    bool& stealer_found_out,
+    std::string& stealer_summary_out,
+    std::vector<EmailStealerEntry>& stealer_entries_out) {
+    std::string clean = utils::Trim(username);
+    if (!clean.empty() && clean.front() == '@') clean.erase(clean.begin());
+    if (clean.empty() || (cancel_flag && cancel_flag->load())) return;
+
+    HttpRequestOptions opts;
+    opts.timeout_ms = settings.timeout_ms;
+    opts.user_agent = settings.user_agent;
+    opts.cancel_flag = cancel_flag;
+
+    std::string lc_body;
+    std::string hr_body;
+    std::thread t1([&]() {
+        HttpResponse r = HttpGet("https://leakcheck.io/api/public?check=" + utils::UrlEncode(clean), opts);
+        if (r.ok && r.status_code == 200) lc_body = std::move(r.body);
+    });
+    std::thread t2([&]() {
+        HttpResponse r = HttpGet(
+            "https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-username?username=" +
+                utils::UrlEncode(clean),
+            opts);
+        if (r.ok && r.status_code == 200) hr_body = std::move(r.body);
+    });
+    std::thread t3([&]() {
+        EnsureBreachCatalogLoaded(settings, cancel_flag);
+    });
+    if (t1.joinable()) t1.join();
+    if (t2.joinable()) t2.join();
+    if (t3.joinable()) t3.join();
+
+    if (!lc_body.empty()) {
+        ParseLeakCheckPayload(lc_body, checked_out, leakcheck_count_out, exposed_fields_out, breaches_out);
+    }
+    if (!hr_body.empty()) {
+        bool hr_checked = false;
+        ParseHudsonRockPayload(hr_body, hr_checked, stealer_found_out, stealer_summary_out, stealer_entries_out);
+        if (hr_checked) checked_out = true;
+    }
+    if (!breaches_out.empty()) {
+        EnrichBreachesFromCatalog(breaches_out, settings, cancel_flag);
+    }
+}
+
 EmailIntel AnalyzeEmail(
     std::string_view raw_email,
     const AppSettings& settings,
@@ -996,10 +1144,13 @@ EmailIntel AnalyzeEmail(
     std::string grav_body;
     std::string grav_hash_used = out.md5_hash;
     std::string gh_body;
+    std::string gh_commits_body;
+    std::string er_body;
     std::string hr_body;
     std::string xon_analytics_body;
     std::string xon_check_body;
     std::string leakcheck_body;
+    std::string leakcheck_canon_body;
     bool vks_ok = false;
     std::string ubuntu_hkp_body;
     std::string proton_hkp_body;
@@ -1020,6 +1171,9 @@ EmailIntel AnalyzeEmail(
 
     std::vector<std::thread> workers;
     workers.emplace_back([&]() {
+        EnsureBreachCatalogLoaded(settings, cancel_flag);
+    });
+    workers.emplace_back([&]() {
         if (out.md5_hash.empty()) return;
         HttpResponse r = HttpGet("https://en.gravatar.com/" + out.md5_hash + ".json", req_opts);
         if (r.ok && r.status_code == 200) {
@@ -1039,6 +1193,19 @@ EmailIntel AnalyzeEmail(
             "https://api.github.com/search/users?q=" + utils::UrlEncode(out.email + " in:email");
         HttpResponse r = HttpGet(gh_url, req_opts);
         if (r.ok && r.status_code == 200) gh_body = std::move(r.body);
+    });
+    workers.emplace_back([&]() {
+        HttpRequestOptions ghc_opts = fast_opts;
+        ghc_opts.accept = "application/vnd.github+json";
+        const std::string ghc_url =
+            "https://api.github.com/search/commits?q=" +
+            utils::UrlEncode("author-email:\"" + out.email + "\"") + "&per_page=5";
+        HttpResponse r = HttpGet(ghc_url, ghc_opts);
+        if (r.ok && r.status_code == 200) gh_commits_body = std::move(r.body);
+    });
+    workers.emplace_back([&]() {
+        HttpResponse r = HttpGet("https://emailrep.io/" + utils::UrlEncode(out.email), fast_opts);
+        if (r.ok && r.status_code == 200) er_body = std::move(r.body);
     });
     workers.emplace_back([&]() {
         const std::string hr_url =
@@ -1066,6 +1233,12 @@ EmailIntel AnalyzeEmail(
             "https://leakcheck.io/api/public?check=" + utils::UrlEncode(out.email);
         HttpResponse r = HttpGet(lc_url, req_opts);
         if (r.ok && r.status_code == 200) leakcheck_body = std::move(r.body);
+        if (!out.canonical_email.empty() && out.canonical_email != out.email &&
+            !(cancel_flag && cancel_flag->load())) {
+            HttpResponse r2 = HttpGet(
+                "https://leakcheck.io/api/public?check=" + utils::UrlEncode(out.canonical_email), short_opts);
+            if (r2.ok && r2.status_code == 200) leakcheck_canon_body = std::move(r2.body);
+        }
     });
     workers.emplace_back([&]() {
         HttpResponse r = HttpGet(
@@ -1112,9 +1285,54 @@ EmailIntel AnalyzeEmail(
                 const std::string html_url = jutil::GetStr(item, "html_url", 180);
                 if (!login.empty()) {
                     out.github_accounts.push_back(login + " (" + html_url + ")");
-                    AddUniqueString(out.candidate_usernames, login, 8);
+                    AddUniqueString(out.candidate_usernames, login, 10);
                 }
             }
+        }
+    }
+
+    if (!gh_commits_body.empty()) {
+        auto jc = nlohmann::json::parse(gh_commits_body, nullptr, false);
+        if (jc.is_object() && jc.contains("items") && jc["items"].is_array()) {
+            for (const auto& item : jc["items"]) {
+                if (!item.is_object()) continue;
+                std::string login;
+                if (item.contains("author") && item["author"].is_object()) {
+                    login = jutil::GetStr(item["author"], "login", 64);
+                }
+                std::string repo;
+                if (item.contains("repository") && item["repository"].is_object()) {
+                    repo = jutil::GetStr(item["repository"], "full_name", 100);
+                }
+                if (!login.empty()) {
+                    AddUniqueString(out.candidate_usernames, login, 10);
+                    AddUniqueString(out.github_commit_handles, repo.empty() ? login : (login + " @ " + repo), 8);
+                } else if (!repo.empty()) {
+                    AddUniqueString(out.github_commit_handles, "commit @ " + repo, 8);
+                }
+            }
+        }
+    }
+
+    if (!er_body.empty()) {
+        auto je = nlohmann::json::parse(er_body, nullptr, false);
+        if (je.is_object() && je.contains("reputation")) {
+            std::string rep = jutil::GetStr(je, "reputation", 32);
+            const bool susp = jutil::GetBool(je, "suspicious", false);
+            if (je.contains("details") && je["details"].is_object()) {
+                const auto& det = je["details"];
+                const bool leaked_creds = jutil::GetBool(det, "credentials_leaked", false);
+                const bool leaked_db = jutil::GetBool(det, "data_breach", false);
+                if (susp) rep += " | Suspicious";
+                if (leaked_creds) rep += " | Creds Leaked";
+                if (leaked_db) rep += " | Data Breach";
+                if (det.contains("profiles") && det["profiles"].is_array()) {
+                    for (const auto& pr : det["profiles"]) {
+                        if (pr.is_string()) AddUniqueString(out.reputation_profiles, pr.get<std::string>(), 16);
+                    }
+                }
+            }
+            out.reputation_summary = rep;
         }
     }
 
@@ -1122,6 +1340,8 @@ EmailIntel AnalyzeEmail(
     if (!xon_analytics_body.empty()) ParseXposedOrNotAnalyticsJson(xon_analytics_body, out);
     if (!xon_check_body.empty()) ParseXposedOrNotCheckJson(xon_check_body, out);
     if (!leakcheck_body.empty()) ParseLeakCheckJson(leakcheck_body, out);
+    if (!leakcheck_canon_body.empty()) ParseLeakCheckJson(leakcheck_canon_body, out);
+    EnrichBreachesFromCatalog(out.breaches, settings, cancel_flag);
 
     out.pgp_vks_verified = vks_ok;
     if (!proton_hkp_body.empty()) {

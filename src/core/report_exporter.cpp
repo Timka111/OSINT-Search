@@ -42,6 +42,23 @@ std::string RenderJson(const ScanSession& session) {
     root["kind"] = utils::TargetKindLabel(session.kind);
     root["duration_ms"] = session.duration_ms;
 
+    auto breaches_to_json = [](const std::vector<EmailBreachRecord>& list) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& b : list) {
+            arr.push_back({
+                {"source", b.source},
+                {"domain", b.domain},
+                {"date", b.date},
+                {"record_count", b.record_count},
+                {"industry", b.industry},
+                {"password_risk", b.password_risk},
+                {"exposed_data", b.exposed_data},
+                {"details", b.details}
+            });
+        }
+        return arr;
+    };
+
     if (session.has_phone) {
         const auto& p = session.phone;
         nlohmann::json jp;
@@ -58,6 +75,9 @@ std::string RenderJson(const ScanSession& session) {
         jp["line_type"] = p.line_type;
         jp["timezone"] = p.timezone;
         jp["notes"] = p.notes;
+        jp["leakcheck_count"] = p.leakcheck_count;
+        jp["exposed_fields"] = p.exposed_fields;
+        jp["breaches"] = breaches_to_json(p.breaches);
         nlohmann::json links = nlohmann::json::array();
         for (const auto& [label, url] : p.osint_links) {
             links.push_back({{"label", label}, {"url", url}});
@@ -84,18 +104,19 @@ std::string RenderJson(const ScanSession& session) {
         }
         root["username_hits"] = arr;
     }
+    if (session.username_exposure_checked) {
+        root["username_exposure"] = {
+            {"leakcheck_count", session.username_leakcheck_count},
+            {"exposed_fields", session.username_exposed_fields},
+            {"breaches", breaches_to_json(session.username_breaches)},
+            {"stealer_found", session.username_stealer_found},
+            {"stealer_summary", session.username_stealer_summary}
+        };
+    }
 
     if (session.has_email) {
         const auto& e = session.email;
-        nlohmann::json jbreaches = nlohmann::json::array();
-        for (const auto& b : e.breaches) {
-            jbreaches.push_back({
-                {"source", b.source},
-                {"date", b.date},
-                {"exposed_data", b.exposed_data},
-                {"details", b.details}
-            });
-        }
+        nlohmann::json jbreaches = breaches_to_json(e.breaches);
         nlohmann::json jpgp = nlohmann::json::array();
         for (const auto& k : e.pgp_keys) {
             jpgp.push_back({
@@ -146,8 +167,19 @@ std::string RenderJson(const ScanSession& session) {
             {"proton_account_found", e.proton_account_found},
             {"proton_key_created", e.proton_key_created},
             {"pgp_keys", jpgp},
-            {"github_accounts", e.github_accounts}
+            {"github_accounts", e.github_accounts},
+            {"github_commit_handles", e.github_commit_handles},
+            {"reputation_summary", e.reputation_summary},
+            {"reputation_profiles", e.reputation_profiles}
         };
+    }
+
+    if (!session.pivot_links.empty()) {
+        nlohmann::json jpiv = nlohmann::json::array();
+        for (const auto& pl : session.pivot_links) {
+            jpiv.push_back({{"from", pl.from_key}, {"to", pl.to_key}, {"relation", pl.relation}});
+        }
+        root["pivot_links"] = jpiv;
     }
 
     if (session.has_network) {
@@ -327,6 +359,15 @@ std::string RenderMarkdown(const ScanSession& session) {
         for (const auto& [label, url] : p.osint_links) {
             os << "- [" << label << "](" << url << ")\n";
         }
+        if (!p.breaches.empty()) {
+            os << "\n### Phone Breaches (" << p.breaches.size() << ")\n";
+            for (const auto& b : p.breaches) {
+                os << "- **" << b.source << "** (" << (b.date.empty() ? "?" : b.date) << ")";
+                if (!b.exposed_data.empty()) os << " — " << b.exposed_data;
+                if (!b.details.empty()) os << ": " << b.details;
+                os << "\n";
+            }
+        }
         os << "\n";
     }
 
@@ -379,10 +420,12 @@ std::string RenderMarkdown(const ScanSession& session) {
                 }
                 os << "\n";
             }
-            for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 25); ++i) {
-                os << "  - " << e.breaches[i].source;
+            for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 30); ++i) {
+                os << "  - **" << e.breaches[i].source << "**";
                 if (!e.breaches[i].date.empty()) os << " (" << e.breaches[i].date << ")";
+                if (e.breaches[i].record_count > 0) os << " [" << e.breaches[i].record_count << " records]";
                 if (!e.breaches[i].exposed_data.empty()) os << " — " << e.breaches[i].exposed_data;
+                if (!e.breaches[i].details.empty()) os << " | " << e.breaches[i].details;
                 os << "\n";
             }
         }
@@ -588,13 +631,16 @@ std::string RenderHtml(const ScanSession& session) {
         }
         os << "</table>";
         if (!e.breaches.empty()) {
-            os << "<p><b>Breaches:</b> ";
-            for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 30); ++i) {
-                if (i > 0) os << ", ";
-                os << HtmlEscape(e.breaches[i].source);
-                if (!e.breaches[i].date.empty()) os << " (" << HtmlEscape(e.breaches[i].date) << ")";
+            os << "<table><tr><th>Breach DB</th><th>Date</th><th>Records</th><th>Exposed Data</th><th>Details</th></tr>";
+            for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 40); ++i) {
+                const auto& br = e.breaches[i];
+                os << "<tr><td>" << HtmlEscape(br.source) << "</td><td>"
+                   << HtmlEscape(br.date.empty() ? "-" : br.date) << "</td><td>"
+                   << (br.record_count > 0 ? std::to_string(br.record_count) : "-") << "</td><td>"
+                   << HtmlEscape(br.exposed_data.empty() ? "-" : br.exposed_data) << "</td><td>"
+                   << HtmlEscape(br.details.empty() ? "-" : br.details) << "</td></tr>";
             }
-            os << "</p>";
+            os << "</table>";
         }
         if (!e.gravatar_accounts.empty()) {
             os << "<p><b>Linked Profiles:</b> ";
