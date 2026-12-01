@@ -1,6 +1,7 @@
 #include "modules/telegram_osint.hpp"
 #include "core/crypto_utils.hpp"
 #include "core/http_client.hpp"
+#include "modules/geoint_osint.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -184,6 +185,231 @@ void ExtractMentionsAndUrls(std::string_view text, std::string_view self_user, s
     }
 }
 
+void PushUniqCap(std::vector<std::string>& dst, std::string val, size_t cap) {
+    val = utils::SanitizeSingleLine(val, 240);
+    if (val.empty()) return;
+    for (const auto& ex : dst) {
+        if (utils::ToLowerAscii(ex) == utils::ToLowerAscii(val)) return;
+    }
+    if (dst.size() < cap) dst.push_back(std::move(val));
+}
+
+bool IsIgnoredTelegramRoute(std::string_view slug_low) {
+    return slug_low.empty() || slug_low == "s" || slug_low == "share" || slug_low == "iv" ||
+           slug_low == "addstickers" || slug_low == "addemoji" || slug_low == "addlist" ||
+           slug_low == "proxy" || slug_low == "socks" || slug_low == "setlanguage" ||
+           slug_low == "bg" || slug_low == "boost" || slug_low == "giftcode";
+}
+
+void ParseChannelCounters(std::string_view channel_html, TelegramIntel& out) {
+    const std::string_view marker = "tgme_channel_info_counter";
+    size_t pos = 0;
+    while ((pos = channel_html.find(marker, pos)) != std::string_view::npos) {
+        size_t block_end = channel_html.find("</div>", pos);
+        if (block_end == std::string_view::npos) break;
+        std::string_view block = channel_html.substr(pos, block_end - pos);
+        std::string val = ExtractByClass(block, "counter_value", 32);
+        std::string typ = utils::ToLowerAscii(ExtractByClass(block, "counter_type", 32));
+        if (!val.empty() && !typ.empty()) {
+            if (typ.find("subscriber") != std::string::npos || typ.find("member") != std::string::npos) {
+                if (out.extra_counter.empty()) out.extra_counter = val + " " + typ;
+            } else if (typ.find("photo") != std::string::npos) {
+                out.photos_counter = val;
+            } else if (typ.find("video") != std::string::npos) {
+                out.videos_counter = val;
+            } else if (typ.find("file") != std::string::npos) {
+                out.files_counter = val;
+            } else if (typ.find("link") != std::string::npos) {
+                out.links_counter = val;
+            }
+        }
+        pos = block_end + 6;
+    }
+}
+
+void ExtractTmeRefsAndForwards(std::string_view html, std::string_view self_user, TelegramIntel& out) {
+    const std::string self_low = utils::ToLowerAscii(self_user);
+
+    auto inspect_tme_url = [&](std::string_view raw_url) {
+        std::string u(raw_url);
+        size_t cut = u.find_first_of("\"'<> )");
+        if (cut != std::string::npos) u.resize(cut);
+        std::string low = utils::ToLowerAscii(u);
+        size_t p = low.find("t.me/");
+        if (p == std::string::npos) return;
+        std::string rest = u.substr(p + 5);
+        std::string rest_low = low.substr(p + 5);
+        if (rest_low.rfind("s/", 0) == 0) {
+            rest = rest.substr(2);
+            rest_low = rest_low.substr(2);
+        }
+        if (rest.empty()) return;
+        if (rest[0] == '+' || rest_low.rfind("joinchat/", 0) == 0) {
+            size_t endp = rest.find_first_of("?#");
+            std::string clean_inv = "https://t.me/" + (endp == std::string::npos ? rest : rest.substr(0, endp));
+            PushUniqCap(out.invite_links, std::move(clean_inv), 12);
+            return;
+        }
+        size_t sl = rest.find('/');
+        std::string slug = (sl == std::string::npos) ? rest : rest.substr(0, sl);
+        size_t qp = slug.find_first_of("?#");
+        if (qp != std::string::npos) slug.resize(qp);
+        std::string slug_low = utils::ToLowerAscii(slug);
+        if (slug_low == self_low || slug.size() < 4 || IsIgnoredTelegramRoute(slug_low)) return;
+        for (unsigned char c : slug) {
+            if (!std::isalnum(c) && c != '_') return;
+        }
+        if (slug_low.ends_with("bot")) {
+            PushUniqCap(out.mentioned_bots, "@" + slug, 12);
+        } else {
+            PushUniqCap(out.linked_chats, "@" + slug, 16);
+        }
+    };
+
+    size_t pos = 0;
+    while ((pos = html.find("t.me/", pos)) != std::string_view::npos) {
+        size_t l = pos;
+        while (l > 0 && (std::isalpha(static_cast<unsigned char>(html[l - 1])) ||
+                         html[l - 1] == ':' || html[l - 1] == '/')) {
+            --l;
+        }
+        inspect_tme_url(html.substr(pos, 160));
+        pos += 5;
+    }
+
+    pos = 0;
+    const std::string_view fwd_marker = "tgme_widget_message_forwarded_from";
+    while ((pos = html.find(fwd_marker, pos)) != std::string_view::npos) {
+        size_t block_end = html.find("</div>", pos);
+        if (block_end == std::string_view::npos) break;
+        std::string_view block = html.substr(pos, std::min<size_t>(block_end - pos, 600));
+        size_t href_pos = block.find("href=\"");
+        std::string handle;
+        if (href_pos != std::string_view::npos) {
+            std::string_view hu = block.substr(href_pos + 6);
+            size_t qend = hu.find('"');
+            if (qend != std::string_view::npos) {
+                std::string norm = NormalizeTelegramUsername(hu.substr(0, qend));
+                if (!norm.empty() && utils::ToLowerAscii(norm) != self_low) {
+                    handle = "@" + norm;
+                }
+            }
+        }
+        if (!handle.empty()) {
+            PushUniqCap(out.forwarded_from, handle, 12);
+            PushUniqCap(out.linked_chats, handle, 16);
+        } else {
+            std::string fname = utils::SanitizeSingleLine(StripHtmlTags(block), 80);
+            if (!fname.empty()) PushUniqCap(out.forwarded_from, fname, 12);
+        }
+        pos = block_end + 6;
+    }
+
+    pos = 0;
+    const std::string_view photo_marker = "background-image:url('";
+    while ((pos = html.find(photo_marker, pos)) != std::string_view::npos) {
+        size_t ustart = pos + photo_marker.size();
+        size_t uend = html.find('\'', ustart);
+        if (uend == std::string_view::npos) break;
+        std::string u(html.substr(ustart, uend - ustart));
+        if (u.find("/img/emoji/") == std::string::npos &&
+            (u.rfind("https://", 0) == 0 || u.rfind("http://", 0) == 0)) {
+            PushUniqCap(out.media_photo_urls, std::move(u), 10);
+        }
+        pos = uend + 1;
+    }
+}
+
+void ExtractHashtagsAndCrypto(std::string_view text, TelegramIntel& out) {
+    auto is_tag_char = [](unsigned char c) {
+        return std::isalnum(c) || c == '_' || c >= 0x80;
+    };
+    auto is_b58 = [](unsigned char c) {
+        return std::isalnum(c) && c != '0' && c != 'O' && c != 'I' && c != 'l';
+    };
+    auto is_hex = [](unsigned char c) {
+        return std::isxdigit(c) != 0;
+    };
+    auto is_ton_ch = [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_';
+    };
+
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '#' && (i == 0 || std::isspace(static_cast<unsigned char>(text[i - 1])))) {
+            size_t r = i + 1;
+            while (r < text.size() && is_tag_char(static_cast<unsigned char>(text[r]))) ++r;
+            if (r - (i + 1) >= 2 && r - (i + 1) <= 48) {
+                std::string tag(text.substr(i, r - i));
+                PushUniqCap(out.hashtags, std::move(tag), 16);
+                i = r - 1;
+                continue;
+            }
+        }
+
+        const bool left_ok = (i == 0 || !std::isalnum(static_cast<unsigned char>(text[i - 1])));
+        if (!left_ok) continue;
+
+        if (i + 42 <= text.size() && text[i] == '0' && (text[i + 1] == 'x' || text[i + 1] == 'X')) {
+            size_t r = i + 2;
+            while (r < text.size() && is_hex(static_cast<unsigned char>(text[r]))) ++r;
+            if (r - i == 42 && (r >= text.size() || !std::isalnum(static_cast<unsigned char>(text[r])))) {
+                PushUniqCap(out.crypto_addresses, "ETH: " + std::string(text.substr(i, 42)), 8);
+                i = r - 1;
+                continue;
+            }
+        }
+        if (i + 34 <= text.size() && text[i] == 'T') {
+            size_t r = i + 1;
+            int digits = 0;
+            while (r < text.size() && is_b58(static_cast<unsigned char>(text[r]))) {
+                if (std::isdigit(static_cast<unsigned char>(text[r]))) ++digits;
+                ++r;
+            }
+            if (r - i == 34 && digits >= 3 && (r >= text.size() || !std::isalnum(static_cast<unsigned char>(text[r])))) {
+                PushUniqCap(out.crypto_addresses, "TRC20: " + std::string(text.substr(i, 34)), 8);
+                i = r - 1;
+                continue;
+            }
+        }
+        if (i + 40 <= text.size() && (text.compare(i, 4, "bc1q") == 0 || text.compare(i, 4, "bc1p") == 0)) {
+            size_t r = i + 4;
+            while (r < text.size() && std::isalnum(static_cast<unsigned char>(text[r]))) ++r;
+            if (r - i >= 38 && r - i <= 64 && (r >= text.size() || !std::isalnum(static_cast<unsigned char>(text[r])))) {
+                PushUniqCap(out.crypto_addresses, "BTC: " + std::string(text.substr(i, r - i)), 8);
+                i = r - 1;
+                continue;
+            }
+        }
+        if (i + 48 <= text.size() && (text.compare(i, 2, "UQ") == 0 || text.compare(i, 2, "EQ") == 0)) {
+            size_t r = i + 2;
+            int digits = 0;
+            while (r < text.size() && is_ton_ch(static_cast<unsigned char>(text[r]))) {
+                if (std::isdigit(static_cast<unsigned char>(text[r]))) ++digits;
+                ++r;
+            }
+            if (r - i == 48 && digits >= 2 && (r >= text.size() || !is_ton_ch(static_cast<unsigned char>(text[r])))) {
+                PushUniqCap(out.crypto_addresses, "TON: " + std::string(text.substr(i, 48)), 8);
+                i = r - 1;
+                continue;
+            }
+        }
+    }
+}
+
+std::string ExtractDomainFromHttpUrl(std::string_view url) {
+    size_t p = url.find("://");
+    if (p == std::string_view::npos) return {};
+    std::string_view rest = url.substr(p + 3);
+    size_t cut = rest.find_first_of("/?#:");
+    std::string host = utils::ToLowerAscii(cut == std::string_view::npos ? rest : rest.substr(0, cut));
+    if (host.rfind("www.", 0) == 0) host = host.substr(4);
+    if (host == "t.me" || host == "telegram.me" || host == "telegram.org" ||
+        host.find("telesco.pe") != std::string::npos || host.find('.') == std::string::npos) {
+        return {};
+    }
+    return host;
+}
+
 }
 
 std::string NormalizeTelegramUsername(std::string_view raw_input) {
@@ -228,6 +454,11 @@ TelegramIntel ParseTelegramHtml(
         out.bio = desc;
         out.action_label = action;
         out.avatar_url = utils::ExtractMetaContent(profile_html, "og:image");
+        out.is_verified = (profile_html.find("verified-icon") != std::string_view::npos ||
+                           channel_html.find("verified-icon") != std::string_view::npos);
+        if (!out.avatar_url.empty()) {
+            PushUniqCap(out.media_photo_urls, out.avatar_url, 10);
+        }
 
         if (utils::ContainsInsensitive(extra, "subscribers")) {
             out.entity_type = "Публичный канал";
@@ -241,9 +472,21 @@ TelegramIntel ParseTelegramHtml(
     }
 
     if (!channel_html.empty()) {
+        ParseChannelCounters(channel_html, out);
         out.recent_posts = ExtractPosts(channel_html, 20);
         if (out.bio.empty()) {
             out.bio = ExtractByClass(channel_html, "tgme_channel_info_description", 400);
+        }
+    }
+
+    if (out.exists) {
+        if (out.entity_type == "Личный аккаунт") {
+            out.visibility_note =
+                "Открытые страницы t.me не раскрывают список закрытых/общих чатов личного аккаунта — "
+                "извлечены прямые упоминания из bio и подготовлены поисковые запросы по публичным группам/архивам.";
+        } else {
+            out.visibility_note =
+                "Проанализированы био, лента t.me/s/, пересылки (forwards), связанные чаты/боты, инвайт-ссылки и локации.";
         }
     }
 
@@ -257,6 +500,10 @@ TelegramIntel ParseTelegramHtml(
         ExtractPhonesFromText(blob, phones);
         ExtractEmailsFromText(blob, emails);
         ExtractMentionsAndUrls(blob, out.username, mentions, urls);
+        ExtractHashtagsAndCrypto(blob, out);
+        for (const auto& loc : geoint::ExtractCityMentionsFromText(blob)) {
+            PushUniqCap(out.extracted_locations, loc, 10);
+        }
     };
 
     scan_blob(out.display_name);
@@ -265,10 +512,34 @@ TelegramIntel ParseTelegramHtml(
         scan_blob(post);
     }
 
+    ExtractTmeRefsAndForwards(profile_html, out.username, out);
+    if (!channel_html.empty()) {
+        ExtractTmeRefsAndForwards(channel_html, out.username, out);
+    }
+
     out.extracted_phones.assign(phones.begin(), phones.end());
     out.extracted_emails.assign(emails.begin(), emails.end());
     out.extracted_mentions.assign(mentions.begin(), mentions.end());
     out.extracted_urls.assign(urls.begin(), urls.end());
+
+    for (const auto& m : out.extracted_mentions) {
+        std::string mlow = utils::ToLowerAscii(m);
+        if (mlow.ends_with("bot")) {
+            PushUniqCap(out.mentioned_bots, m, 12);
+        } else {
+            PushUniqCap(out.linked_chats, m, 16);
+        }
+    }
+    for (const auto& u : out.extracted_urls) {
+        std::string ulow = utils::ToLowerAscii(u);
+        if (ulow.find("t.me/+") != std::string::npos || ulow.find("t.me/joinchat/") != std::string::npos) {
+            PushUniqCap(out.invite_links, u, 12);
+        }
+        std::string dom = ExtractDomainFromHttpUrl(u);
+        if (!dom.empty()) {
+            PushUniqCap(out.external_domains, std::move(dom), 10);
+        }
+    }
 
     const std::string at_handle = "@" + out.username;
     const std::string tme_handle = "t.me/" + out.username;
@@ -310,8 +581,18 @@ TelegramIntel ParseTelegramHtml(
     out.osint_links.emplace_back("Yandex: Ник + Контакт/Тел",
                                  "https://" + ya_dom + "/search/?text=" +
                                  utils::UrlEncode("(\"" + at_handle + "\" | \"" + tme_handle + "\") " + ya_phone_mask));
+    out.osint_links.emplace_back("Google: Чаты и упоминания t.me",
+                                 "https://www.google.com/search?q=" +
+                                 utils::UrlEncode("site:t.me (\"" + at_handle + "\" OR \"" + tme_handle + "\")") + gl_param);
+    out.osint_links.emplace_back("Google: Публичные посты t.me/s",
+                                 "https://www.google.com/search?q=" +
+                                 utils::UrlEncode("site:t.me/s (\"" + at_handle + "\" OR \"" + out.username + "\")") + gl_param);
+    out.osint_links.emplace_back("Yandex: TG-чаты и упоминания",
+                                 "https://" + ya_dom + "/search/?text=" +
+                                 utils::UrlEncode("(site:t.me | site:tgstat.ru | site:telemetr.me) (\"" + at_handle + "\" | \"" + tme_handle + "\")"));
     out.osint_links.emplace_back("TGStat", "https://tgstat.ru/channel/@" + out.username);
     out.osint_links.emplace_back("Telemetr", "https://telemetr.me/@" + out.username);
+    out.osint_links.emplace_back("Lyzem (TG Search)", "https://lyzem.com/search?q=" + utils::UrlEncode(out.username));
 
     return out;
 }
@@ -333,9 +614,10 @@ TelegramIntel AnalyzeTelegramProfile(
     HttpResponse prof_resp = HttpGet("https://t.me/" + utils::UrlEncode(user), opts);
     std::string chan_body;
     if (!(cancel_flag && cancel_flag->load())) {
-        if (utils::ContainsInsensitive(prof_resp.body, "tgme_page_extra") &&
-            (utils::ContainsInsensitive(prof_resp.body, "subscribers") ||
-             utils::ContainsInsensitive(prof_resp.body, "Preview channel"))) {
+        if (utils::ContainsInsensitive(prof_resp.body, "subscribers") ||
+            utils::ContainsInsensitive(prof_resp.body, "members") ||
+            utils::ContainsInsensitive(prof_resp.body, "Preview channel") ||
+            utils::ContainsInsensitive(prof_resp.body, "tgme_page_extra")) {
             HttpResponse ch_resp = HttpGet("https://t.me/s/" + utils::UrlEncode(user), opts);
             if (ch_resp.ok && ch_resp.status_code == 200) {
                 chan_body = std::move(ch_resp.body);

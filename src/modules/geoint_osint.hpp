@@ -152,4 +152,23 @@ GeoIntIntel AnalyzeGeoLocation(
     const AppSettings& settings,
     const std::atomic<bool>* cancel_flag = nullptr);
 
+std::vector<std::string> ExtractCityMentionsFromText(std::string_view text);
+
+bool FindOfflineCityCoordinates(std::string_view city_name, double& lat, double& lon, std::string& canonical_name);
+
+bool ResolvePlaceNameOnline(
+    std::string_view query,
+    SearchCountry country,
+    const AppSettings& settings,
+    GeoCoordinate& out_coord,
+    std::string& resolved_address,
+    std::vector<GeoPoiPlace>& pois_out,
+    const std::atomic<bool>* cancel_flag = nullptr);
+
+CitySocialResult SearchSocialsByCity(
+    std::string_view city_input,
+    std::string_view target_handle_hint,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag = nullptr);
+
 }

@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace osint::geoint {
@@ -1493,6 +1494,429 @@ GeoIntIntel AnalyzeGeoLocation(
     }
 
     return out;
+}
+
+namespace {
+
+std::string ToLowerUtf8(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (size_t i = 0; i < sv.size(); ++i) {
+        const unsigned char b = static_cast<unsigned char>(sv[i]);
+        if (b < 0x80) {
+            out.push_back(static_cast<char>(std::tolower(b)));
+            continue;
+        }
+        if (b == 0xD0 && i + 1 < sv.size()) {
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 1]);
+            if (b2 >= 0x90 && b2 <= 0x9F) {
+                out.push_back(static_cast<char>(0xD0));
+                out.push_back(static_cast<char>(b2 + 0x20));
+                ++i;
+                continue;
+            }
+            if (b2 >= 0xA0 && b2 <= 0xAF) {
+                out.push_back(static_cast<char>(0xD1));
+                out.push_back(static_cast<char>(b2 - 0x20));
+                ++i;
+                continue;
+            }
+            if (b2 == 0x81) {
+                out.push_back(static_cast<char>(0xD1));
+                out.push_back(static_cast<char>(0x91));
+                ++i;
+                continue;
+            }
+        }
+        out.push_back(static_cast<char>(b));
+    }
+    return out;
+}
+
+struct CityAliasEntry {
+    const char* canonical;
+    const char* token;
+    bool prefix_ok;
+};
+
+constexpr CityAliasEntry kCityAliases[] = {
+    {"Москва", "москв", true}, {"Москва", "moscow", false},
+    {"Санкт-Петербург", "санкт-петербург", true}, {"Санкт-Петербург", "петербург", true},
+    {"Санкт-Петербург", "питер", false}, {"Санкт-Петербург", "saint petersburg", false},
+    {"Санкт-Петербург", "st. petersburg", false}, {"Санкт-Петербург", "st petersburg", false},
+    {"Новосибирск", "новосибирск", true}, {"Новосибирск", "novosibirsk", false},
+    {"Екатеринбург", "екатеринбург", true}, {"Екатеринбург", "yekaterinburg", false}, {"Екатеринбург", "ekaterinburg", false},
+    {"Казань", "казан", true}, {"Казань", "kazan", false},
+    {"Нижний Новгород", "нижний новгород", false}, {"Нижний Новгород", "нижнем новгороде", false}, {"Нижний Новгород", "nizhny novgorod", false},
+    {"Самара", "самар", true}, {"Самара", "samara", false},
+    {"Краснодар", "краснодар", true}, {"Краснодар", "krasnodar", false},
+    {"Сочи", "сочи", false}, {"Сочи", "sochi", false},
+    {"Ростов-на-Дону", "ростов-на-дону", false}, {"Ростов-на-Дону", "ростове-на-дону", false}, {"Ростов-на-Дону", "rostov", false},
+    {"Уфа", "уфа", false}, {"Уфа", "уфе", false}, {"Уфа", "ufa", false},
+    {"Волгоград", "волгоград", true}, {"Волгоград", "volgograd", false},
+    {"Красноярск", "красноярск", true}, {"Красноярск", "krasnoyarsk", false},
+    {"Иркутск", "иркутск", true}, {"Иркутск", "irkutsk", false},
+    {"Владивосток", "владивосток", true}, {"Владивосток", "vladivostok", false},
+    {"Калининград", "калининград", true}, {"Калининград", "kaliningrad", false},
+    {"Мурманск", "мурманск", true}, {"Мурманск", "murmansk", false},
+    {"Минск", "минск", true}, {"Минск", "minsk", false},
+    {"Брест", "брест", true}, {"Брест", "brest", false},
+    {"Гродно", "гродн", true}, {"Гродно", "grodno", false},
+    {"Гомель", "гомел", true}, {"Гомель", "gomel", false},
+    {"Витебск", "витебск", true}, {"Витебск", "vitebsk", false},
+    {"Могилёв", "могилев", true}, {"Могилёв", "могилёв", true}, {"Могилёв", "mogilev", false},
+    {"Киев", "киев", true}, {"Киев", "kyiv", false}, {"Киев", "kiev", false},
+    {"Львов", "львов", true}, {"Львов", "lviv", false},
+    {"Одесса", "одесс", true}, {"Одесса", "odessa", false}, {"Одесса", "odesa", false},
+    {"Харьков", "харьков", true}, {"Харьков", "kharkiv", false}, {"Харьков", "kharkov", false},
+    {"Днепр", "днепр", true}, {"Днепр", "dnipro", false},
+    {"Астана", "астан", true}, {"Астана", "astana", false},
+    {"Алматы", "алмат", true}, {"Алматы", "almaty", false},
+    {"Шымкент", "шымкент", true}, {"Шымкент", "shymkent", false},
+    {"Ташкент", "ташкент", true}, {"Ташкент", "tashkent", false},
+    {"Баку", "баку", false}, {"Баку", "baku", false},
+    {"Ереван", "ереван", true}, {"Ереван", "yerevan", false},
+    {"Тбилиси", "тбилис", true}, {"Тбилиси", "tbilisi", false},
+    {"Бишкек", "бишкек", true}, {"Бишкек", "bishkek", false},
+    {"Кишинёв", "кишинев", true}, {"Кишинёв", "кишинёв", true}, {"Кишинёв", "chisinau", false},
+    {"Варшава", "варшав", true}, {"Варшава", "warsaw", false}, {"Варшава", "warszawa", false},
+    {"Краков", "краков", true}, {"Краков", "krakow", false},
+    {"Гданьск", "гданьск", true}, {"Гданьск", "gdansk", false},
+    {"Берлин", "берлин", true}, {"Берлин", "berlin", false},
+    {"Мюнхен", "мюнхен", true}, {"Мюнхен", "munich", false},
+    {"Гамбург", "гамбург", true}, {"Гамбург", "hamburg", false},
+    {"Франкфурт", "франкфурт", true}, {"Франкфурт", "frankfurt", false},
+    {"Стамбул", "стамбул", true}, {"Стамбул", "istanbul", false},
+    {"Анталья", "анталь", true}, {"Анталья", "antalya", false},
+    {"Лондон", "лондон", true}, {"Лондон", "london", false},
+    {"Нью-Йорк", "нью-йорк", true}, {"Нью-Йорк", "new york", false},
+    {"Лос-Анджелес", "лос-анджелес", true}, {"Лос-Анджелес", "los angeles", false},
+    {"Майами", "майами", false}, {"Майами", "miami", false},
+    {"Париж", "париж", true}, {"Париж", "paris", false},
+    {"Прага", "прага", false}, {"Прага", "праге", false}, {"Прага", "prague", false},
+    {"Вена", "vienna", false}, {"Вена", "в вене", false},
+    {"Рим", "rome", false},
+    {"Мадрид", "мадрид", true}, {"Мадрид", "madrid", false},
+    {"Стокгольм", "стокгольм", true}, {"Стокгольм", "stockholm", false},
+    {"Хельсинки", "хельсинки", false}, {"Хельсинки", "helsinki", false},
+    {"Рига", "рига", false}, {"Рига", "риге", false}, {"Рига", "riga", false},
+    {"Вильнюс", "вильнюс", true}, {"Вильнюс", "vilnius", false},
+    {"Дубай", "дубай", false}, {"Дубай", "дубае", false}, {"Дубай", "dubai", false},
+    {"Тель-Авив", "тель-авив", true}, {"Тель-Авив", "tel aviv", false},
+    {"Токио", "токио", false}, {"Токио", "tokyo", false},
+    {"Сеул", "сеул", true}, {"Сеул", "seoul", false},
+    {"Бангкок", "бангкок", true}, {"Бангкок", "bangkok", false},
+    {"Торонто", "торонто", false}, {"Торонто", "toronto", false},
+    {"Сидней", "сидней", true}, {"Сидней", "sydney", false}
+};
+
+bool IsWordBoundaryLeft(std::string_view s, size_t pos) {
+    if (pos == 0) return true;
+    const unsigned char c = static_cast<unsigned char>(s[pos - 1]);
+    if (c < 0x80) {
+        return !std::isalnum(c) && c != '_';
+    }
+    return false;
+}
+
+bool IsWordBoundaryRight(std::string_view s, size_t end_pos) {
+    if (end_pos >= s.size()) return true;
+    const unsigned char c = static_cast<unsigned char>(s[end_pos]);
+    if (c < 0x80) {
+        return !std::isalnum(c) && c != '_';
+    }
+    return false;
+}
+
+bool ContainsTokenWithBoundaries(std::string_view hay, std::string_view tok, bool prefix_ok) {
+    size_t pos = 0;
+    while ((pos = hay.find(tok, pos)) != std::string_view::npos) {
+        if (IsWordBoundaryLeft(hay, pos)) {
+            const size_t end_pos = pos + tok.size();
+            if (prefix_ok) {
+                size_t tail = end_pos;
+                size_t utf8_chars = 0;
+                while (tail < hay.size() && utf8_chars < 6) {
+                    const unsigned char c = static_cast<unsigned char>(hay[tail]);
+                    if (c < 0x80 && !std::isalnum(c)) break;
+                    if (c < 0x80) ++tail;
+                    else {
+                        tail += (c >= 0xF0 ? 4 : (c >= 0xE0 ? 3 : 2));
+                    }
+                    ++utf8_chars;
+                }
+                if (utf8_chars <= 3) return true;
+            } else if (IsWordBoundaryRight(hay, end_pos)) {
+                return true;
+            }
+        }
+        pos += tok.size();
+    }
+    return false;
+}
+
+}
+
+std::vector<std::string> ExtractCityMentionsFromText(std::string_view text) {
+    std::vector<std::string> found;
+    if (text.empty()) return found;
+    const std::string low = ToLowerUtf8(text);
+    for (const auto& entry : kCityAliases) {
+        if (ContainsTokenWithBoundaries(low, entry.token, entry.prefix_ok)) {
+            bool dup = false;
+            for (const auto& ex : found) {
+                if (ex == entry.canonical) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                found.emplace_back(entry.canonical);
+                if (found.size() >= 8) break;
+            }
+        }
+    }
+    return found;
+}
+
+bool FindOfflineCityCoordinates(std::string_view city_name, double& lat, double& lon, std::string& canonical_name) {
+    const std::string trimmed = utils::Trim(city_name);
+    if (trimmed.empty()) return false;
+    const std::string low = ToLowerUtf8(trimmed);
+
+    for (const auto& c : kCityRefs) {
+        if (ToLowerUtf8(c.name) == low) {
+            lat = c.lat;
+            lon = c.lon;
+            canonical_name = c.name;
+            return true;
+        }
+    }
+    for (const auto& al : kCityAliases) {
+        if (low == al.token) {
+            for (const auto& c : kCityRefs) {
+                if (std::string_view(c.name) == al.canonical) {
+                    lat = c.lat;
+                    lon = c.lon;
+                    canonical_name = c.name;
+                    return true;
+                }
+            }
+        }
+    }
+    auto mentions = ExtractCityMentionsFromText(trimmed);
+    if (!mentions.empty()) {
+        for (const auto& c : kCityRefs) {
+            if (std::string_view(c.name) == mentions.front()) {
+                lat = c.lat;
+                lon = c.lon;
+                canonical_name = c.name;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool ResolvePlaceNameOnline(
+    std::string_view query,
+    SearchCountry country,
+    const AppSettings& settings,
+    GeoCoordinate& out_coord,
+    std::string& resolved_address,
+    std::vector<GeoPoiPlace>& pois_out,
+    const std::atomic<bool>* cancel_flag) {
+    const std::string clean = utils::Trim(query);
+    if (clean.empty()) return false;
+
+    double clat = 0.0, clon = 0.0;
+    std::string canon;
+    if (FindOfflineCityCoordinates(clean, clat, clon, canon)) {
+        out_coord.lat = clat;
+        out_coord.lon = clon;
+        out_coord.label = canon;
+        out_coord.maps_url = BuildGoogleMapsUrl(clat, clon);
+        resolved_address = canon;
+    }
+
+    if (cancel_flag && cancel_flag->load()) return !out_coord.label.empty();
+
+    HttpRequestOptions opts;
+    opts.timeout_ms = std::min(settings.timeout_ms, 5500);
+    opts.user_agent = "OSINT-Search/2.0 (desktop-geoint)";
+    opts.cancel_flag = cancel_flag;
+
+    CountryBBox cbox{};
+    const bool has_cbox = GetCountryBBox(country, cbox);
+    std::string nom_url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=ru&q=" + utils::UrlEncode(clean);
+    if (has_cbox) nom_url += "&countrycodes=" + std::string(cbox.iso);
+
+    std::vector<GeoPoiPlace> places;
+    HttpResponse rn = HttpGet(nom_url, opts);
+    if (rn.ok && rn.status_code == 200) {
+        ParseNominatimSearchJson(rn.body, cbox.center_lat, cbox.center_lon, has_cbox, places);
+    }
+    if (places.empty() && !(cancel_flag && cancel_flag->load())) {
+        std::string ph_url = "https://photon.komoot.io/api/?q=" + utils::UrlEncode(clean) + "&limit=6";
+        HttpResponse rp = HttpGet(ph_url, opts);
+        if (rp.ok && rp.status_code == 200) {
+            ParsePhotonJson(rp.body, cbox.center_lat, cbox.center_lon, has_cbox, places);
+        }
+    }
+
+    if (!places.empty()) {
+        out_coord.lat = places.front().lat;
+        out_coord.lon = places.front().lon;
+        out_coord.label = !places.front().city.empty() ? places.front().city : places.front().name;
+        if (out_coord.label.empty()) out_coord.label = clean;
+        out_coord.maps_url = places.front().maps_url;
+        resolved_address = places.front().address.empty() ? out_coord.label : places.front().address;
+        for (auto& pl : places) {
+            AddUniquePoi(pois_out, std::move(pl), out_coord.lat, out_coord.lon, true);
+        }
+        return true;
+    }
+
+    return !out_coord.label.empty();
+}
+
+CitySocialResult SearchSocialsByCity(
+    std::string_view city_input,
+    std::string_view target_handle_hint,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag) {
+    CitySocialResult res;
+    res.city_query = utils::Trim(city_input);
+    if (res.city_query.empty()) return res;
+
+    GeoCoordinate coord;
+    std::string addr;
+    std::vector<GeoPoiPlace> pois;
+    if (ResolvePlaceNameOnline(res.city_query, settings.country, settings, coord, addr, pois, cancel_flag)) {
+        res.resolved_name = coord.label.empty() ? res.city_query : coord.label;
+        res.country = !pois.empty() ? pois.front().country : "";
+        res.lat = coord.lat;
+        res.lon = coord.lon;
+        res.has_coord = (std::abs(coord.lat) > 0.0001 || std::abs(coord.lon) > 0.0001);
+        res.maps_url = coord.maps_url;
+    } else {
+        res.resolved_name = res.city_query;
+    }
+
+    if (cancel_flag && cancel_flag->load()) return res;
+
+    HttpRequestOptions opts;
+    opts.timeout_ms = std::min(settings.timeout_ms, 5500);
+    opts.user_agent = settings.user_agent;
+    opts.cancel_flag = cancel_flag;
+
+    const std::string handle = utils::Trim(target_handle_hint);
+    const std::string city_term = res.resolved_name.empty() ? res.city_query : res.resolved_name;
+    const std::string q_combo = handle.empty() ? city_term : (handle + " " + city_term);
+
+    std::string gh_body;
+    std::string bsky_body;
+    std::string mast_body;
+
+    std::thread t_gh([&]() {
+        std::string gh_q = handle.empty()
+            ? ("location:" + city_term)
+            : (handle + " location:" + city_term);
+        HttpResponse r = HttpGet(
+            "https://api.github.com/search/users?q=" + utils::UrlEncode(gh_q) + "&per_page=6",
+            opts);
+        if (r.ok && r.status_code == 200) {
+            auto j = nlohmann::json::parse(r.body, nullptr, false);
+            if (j.is_object() && j.contains("items") && j["items"].is_array() && j["items"].empty() && !handle.empty()) {
+                HttpResponse r2 = HttpGet(
+                    "https://api.github.com/search/users?q=" + utils::UrlEncode("location:" + city_term) + "&per_page=5",
+                    opts);
+                if (r2.ok && r2.status_code == 200) gh_body = std::move(r2.body);
+            } else {
+                gh_body = std::move(r.body);
+            }
+        }
+    });
+    std::thread t_bsky([&]() {
+        HttpResponse r = HttpGet(
+            "https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors?q=" + utils::UrlEncode(q_combo) + "&limit=5",
+            opts);
+        if (r.ok && r.status_code == 200) bsky_body = std::move(r.body);
+    });
+    std::thread t_mast([&]() {
+        HttpResponse r = HttpGet(
+            "https://mastodon.social/api/v2/search?q=" + utils::UrlEncode(q_combo) + "&type=accounts&limit=5",
+            opts);
+        if (r.ok && r.status_code == 200) mast_body = std::move(r.body);
+    });
+
+    if (t_gh.joinable()) t_gh.join();
+    if (t_bsky.joinable()) t_bsky.join();
+    if (t_mast.joinable()) t_mast.join();
+
+    if (!gh_body.empty()) {
+        auto j = nlohmann::json::parse(gh_body, nullptr, false);
+        if (j.is_object() && j.contains("items") && j["items"].is_array()) {
+            for (const auto& item : j["items"]) {
+                if (!item.is_object()) continue;
+                const std::string login = jutil::GetStr(item, "login", 64);
+                const std::string url = jutil::GetStr(item, "html_url", 180);
+                if (!login.empty()) {
+                    res.github_users.push_back(login + " (" + url + ")");
+                }
+            }
+        }
+    }
+    if (!bsky_body.empty()) {
+        auto j = nlohmann::json::parse(bsky_body, nullptr, false);
+        if (j.is_object() && j.contains("actors") && j["actors"].is_array()) {
+            for (const auto& a : j["actors"]) {
+                if (!a.is_object()) continue;
+                const std::string h = jutil::GetStr(a, "handle", 80);
+                const std::string dn = jutil::GetStr(a, "displayName", 80);
+                if (!h.empty()) {
+                    res.bluesky_users.push_back(dn.empty() ? h : (h + " [" + dn + "]"));
+                }
+            }
+        }
+    }
+    if (!mast_body.empty()) {
+        auto j = nlohmann::json::parse(mast_body, nullptr, false);
+        if (j.is_object() && j.contains("accounts") && j["accounts"].is_array()) {
+            for (const auto& a : j["accounts"]) {
+                if (!a.is_object()) continue;
+                const std::string acct = jutil::GetStr(a, "acct", 80);
+                const std::string dn = jutil::GetStr(a, "display_name", 80);
+                if (!acct.empty()) {
+                    res.mastodon_users.push_back(dn.empty() ? acct : ("@" + acct + " [" + dn + "]"));
+                }
+            }
+        }
+    }
+
+    const std::string ya_dom = utils::SearchCountryYandexDomain(settings.country);
+    const std::string gl = utils::SearchCountryGoogleGl(settings.country);
+    const std::string gl_param = gl.empty() ? "" : ("&gl=" + gl);
+    if (res.has_coord) {
+        res.osint_links.emplace_back("Google Maps (" + city_term + ")", res.maps_url);
+        res.osint_links.emplace_back("Yandex Maps (" + city_term + ")", BuildYandexMapsUrl(res.lat, res.lon));
+    }
+    res.osint_links.emplace_back(
+        "GitHub Users (" + city_term + ")",
+        "https://github.com/search?q=" + utils::UrlEncode("location:" + city_term) + "&type=users");
+    res.osint_links.emplace_back(
+        "VK Люди (" + city_term + ")",
+        "https://vk.com/search?c[section]=people&c[q]=" + utils::UrlEncode(q_combo));
+    res.osint_links.emplace_back(
+        "Telegram: Поиск по городу",
+        "https://www.google.com/search?q=" +
+            utils::UrlEncode("site:t.me \"" + city_term + "\"" + (handle.empty() ? "" : (" \"" + handle + "\""))) + gl_param);
+    res.osint_links.emplace_back(
+        "Yandex: Соцсети + " + city_term,
+        "https://" + ya_dom + "/search/?text=" +
+            utils::UrlEncode("\"" + city_term + "\" " + (handle.empty() ? "(site:vk.com | site:t.me | site:ok.ru | site:instagram.com)" : ("(\"" + handle + "\" | \"@" + handle + "\")"))));
+
+    return res;
 }
 
 }

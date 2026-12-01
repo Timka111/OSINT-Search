@@ -169,6 +169,9 @@ std::string RenderJson(const ScanSession& session) {
             {"pgp_keys", jpgp},
             {"github_accounts", e.github_accounts},
             {"github_commit_handles", e.github_commit_handles},
+            {"github_gists", e.github_gists},
+            {"domain_stealer_total", e.domain_stealer_total},
+            {"domain_stealer_summary", e.domain_stealer_summary},
             {"reputation_summary", e.reputation_summary},
             {"reputation_profiles", e.reputation_profiles}
         };
@@ -222,8 +225,80 @@ std::string RenderJson(const ScanSession& session) {
             {"http_status", n.http_status},
             {"http_server", n.http_server},
             {"page_title", n.page_title},
-            {"security_headers", jsec}
+            {"security_headers", jsec},
+            {"shodan_open_ports", n.shodan_open_ports},
+            {"shodan_vulns", n.shodan_vulns},
+            {"otx_pulse_count", n.otx_pulse_count},
+            {"ripe_prefix", n.ripe_prefix},
+            {"ripe_abuse_email", n.ripe_abuse_email},
+            {"urlscan_hits", n.urlscan_hits},
+            {"domain_stealer_total", n.domain_stealer_total},
+            {"domain_stealer_employees", n.domain_stealer_employees},
+            {"domain_stealer_users", n.domain_stealer_users}
         };
+    }
+
+    if (!session.extra_images.empty()) {
+        nlohmann::json jex = nlohmann::json::array();
+        for (const auto& im : session.extra_images) {
+            jex.push_back({
+                {"file_path", im.file_path},
+                {"width", im.width},
+                {"height", im.height},
+                {"dhash", im.dhash_hex},
+                {"has_gps", im.has_gps},
+                {"gps_lat", im.gps_lat},
+                {"gps_lon", im.gps_lon},
+                {"uploaded_url", im.uploaded_url}
+            });
+        }
+        root["extra_images"] = jex;
+    }
+
+    if (!session.geo_clues.empty()) {
+        nlohmann::json jgc = nlohmann::json::array();
+        for (const auto& gc : session.geo_clues) {
+            jgc.push_back({
+                {"place_name", gc.place_name},
+                {"source", gc.source_label},
+                {"relation", gc.relation},
+                {"has_coord", gc.has_coord},
+                {"lat", gc.lat},
+                {"lon", gc.lon},
+                {"maps_url", gc.maps_url}
+            });
+        }
+        root["geo_clues"] = jgc;
+    }
+
+    if (session.has_city_social) {
+        const auto& cs = session.city_social;
+        root["city_social"] = {
+            {"city_query", cs.city_query},
+            {"resolved_name", cs.resolved_name},
+            {"country", cs.country},
+            {"lat", cs.lat},
+            {"lon", cs.lon},
+            {"github_users", cs.github_users},
+            {"bluesky_users", cs.bluesky_users},
+            {"mastodon_users", cs.mastodon_users},
+            {"correlated_notes", cs.correlated_notes}
+        };
+    }
+
+    if (!session.custom_nodes.empty()) {
+        nlohmann::json jcn = nlohmann::json::array();
+        for (const auto& cn : session.custom_nodes) {
+            jcn.push_back({
+                {"key", cn.key},
+                {"parent", cn.parent_key},
+                {"relation", cn.relation},
+                {"label", cn.label},
+                {"details", cn.details},
+                {"url", cn.url}
+            });
+        }
+        root["custom_nodes"] = jcn;
     }
 
     if (session.has_image) {
@@ -265,13 +340,24 @@ std::string RenderJson(const ScanSession& session) {
             {"username", tg.username},
             {"profile_url", tg.profile_url},
             {"exists", tg.exists},
+            {"is_verified", tg.is_verified},
             {"entity_type", tg.entity_type},
             {"display_name", tg.display_name},
             {"extra_counter", tg.extra_counter},
+            {"photos_counter", tg.photos_counter},
+            {"videos_counter", tg.videos_counter},
             {"bio", tg.bio},
             {"extracted_phones", tg.extracted_phones},
             {"extracted_emails", tg.extracted_emails},
             {"extracted_mentions", tg.extracted_mentions},
+            {"linked_chats", tg.linked_chats},
+            {"forwarded_from", tg.forwarded_from},
+            {"invite_links", tg.invite_links},
+            {"mentioned_bots", tg.mentioned_bots},
+            {"hashtags", tg.hashtags},
+            {"crypto_addresses", tg.crypto_addresses},
+            {"extracted_locations", tg.extracted_locations},
+            {"external_domains", tg.external_domains},
             {"extracted_urls", tg.extracted_urls}
         };
     }
@@ -455,7 +541,23 @@ std::string RenderMarkdown(const ScanSession& session) {
         if (!n.creation_date.empty()) os << "- **Created:** " << n.creation_date << "\n";
         if (!n.expiry_date.empty()) os << "- **Expires:** " << n.expiry_date << "\n";
         if (!n.subdomains.empty()) {
-            os << "- **Subdomains (CT logs):** " << n.subdomains.size() << "\n";
+            os << "- **Subdomains (CT / HackerTarget):** " << n.subdomains.size() << "\n";
+        }
+        if (!n.ripe_prefix.empty() || !n.ripe_abuse_email.empty()) {
+            os << "- **RIPE:** " << n.ripe_prefix << " | Abuse: " << n.ripe_abuse_email << "\n";
+        }
+        if (!n.shodan_open_ports.empty()) {
+            os << "- **Shodan Open Ports:** ";
+            for (size_t i = 0; i < n.shodan_open_ports.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << n.shodan_open_ports[i];
+            }
+            os << "\n";
+        }
+        if (!n.otx_summary.empty()) os << "- **AlienVault OTX:** " << n.otx_summary << "\n";
+        if (n.domain_stealer_checked) {
+            os << "- **Cavalier Domain Stealers:** Total " << n.domain_stealer_total
+               << " (Employees " << n.domain_stealer_employees << ", Users " << n.domain_stealer_users << ")\n";
         }
         if (!n.whois_raw.empty()) {
             os << "\n### Raw WHOIS\n```text\n" << n.whois_raw << "\n```\n";
@@ -503,6 +605,44 @@ std::string RenderMarkdown(const ScanSession& session) {
                 os << "`" << tg.extracted_emails[i] << "`";
             }
             os << "\n";
+        }
+        if (!tg.forwarded_from.empty()) {
+            os << "- **Forwarded From:** ";
+            for (size_t i = 0; i < tg.forwarded_from.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << tg.forwarded_from[i];
+            }
+            os << "\n";
+        }
+        if (!tg.linked_chats.empty()) {
+            os << "- **Linked Chats / Communities:** ";
+            for (size_t i = 0; i < tg.linked_chats.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << tg.linked_chats[i];
+            }
+            os << "\n";
+        }
+        if (!tg.extracted_locations.empty()) {
+            os << "- **Locations in TG:** ";
+            for (size_t i = 0; i < tg.extracted_locations.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << tg.extracted_locations[i];
+            }
+            os << "\n";
+        }
+    }
+
+    if (!session.geo_clues.empty() || session.has_city_social) {
+        os << "\n## Graph Geo Clues & City Social Correlations\n\n";
+        for (const auto& gc : session.geo_clues) {
+            os << "- **" << gc.place_name << "** (" << gc.source_label << " -> " << gc.relation << ")";
+            if (!gc.maps_url.empty()) os << " [Maps](" << gc.maps_url << ")";
+            os << "\n";
+        }
+        if (session.has_city_social) {
+            const auto& cs = session.city_social;
+            os << "- **City Social Hub:** " << cs.resolved_name << " (" << cs.country << ")\n";
+            for (const auto& note : cs.correlated_notes) os << "  - " << note << "\n";
         }
     }
 
@@ -739,6 +879,28 @@ std::string RenderHtml(const ScanSession& session) {
             os << "<a href=\"" << HtmlEscape(url) << "\" target=\"_blank\">[" << HtmlEscape(label) << "]</a> &nbsp; ";
         }
         os << "</p></div>\n";
+    }
+
+    if (!session.geo_clues.empty() || session.has_city_social) {
+        os << "<div class=\"card\"><h2>GEO CLUES & CITY CORRELATIONS</h2><table>";
+        os << "<tr><th>Location</th><th>Source</th><th>Relation</th><th>Maps</th></tr>";
+        for (const auto& gc : session.geo_clues) {
+            os << "<tr><td>" << HtmlEscape(gc.place_name) << "</td><td>" << HtmlEscape(gc.source_label)
+               << "</td><td>" << HtmlEscape(gc.relation) << "</td><td>";
+            if (!gc.maps_url.empty()) {
+                os << "<a href=\"" << HtmlEscape(gc.maps_url) << "\" target=\"_blank\">Google Maps</a>";
+            }
+            os << "</td></tr>";
+        }
+        os << "</table>";
+        if (session.has_city_social && !session.city_social.correlated_notes.empty()) {
+            os << "<p><b>City Correlations (" << HtmlEscape(session.city_social.resolved_name) << "):</b><br>";
+            for (const auto& note : session.city_social.correlated_notes) {
+                os << HtmlEscape(note) << "<br>";
+            }
+            os << "</p>";
+        }
+        os << "</div>\n";
     }
 
     os << "</div></body></html>\n";

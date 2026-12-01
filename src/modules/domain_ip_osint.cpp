@@ -14,6 +14,7 @@
 #include <cctype>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 namespace osint::network {
@@ -211,34 +212,131 @@ void QueryRdap(const std::string& target, bool is_ip, const HttpRequestOptions& 
     out.rdap_country = jutil::GetStr(j, "country");
 }
 
-void QueryCrtShSubdomains(const std::string& domain, const HttpRequestOptions& req_opts, NetworkIntel& out) {
-    HttpRequestOptions crt_opts = req_opts;
-    crt_opts.timeout_ms = std::max(req_opts.timeout_ms, 8500);
-    crt_opts.max_body_bytes = 512 * 1024;
-    const std::string url = "https://crt.sh/?q=%25." + utils::UrlEncode(domain) + "&output=json";
-    HttpResponse r = HttpGet(url, crt_opts);
-    if (!r.ok || r.status_code != 200) return;
+void AddUniqDomStr(std::vector<std::string>& dst, std::string val, size_t cap) {
+    val = utils::SanitizeSingleLine(val, 180);
+    if (val.empty()) return;
+    for (const auto& ex : dst) {
+        if (utils::ToLowerAscii(ex) == utils::ToLowerAscii(val)) return;
+    }
+    if (dst.size() < cap) dst.push_back(std::move(val));
+}
 
-    auto j = nlohmann::json::parse(r.body, nullptr, false);
-    if (!j.is_array()) return;
-
-    std::set<std::string> uniq;
-    for (const auto& entry : j) {
-        if (!entry.is_object()) continue;
-        std::string names = jutil::GetStr(entry, "name_value", 300);
-        std::istringstream iss(names);
-        std::string item;
-        while (iss >> item) {
-            std::string low = utils::ToLowerAscii(utils::Trim(item));
-            if (low.empty() || low.find('*') != std::string::npos) continue;
-            if (low.find('.') != std::string::npos) {
-                uniq.insert(low);
-            }
-            if (uniq.size() >= 60) break;
+void QueryHackerTargetSubdomains(const std::string& domain, const HttpRequestOptions& req_opts, std::set<std::string>& uniq) {
+    HttpRequestOptions ht_opts = req_opts;
+    ht_opts.timeout_ms = std::min(req_opts.timeout_ms, 5500);
+    HttpResponse r = HttpGet("https://api.hackertarget.com/hostsearch/?q=" + utils::UrlEncode(domain), ht_opts);
+    if (!r.ok || r.status_code != 200 || utils::ContainsInsensitive(r.body, "API count exceeded") ||
+        utils::ContainsInsensitive(r.body, "error check")) {
+        return;
+    }
+    std::istringstream iss(r.body);
+    std::string line;
+    while (std::getline(iss, line) && uniq.size() < 80) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t comma = line.find(',');
+        if (comma == std::string::npos || comma == 0) continue;
+        std::string host = utils::ToLowerAscii(utils::Trim(line.substr(0, comma)));
+        if (host.find('.') != std::string::npos && host.find('*') == std::string::npos) {
+            uniq.insert(std::move(host));
         }
-        if (uniq.size() >= 60) break;
+    }
+}
+
+void QueryCrtShSubdomains(const std::string& domain, const HttpRequestOptions& req_opts, NetworkIntel& out) {
+    std::set<std::string> uniq(out.subdomains.begin(), out.subdomains.end());
+    std::string crt_body;
+    std::thread t_crt([&]() {
+        HttpRequestOptions crt_opts = req_opts;
+        crt_opts.timeout_ms = std::max(req_opts.timeout_ms, 7000);
+        crt_opts.max_body_bytes = 512 * 1024;
+        const std::string url = "https://crt.sh/?q=%25." + utils::UrlEncode(domain) + "&output=json";
+        HttpResponse r = HttpGet(url, crt_opts);
+        if (r.ok && r.status_code == 200) crt_body = std::move(r.body);
+    });
+    std::thread t_ht([&]() {
+        QueryHackerTargetSubdomains(domain, req_opts, uniq);
+    });
+    if (t_ht.joinable()) t_ht.join();
+    if (t_crt.joinable()) t_crt.join();
+
+    if (!crt_body.empty()) {
+        auto j = nlohmann::json::parse(crt_body, nullptr, false);
+        if (j.is_array()) {
+            for (const auto& entry : j) {
+                if (!entry.is_object()) continue;
+                std::string names = jutil::GetStr(entry, "name_value", 300);
+                std::istringstream iss(names);
+                std::string item;
+                while (iss >> item) {
+                    std::string low = utils::ToLowerAscii(utils::Trim(item));
+                    if (low.empty() || low.find('*') != std::string::npos) continue;
+                    if (low.find('.') != std::string::npos) {
+                        uniq.insert(low);
+                    }
+                    if (uniq.size() >= 80) break;
+                }
+                if (uniq.size() >= 80) break;
+            }
+        }
     }
     out.subdomains.assign(uniq.begin(), uniq.end());
+}
+
+void ParseRipeStatPayloads(std::string_view net_body, std::string_view abuse_body, NetworkIntel& out) {
+    if (!net_body.empty()) {
+        auto j = nlohmann::json::parse(net_body, nullptr, false);
+        if (j.is_object() && j.contains("data") && j["data"].is_object()) {
+            out.ripe_prefix = jutil::GetStr(j["data"], "prefix", 64);
+            if (out.asn.empty() && j["data"].contains("asns") && j["data"]["asns"].is_array() && !j["data"]["asns"].empty()) {
+                out.asn = "AS" + std::to_string(j["data"]["asns"][0].get<long long>());
+            }
+        }
+    }
+    if (!abuse_body.empty()) {
+        auto ja = nlohmann::json::parse(abuse_body, nullptr, false);
+        if (ja.is_object() && ja.contains("data") && ja["data"].is_object()) {
+            const auto& d = ja["data"];
+            if (d.contains("abuse_contacts") && d["abuse_contacts"].is_array() && !d["abuse_contacts"].empty()) {
+                if (d["abuse_contacts"][0].is_string()) {
+                    out.ripe_abuse_email = d["abuse_contacts"][0].get<std::string>();
+                }
+            }
+        }
+    }
+}
+
+void ParseOtxGeneralJson(std::string_view body, NetworkIntel& out) {
+    auto j = nlohmann::json::parse(body, nullptr, false);
+    if (!j.is_object()) return;
+    if (j.contains("pulse_info") && j["pulse_info"].is_object()) {
+        out.otx_pulse_count = static_cast<int>(jutil::GetInt(j["pulse_info"], "count", 0));
+    }
+    std::string sum = "Pulses: " + std::to_string(out.otx_pulse_count);
+    const std::string rep = jutil::GetStr(j, "reputation", 32);
+    if (!rep.empty() && rep != "0") sum += " | Rep: " + rep;
+    if (j.contains("validation") && j["validation"].is_array() && !j["validation"].empty()) {
+        const auto& v0 = j["validation"][0];
+        if (v0.is_object()) {
+            const std::string vn = jutil::GetStr(v0, "name", 48);
+            if (!vn.empty()) sum += " | " + vn;
+        }
+    }
+    out.otx_summary = sum;
+}
+
+void ParseUrlScanSearchJson(std::string_view body, NetworkIntel& out) {
+    auto j = nlohmann::json::parse(body, nullptr, false);
+    if (!j.is_object() || !j.contains("results") || !j["results"].is_array()) return;
+    for (const auto& r : j["results"]) {
+        if (!r.is_object() || !r.contains("page") || !r["page"].is_object()) continue;
+        const auto& pg = r["page"];
+        const std::string url = jutil::GetStr(pg, "url", 140);
+        const std::string ip = jutil::GetStr(pg, "ip", 48);
+        const std::string c = jutil::GetStr(pg, "country", 16);
+        std::string line = url;
+        if (!ip.empty()) line += " [" + ip + (c.empty() ? "" : ("/" + c)) + "]";
+        AddUniqDomStr(out.urlscan_hits, line, 10);
+    }
 }
 
 }
@@ -269,6 +367,87 @@ bool IsIpAddress(std::string_view target) {
     IN6_ADDR v6{};
     if (inet_pton(AF_INET6, s.c_str(), &v6) == 1) return true;
     return false;
+}
+
+void ParseShodanInternetDbJson(std::string_view json_body, NetworkIntel& out) {
+    auto j = nlohmann::json::parse(json_body, nullptr, false);
+    if (!j.is_object()) return;
+    if (j.contains("ports") && j["ports"].is_array()) {
+        for (const auto& p : j["ports"]) {
+            if (p.is_number_integer()) out.shodan_open_ports.push_back(p.get<int>());
+            if (out.shodan_open_ports.size() >= 32) break;
+        }
+    }
+    if (j.contains("hostnames") && j["hostnames"].is_array()) {
+        for (const auto& h : j["hostnames"]) {
+            if (h.is_string()) AddUniqDomStr(out.shodan_hostnames, h.get<std::string>(), 16);
+        }
+    }
+    if (j.contains("vulns") && j["vulns"].is_array()) {
+        for (const auto& v : j["vulns"]) {
+            if (v.is_string()) AddUniqDomStr(out.shodan_vulns, v.get<std::string>(), 20);
+        }
+    }
+    if (j.contains("tags") && j["tags"].is_array()) {
+        for (const auto& t : j["tags"]) {
+            if (t.is_string()) AddUniqDomStr(out.shodan_tags, t.get<std::string>(), 12);
+        }
+    }
+}
+
+void ParseHudsonRockDomainJson(std::string_view json_body, NetworkIntel& out) {
+    auto j = nlohmann::json::parse(json_body, nullptr, false);
+    if (!j.is_object()) return;
+    out.domain_stealer_checked = true;
+    out.domain_stealer_total = static_cast<int>(jutil::GetInt(j, "total", 0));
+    out.domain_stealer_employees = static_cast<int>(jutil::GetInt(j, "employees", 0));
+    out.domain_stealer_users = static_cast<int>(jutil::GetInt(j, "users", 0));
+    out.domain_stealer_third_parties = static_cast<int>(jutil::GetInt(j, "third_parties", 0));
+    std::string last = jutil::GetStr(j, "last_employee_compromised", 32);
+    if (last.empty()) last = jutil::GetStr(j, "last_user_compromised", 32);
+    if (last.size() >= 10 && last[10] == 'T') last = last.substr(0, 10);
+    out.domain_stealer_last_date = last;
+    if (j.contains("stealerFamilies") && j["stealerFamilies"].is_object()) {
+        for (auto it = j["stealerFamilies"].begin(); it != j["stealerFamilies"].end(); ++it) {
+            if (it.key() == "total" || !it.value().is_number_integer()) continue;
+            AddUniqDomStr(out.domain_stealer_families,
+                          it.key() + " (" + std::to_string(it.value().get<long long>()) + ")", 8);
+        }
+    }
+    if (j.contains("data") && j["data"].is_object()) {
+        const auto& d = j["data"];
+        for (const char* k : {"employees_urls", "users_urls"}) {
+            if (d.contains(k) && d[k].is_array()) {
+                for (const auto& item : d[k]) {
+                    if (!item.is_object()) continue;
+                    const std::string u = jutil::GetStr(item, "url", 140);
+                    const long long occ = jutil::GetInt(item, "occurrence", 0);
+                    if (!u.empty()) {
+                        AddUniqDomStr(out.domain_stealer_urls,
+                                      occ > 0 ? (u + " (" + std::to_string(occ) + "x)") : u, 12);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void QueryDomainStealerIntel(
+    std::string_view domain,
+    const AppSettings& settings,
+    NetworkIntel& out,
+    const std::atomic<bool>* cancel_flag) {
+    if (domain.empty() || (cancel_flag && cancel_flag->load())) return;
+    HttpRequestOptions opts;
+    opts.timeout_ms = std::min(settings.timeout_ms, 5500);
+    opts.user_agent = settings.user_agent;
+    opts.cancel_flag = cancel_flag;
+    HttpResponse r = HttpGet(
+        "https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-domain?domain=" + utils::UrlEncode(domain),
+        opts);
+    if (r.ok && r.status_code == 200) {
+        ParseHudsonRockDomainJson(r.body, out);
+    }
 }
 
 std::string NormalizeHostTarget(std::string_view raw_input) {
@@ -400,46 +579,99 @@ NetworkIntel AnalyzeDomainOrIp(
 
     if (cancel_flag && cancel_flag->load()) return out;
 
+    const std::string primary_ip = out.is_ip
+        ? out.target
+        : (!out.ipv4_records.empty() ? out.ipv4_records.front() : (!out.geo_ip.empty() ? out.geo_ip : std::string{}));
+
+    std::string shodan_body;
+    std::string ripe_net_body;
+    std::string ripe_abuse_body;
+    std::string otx_body;
+    std::string urlscan_body;
+
+    HttpRequestOptions fast_opts = req_opts;
+    fast_opts.timeout_ms = std::min(settings.timeout_ms, 5500);
+
+    std::vector<std::thread> threat_workers;
+    if (!primary_ip.empty() && primary_ip.find(':') == std::string::npos) {
+        threat_workers.emplace_back([&]() {
+            HttpResponse r = HttpGet("https://internetdb.shodan.io/" + utils::UrlEncode(primary_ip), fast_opts);
+            if (r.ok && r.status_code == 200) shodan_body = std::move(r.body);
+        });
+        threat_workers.emplace_back([&]() {
+            HttpResponse r1 = HttpGet("https://stat.ripe.net/data/network-info/data.json?resource=" + utils::UrlEncode(primary_ip), fast_opts);
+            if (r1.ok && r1.status_code == 200) ripe_net_body = std::move(r1.body);
+            if (!(cancel_flag && cancel_flag->load())) {
+                HttpResponse r2 = HttpGet("https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=" + utils::UrlEncode(primary_ip), fast_opts);
+                if (r2.ok && r2.status_code == 200) ripe_abuse_body = std::move(r2.body);
+            }
+        });
+    }
+    threat_workers.emplace_back([&]() {
+        const std::string otx_url = out.is_ip
+            ? ("https://otx.alienvault.com/api/v1/indicators/IPv4/" + utils::UrlEncode(out.target) + "/general")
+            : ("https://otx.alienvault.com/api/v1/indicators/domain/" + utils::UrlEncode(out.target) + "/general");
+        HttpResponse r = HttpGet(otx_url, fast_opts);
+        if (r.ok && r.status_code == 200) otx_body = std::move(r.body);
+    });
+    if (!out.is_ip) {
+        threat_workers.emplace_back([&]() {
+            QueryDomainStealerIntel(out.target, settings, out, cancel_flag);
+        });
+        threat_workers.emplace_back([&]() {
+            HttpResponse r = HttpGet("https://urlscan.io/api/v1/search/?q=domain:" + utils::UrlEncode(out.target) + "&size=5", fast_opts);
+            if (r.ok && r.status_code == 200) urlscan_body = std::move(r.body);
+        });
+    }
+
     if (!out.is_ip) {
         if (settings.enable_crt_sh) {
             QueryCrtShSubdomains(out.target, req_opts, out);
         }
 
-        if (cancel_flag && cancel_flag->load()) return out;
-
-        HttpResponse http_resp = HttpGet("https://" + out.target, req_opts);
-        if (!http_resp.ok) {
-            http_resp = HttpGet("http://" + out.target, req_opts);
-        }
-        if (http_resp.ok) {
-            out.http_status = http_resp.status_code;
-            out.page_title = utils::ExtractHtmlTitle(http_resp.body);
-            if (auto it = http_resp.headers.find("server"); it != http_resp.headers.end()) {
-                out.http_server = it->second;
+        if (!(cancel_flag && cancel_flag->load())) {
+            HttpResponse http_resp = HttpGet("https://" + out.target, req_opts);
+            if (!http_resp.ok) {
+                http_resp = HttpGet("http://" + out.target, req_opts);
             }
-            const std::pair<const char*, const char*> sec_checks[] = {
-                {"strict-transport-security", "HSTS"},
-                {"content-security-policy", "CSP"},
-                {"x-frame-options", "X-Frame-Options"},
-                {"x-content-type-options", "X-Content-Type-Options"},
-                {"cf-ray", "Cloudflare CDN"},
-                {"x-powered-by", "X-Powered-By"}
-            };
-            for (const auto& [hdr, label] : sec_checks) {
-                auto it = http_resp.headers.find(hdr);
-                if (it != http_resp.headers.end()) {
-                    out.security_headers.emplace_back(label, utils::SanitizeSingleLine(it->second, 100));
-                } else if (std::string_view(hdr) != "cf-ray" && std::string_view(hdr) != "x-powered-by") {
-                    out.security_headers.emplace_back(label, "MISSING");
+            if (http_resp.ok) {
+                out.http_status = http_resp.status_code;
+                out.page_title = utils::ExtractHtmlTitle(http_resp.body);
+                if (auto it = http_resp.headers.find("server"); it != http_resp.headers.end()) {
+                    out.http_server = it->second;
+                }
+                const std::pair<const char*, const char*> sec_checks[] = {
+                    {"strict-transport-security", "HSTS"},
+                    {"content-security-policy", "CSP"},
+                    {"x-frame-options", "X-Frame-Options"},
+                    {"x-content-type-options", "X-Content-Type-Options"},
+                    {"cf-ray", "Cloudflare CDN"},
+                    {"x-powered-by", "X-Powered-By"}
+                };
+                for (const auto& [hdr, label] : sec_checks) {
+                    auto it = http_resp.headers.find(hdr);
+                    if (it != http_resp.headers.end()) {
+                        out.security_headers.emplace_back(label, utils::SanitizeSingleLine(it->second, 100));
+                    } else if (std::string_view(hdr) != "cf-ray" && std::string_view(hdr) != "x-powered-by") {
+                        out.security_headers.emplace_back(label, "MISSING");
+                    }
                 }
             }
-        }
 
-        HttpResponse rob = HttpGet("https://" + out.target + "/robots.txt", req_opts);
-        out.has_robots_txt = (rob.ok && rob.status_code == 200 && !rob.body.empty());
-        HttpResponse sec = HttpGet("https://" + out.target + "/.well-known/security.txt", req_opts);
-        out.has_security_txt = (sec.ok && sec.status_code == 200 && !sec.body.empty());
+            HttpResponse rob = HttpGet("https://" + out.target + "/robots.txt", req_opts);
+            out.has_robots_txt = (rob.ok && rob.status_code == 200 && !rob.body.empty());
+            HttpResponse sec = HttpGet("https://" + out.target + "/.well-known/security.txt", req_opts);
+            out.has_security_txt = (sec.ok && sec.status_code == 200 && !sec.body.empty());
+        }
     }
+
+    for (auto& tw : threat_workers) {
+        if (tw.joinable()) tw.join();
+    }
+    if (!shodan_body.empty()) ParseShodanInternetDbJson(shodan_body, out);
+    if (!ripe_net_body.empty() || !ripe_abuse_body.empty()) ParseRipeStatPayloads(ripe_net_body, ripe_abuse_body, out);
+    if (!otx_body.empty()) ParseOtxGeneralJson(otx_body, out);
+    if (!urlscan_body.empty()) ParseUrlScanSearchJson(urlscan_body, out);
 
     const std::string enc = utils::UrlEncode(out.target);
     const std::string ya_dom = utils::SearchCountryYandexDomain(settings.country);
@@ -452,7 +684,11 @@ NetworkIntel AnalyzeDomainOrIp(
     out.osint_links.emplace_back(
         "VirusTotal",
         std::string(out.is_ip ? "https://www.virustotal.com/gui/ip-address/" : "https://www.virustotal.com/gui/domain/") + enc);
+    out.osint_links.emplace_back(
+        "AlienVault OTX",
+        std::string(out.is_ip ? "https://otx.alienvault.com/indicator/ip/" : "https://otx.alienvault.com/indicator/domain/") + enc);
     if (!out.is_ip) {
+        out.osint_links.emplace_back("URLScan.io", "https://urlscan.io/search/#" + enc);
         out.osint_links.emplace_back("crt.sh", "https://crt.sh/?q=" + enc);
         out.osint_links.emplace_back("Wayback Machine", "https://web.archive.org/web/*/" + enc);
     }

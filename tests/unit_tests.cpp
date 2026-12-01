@@ -398,20 +398,31 @@ void TestTelegramOsint() {
 
     const std::string prof_html =
         "<html><head><meta property=\"og:image\" content=\"https://cdn.example/a.jpg\"></head><body>"
-        "<div class=\"tgme_page_title\">Test Channel</div>"
+        "<div class=\"tgme_page_title\">Test Channel <i class=\"verified-icon\"></i></div>"
         "<div class=\"tgme_page_extra\">1 200 subscribers</div>"
-        "<div class=\"tgme_page_description\">Контакт: +7 (916) 555-01-99 или @backup_mgr, почта info@example.org</div>"
+        "<div class=\"tgme_page_description\">Контакт: +7 (916) 555-01-99 или @backup_mgr, почта info@example.org, чат https://t.me/+AbCdEf12345</div>"
         "<a class=\"tgme_action_button_new\">Preview channel</a>"
         "</body></html>";
     const std::string chan_html =
-        "<div class=\"tgme_widget_message_text\">Заказы по номеру 8 (926) 555-01-44</div>";
+        "<div class=\"tgme_channel_info_counter\"><span class=\"counter_value\">42</span><span class=\"counter_type\">photos</span></div>"
+        "<div class=\"tgme_channel_info_counter\"><span class=\"counter_value\">5</span><span class=\"counter_type\">links</span></div>"
+        "<div class=\"tgme_widget_message_forwarded_from\"><a href=\"https://t.me/partner_news\">Partner</a></div>"
+        "<div class=\"tgme_widget_message_text\">Заказы по номеру 8 (926) 555-01-44, бот @order_helper_bot, г. Минск #osint ETH 0x111122223333444455556666777788889999aaaa</div>";
 
     auto tg = telegram::ParseTelegramHtml("test_chan", prof_html, chan_html);
     assert(tg.exists);
+    assert(tg.is_verified);
+    assert(tg.photos_counter == "42");
+    assert(tg.links_counter == "5");
     assert(tg.entity_type == "Публичный канал");
     assert(tg.extracted_phones.size() == 2);
     assert(tg.extracted_emails.size() == 1 && tg.extracted_emails[0] == "info@example.org");
-    assert(tg.extracted_mentions.size() == 1 && tg.extracted_mentions[0] == "@backup_mgr");
+    assert(tg.forwarded_from.size() == 1 && tg.forwarded_from[0] == "@partner_news");
+    assert(!tg.invite_links.empty());
+    assert(!tg.mentioned_bots.empty());
+    assert(!tg.hashtags.empty() && tg.hashtags[0] == "#osint");
+    assert(!tg.crypto_addresses.empty());
+    assert(!tg.extracted_locations.empty() && tg.extracted_locations[0] == "Минск");
     assert(tg.recent_posts.size() == 1);
     assert(!tg.osint_links.empty());
 
@@ -647,6 +658,20 @@ void TestGeoIntOsint() {
     assert(!cities.empty());
     assert(cities[0].label.find("Минск") != std::string::npos);
 
+    auto extracted = geoint::ExtractCityMentionsFromText("Переехал из Минска в Warsaw, раньше жил в St. Petersburg");
+    assert(extracted.size() >= 3);
+    double clat = 0.0, clon = 0.0;
+    std::string ccanon;
+    assert(geoint::FindOfflineCityCoordinates("Minsk", clat, clon, ccanon));
+    assert(ccanon == "Минск" && std::abs(clat - 53.9) < 0.2);
+
+    NetworkIntel net_t;
+    network::ParseShodanInternetDbJson(R"({"ports":[53,443],"hostnames":["dns.google"],"vulns":["CVE-2024-0001"],"tags":["cloud"]})", net_t);
+    assert(net_t.shodan_open_ports.size() == 2);
+    assert(net_t.shodan_vulns.size() == 1);
+    network::ParseHudsonRockDomainJson(R"({"total":42,"employees":3,"users":35,"third_parties":4,"last_employee_compromised":"2026-01-15T10:00:00Z"})", net_t);
+    assert(net_t.domain_stealer_checked && net_t.domain_stealer_total == 42 && net_t.domain_stealer_employees == 3);
+
     geoint::GeoIntRequest mreq;
     mreq.year = 2026; mreq.month = 6; mreq.day = 21;
     mreq.utc_hour = 10; mreq.utc_minute = 12;
@@ -744,12 +769,22 @@ void RunLiveSmokeTest() {
     auto net_ip = network::AnalyzeDomainOrIp("8.8.8.8", settings, nullptr);
     assert(net_ip.is_ip);
     std::cout << "  - 8.8.8.8 GeoOK=" << net_ip.geo_ok << " Country=" << net_ip.country
+              << " Ports=" << net_ip.shodan_open_ports.size()
+              << " OTX=" << net_ip.otx_summary
               << " WHOIS=" << net_ip.whois_server << " RDAP=" << net_ip.rdap_handle << "\n";
 
     std::cout << "[LIVE] Testing Telegram Deep Recon (durov)...\n";
     auto tg = telegram::AnalyzeTelegramProfile("https://t.me/durov", settings, nullptr);
     assert(tg.exists);
-    std::cout << "  - Telegram @" << tg.username << " (" << tg.entity_type << ") posts=" << tg.recent_posts.size() << "\n";
+    std::cout << "  - Telegram @" << tg.username << " verified=" << tg.is_verified
+              << " (" << tg.entity_type << ") posts=" << tg.recent_posts.size()
+              << " chats=" << tg.linked_chats.size() << "\n";
+
+    std::cout << "[LIVE] Testing City -> Socials Reverse GEOINT (Minsk)...\n";
+    auto city_res = geoint::SearchSocialsByCity("Minsk", "", settings, nullptr);
+    assert(city_res.has_coord);
+    std::cout << "  - City=" << city_res.resolved_name << " github=" << city_res.github_users.size()
+              << " bluesky=" << city_res.bluesky_users.size() << " mastodon=" << city_res.mastodon_users.size() << "\n";
 
     std::cout << "[LIVE] Testing GEOINT (Landmark + Solar Curve & Cities)...\n";
     settings.country = SearchCountry::Belarus;

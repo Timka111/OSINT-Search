@@ -83,6 +83,9 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
          {"404", "Page Not Found", "User not found"}, {}, true},
         {"WakaTime", "Dev", "https://wakatime.com/@{u}", "", "",
          {"404", "Page Not Found", "User not found"}, {}, true},
+        {"Wikipedia", "Dev", "https://en.wikipedia.org/wiki/User:{u}",
+         "https://en.wikipedia.org/w/api.php?action=query&list=users&ususers={u}&usprop=editcount|registration|groups&format=json", "wikipedia",
+         {}, {}, true},
         {"Keybase", "Security", "https://keybase.io/{u}", "https://keybase.io/_/api/1.0/user/lookup.json?usernames={u}", "keybase",
          {}, {}, true},
         {"Pastebin", "Security", "https://pastebin.com/u/{u}", "", "",
@@ -138,7 +141,11 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
         {"Dailymotion", "Media", "https://www.dailymotion.com/{u}",
          "https://api.dailymotion.com/user/{u}?fields=screenname,username,description,avatar_240_url,followers_total,views_total", "dailymotion",
          {}, {}, true},
-        {"SoundCloud", "Media", "https://soundcloud.com/{u}", "", "",
+        {"TikTok", "Media", "https://www.tiktok.com/@{u}",
+         "https://www.tiktok.com/oembed?url=https://www.tiktok.com/@{u}", "oembed",
+         {}, {}, true},
+        {"SoundCloud", "Media", "https://soundcloud.com/{u}",
+         "https://soundcloud.com/oembed?format=json&url=https://soundcloud.com/{u}", "oembed",
          {"We can't find that user", "404"}, {}, true},
         {"Mixcloud", "Media", "https://www.mixcloud.com/{u}/", "https://api.mixcloud.com/{u}/", "mixcloud",
          {}, {}, true},
@@ -148,7 +155,8 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
          {"Page Not Found", "User not found"}, {}, true},
         {"Bandcamp", "Media", "https://{u}.bandcamp.com", "", "",
          {"Sorry, that something isn't here", "404"}, {}, true},
-        {"Vimeo", "Media", "https://vimeo.com/{u}", "", "",
+        {"Vimeo", "Media", "https://vimeo.com/{u}",
+         "https://vimeo.com/api/v2/{u}/info.json", "vimeo",
          {"Sorry, we couldn't find that page", "404"}, {}, true},
         {"Pinterest", "Media", "https://www.pinterest.com/{u}/", "", "",
          {"User not found", "Page not found"}, {}, true},
@@ -193,7 +201,8 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
         {"Itch.io", "Media", "https://{u}.itch.io", "", "",
          {"404", "couldn't find that page"}, {}, true},
 
-        {"Steam", "Gaming", "https://steamcommunity.com/id/{u}", "", "",
+        {"Steam", "Gaming", "https://steamcommunity.com/id/{u}",
+         "https://steamcommunity.com/id/{u}?xml=1", "steam_xml",
          {"The specified profile could not be found", "Указанный профиль не может быть найден"}, {"actual_persona_name"}, true},
         {"Chess.com", "Gaming", "https://www.chess.com/member/{u}", "https://api.chess.com/pub/player/{u}", "chess",
          {"User not found"}, {}, true},
@@ -229,6 +238,39 @@ void ParseJsonProfile(const PlatformSpec& spec, std::string_view username, std::
     auto trimmed = utils::Trim(body);
     if (trimmed.empty() || trimmed == "null") {
         hit.status = MatchStatus::NotFound;
+        return;
+    }
+
+    if (spec.json_kind == "steam_xml") {
+        auto extract_tag = [&](std::string_view tag) -> std::string {
+            const std::string open = "<" + std::string(tag) + ">";
+            const std::string close = "</" + std::string(tag) + ">";
+            const size_t p0 = trimmed.find(open);
+            if (p0 == std::string_view::npos) return {};
+            const size_t p1 = trimmed.find(close, p0 + open.size());
+            if (p1 == std::string_view::npos) return {};
+            std::string val(trimmed.substr(p0 + open.size(), p1 - p0 - open.size()));
+            if (val.rfind("<![CDATA[", 0) == 0 && val.size() >= 12 && val.compare(val.size() - 3, 3, "]]>") == 0) {
+                val = val.substr(9, val.size() - 12);
+            }
+            return utils::SanitizeSingleLine(utils::DecodeHtmlEntities(val), 220);
+        };
+        const std::string sid64 = extract_tag("steamID64");
+        if (sid64.empty() || trimmed.find("<error>") != std::string_view::npos) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = extract_tag("steamID");
+        const std::string real_name = extract_tag("realname");
+        if (!real_name.empty() && hit.display_name != real_name) {
+            hit.display_name += " (" + real_name + ")";
+        }
+        hit.location = extract_tag("location");
+        hit.bio = extract_tag("summary");
+        hit.avatar_url = extract_tag("avatarFull");
+        const std::string since = extract_tag("memberSince");
+        hit.extra_info = "SteamID64: " + sid64 + (since.empty() ? "" : (" | Since: " + since));
         return;
     }
 
@@ -619,6 +661,43 @@ void ParseJsonProfile(const PlatformSpec& spec, std::string_view username, std::
         hit.avatar_url = jutil::GetStr(j, "avatar_240_url", 260);
         hit.extra_info = "Followers: " + std::to_string(jutil::GetInt(j, "followers_total")) +
                          " | Views: " + std::to_string(jutil::GetInt(j, "views_total"));
+    } else if (kind == "oembed") {
+        if (!j.is_object() || j.contains("error") ||
+            (jutil::GetStr(j, "title").empty() && jutil::GetStr(j, "author_name").empty())) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(j, "author_name");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(j, "title");
+        hit.bio = jutil::GetStr(j, "description");
+        if (hit.bio.empty()) hit.bio = jutil::GetStr(j, "title");
+        hit.avatar_url = jutil::GetStr(j, "thumbnail_url", 260);
+        hit.extra_info = jutil::GetStr(j, "provider_name");
+    } else if (kind == "vimeo") {
+        if (!j.is_object() || !j.contains("id")) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(j, "display_name");
+        hit.bio = jutil::GetStr(j, "bio");
+        hit.location = jutil::GetStr(j, "location");
+        hit.avatar_url = jutil::GetStr(j, "portrait_large", 260);
+        hit.extra_info = "Videos: " + std::to_string(jutil::GetInt(j, "total_videos_uploaded")) +
+                         " | Created: " + jutil::GetStr(j, "created_on").substr(0, 10);
+    } else if (kind == "wikipedia") {
+        if (!j.is_object() || !j.contains("query") || !j["query"].is_object() ||
+            !j["query"].contains("users") || !j["query"]["users"].is_array() || j["query"]["users"].empty()) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        const auto& u = j["query"]["users"][0];
+        if (!u.is_object() || u.contains("missing") || !u.contains("userid")) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(u, "name");
+        hit.extra_info = "Edits: " + std::to_string(jutil::GetInt(u, "editcount")) +
+                         " | Reg: " + jutil::GetStr(u, "registration").substr(0, 10);
     }
 }
 

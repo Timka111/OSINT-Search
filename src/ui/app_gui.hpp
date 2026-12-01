@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 struct HWND__;
@@ -45,6 +46,14 @@ struct GraphNode {
     float radius = 14.0f;
     bool is_root = false;
     int depth = 0;
+    std::string image_path;
+    std::string kind_tag;
+};
+
+struct GraphThumb {
+    ID3D11ShaderResourceView* srv = nullptr;
+    int width = 0;
+    int height = 0;
 };
 
 struct GraphEdge {
@@ -85,7 +94,8 @@ private:
         OpenImage,
         SaveCrop,
         SelectFolder,
-        ExportReport
+        ExportReport,
+        AddGraphPhoto
     };
 
     void StartScan(TargetKind forced_kind, const std::string& raw_target);
@@ -96,6 +106,17 @@ private:
         const std::string& relation);
     void StartImageScan(bool upload_reverse_search, const std::string& local_folder);
     void StartGeoIntScan(const geoint::GeoIntRequest& req);
+    void AttachPhotoToGraph(const std::string& file_path, const std::string& from_key, const std::string& relation);
+    void AttachLoadedImageToGraph(image::LoadedImage img, const std::string& from_key, const std::string& relation);
+    void AttachCustomNodeToGraph(
+        const std::string& label,
+        const std::string& details,
+        const std::string& url,
+        const std::string& from_key,
+        const std::string& relation);
+    void RemoveCustomNodeFromGraph(const std::string& node_key);
+    const GraphThumb* GetOrCreateGraphThumb(const std::string& file_path);
+    void ReleaseGraphThumbs();
     void AbortTask(int task_id);
     void AbortAllTasks();
     void ReapFinishedTasks();
@@ -149,6 +170,7 @@ private:
     char geo_clues_buf_[256]{};
     char phone_chain_buf_[160]{};
     char graph_chain_buf_[256]{};
+    char graph_relation_buf_[96]{};
     PendingDialog pending_dialog_ = PendingDialog::None;
     std::string pending_dropped_path_;
     bool reverse_upload_enabled_ = true;
@@ -156,6 +178,8 @@ private:
     int selected_hit_idx_ = -1;
     int selected_email_breach_idx_ = 0;
     int graph_chain_kind_idx_ = 0;
+    std::string graph_parent_key_;
+    std::string selected_graph_node_key_;
     bool show_console_ = true;
     bool auto_scroll_log_ = true;
     std::string status_toast_;
@@ -191,6 +215,7 @@ private:
     std::vector<GraphEdge> graph_edges_;
     int graph_session_id_ = -1;
     size_t graph_data_sig_ = 0;
+    std::unordered_map<std::string, GraphThumb> graph_thumbs_;
 
     AppSettings settings_;
     std::vector<PlatformSpec> platforms_;

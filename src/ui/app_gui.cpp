@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <unordered_map>
 
@@ -55,19 +57,255 @@ size_t ComputeSessionGraphSig(const ScanSession& s) {
     mix(s.email.breaches.size());
     mix(s.email.gravatar_accounts.size());
     mix(s.email.github_accounts.size());
+    mix(s.email.github_gists.size());
     mix(static_cast<size_t>(s.has_network));
     mix(s.network.ipv4_records.size());
     mix(s.network.subdomains.size());
+    mix(s.network.shodan_open_ports.size());
+    mix(static_cast<size_t>(s.network.domain_stealer_total));
     mix(static_cast<size_t>(s.has_image));
+    mix(s.extra_images.size());
     mix(static_cast<size_t>(s.has_telegram && s.telegram.exists));
     mix(s.telegram.extracted_phones.size());
     mix(s.telegram.extracted_emails.size());
     mix(s.telegram.extracted_mentions.size());
+    mix(s.telegram.forwarded_from.size());
+    mix(s.telegram.linked_chats.size());
+    mix(s.telegram.invite_links.size());
+    mix(s.telegram.extracted_locations.size());
     mix(static_cast<size_t>(s.has_geoint));
     mix(s.geoint.matched_places.size());
+    mix(s.geo_clues.size());
+    mix(static_cast<size_t>(s.has_city_social));
+    mix(s.city_social.github_users.size() + s.city_social.bluesky_users.size() + s.city_social.mastodon_users.size());
+    mix(s.custom_nodes.size());
     mix(s.pivot_links.size());
     mix(static_cast<size_t>(s.duration_ms != 0));
     return h;
+}
+
+bool CreateDxTextureFromRgba(
+    ID3D11Device* dev,
+    const uint8_t* rgba,
+    int w,
+    int h,
+    ID3D11ShaderResourceView*& out_srv) {
+    if (!dev || !rgba || w <= 0 || h <= 0) return false;
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(w);
+    desc.Height = static_cast<UINT>(h);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA sub{};
+    sub.pSysMem = rgba;
+    sub.SysMemPitch = static_cast<UINT>(w * 4);
+
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(dev->CreateTexture2D(&desc, &sub, &tex)) || !tex) return false;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = desc.Format;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MipLevels = 1;
+    const HRESULT hr = dev->CreateShaderResourceView(tex, &srv_desc, &out_srv);
+    tex->Release();
+    return SUCCEEDED(hr) && out_srv != nullptr;
+}
+
+std::string CanonicalCityKey(std::string_view raw, std::string& display_out) {
+    std::string trimmed = utils::Trim(raw);
+    double lat = 0.0, lon = 0.0;
+    std::string canon;
+    if (geoint::FindOfflineCityCoordinates(trimmed, lat, lon, canon)) {
+        display_out = canon;
+        return "city:" + canon;
+    }
+    const size_t comma = trimmed.find(',');
+    if (comma != std::string::npos) {
+        std::string head = utils::Trim(trimmed.substr(0, comma));
+        if (head.size() >= 2 && geoint::FindOfflineCityCoordinates(head, lat, lon, canon)) {
+            display_out = canon;
+            return "city:" + canon;
+        }
+        if (head.size() >= 2) trimmed = head;
+    }
+    display_out = trimmed;
+    return "city:" + utils::ToLowerAscii(trimmed);
+}
+
+void AppendUniqueGeoClue(std::vector<GeoLocationClue>& clues, GeoLocationClue clue) {
+    if (clue.place_name.empty()) return;
+    std::string disp;
+    const std::string ckey = CanonicalCityKey(clue.place_name, disp);
+    clue.place_name = disp;
+    for (auto& ex : clues) {
+        std::string ex_disp;
+        if (CanonicalCityKey(ex.place_name, ex_disp) == ckey && ex.parent_key == clue.parent_key) {
+            if (!ex.has_coord && clue.has_coord) {
+                ex.has_coord = true;
+                ex.lat = clue.lat;
+                ex.lon = clue.lon;
+                ex.maps_url = clue.maps_url;
+            }
+            return;
+        }
+    }
+    double lat = 0.0, lon = 0.0;
+    std::string canon;
+    if (!clue.has_coord && geoint::FindOfflineCityCoordinates(clue.place_name, lat, lon, canon)) {
+        clue.has_coord = true;
+        clue.lat = lat;
+        clue.lon = lon;
+        clue.maps_url = geoint::BuildGoogleMapsUrl(lat, lon);
+    }
+    if (clues.size() < 32) clues.push_back(std::move(clue));
+}
+
+void PopulateSessionGeoClues(
+    ScanSession& s,
+    const AppSettings& cfg,
+    bool resolve_online,
+    const std::atomic<bool>* cancel_flag) {
+    s.geo_clues.clear();
+
+    if (s.has_phone && !s.phone.region.empty()) {
+        std::string pkey = "phone:" + s.phone.normalized_e164;
+        auto cities = geoint::ExtractCityMentionsFromText(s.phone.region);
+        for (const auto& c : cities) {
+            GeoLocationClue gc;
+            gc.place_name = c;
+            gc.source_label = "Phone (" + s.phone.country_iso + ")";
+            gc.parent_key = pkey;
+            gc.relation = "Регион номера";
+            gc.details = s.phone.region + (s.phone.timezone.empty() ? "" : (" | " + s.phone.timezone));
+            AppendUniqueGeoClue(s.geo_clues, std::move(gc));
+        }
+    }
+
+    for (const auto& h : s.username_hits) {
+        if (h.status != MatchStatus::Confirmed && h.status != MatchStatus::Probable) continue;
+        std::string skey = "soc:" + utils::ToLowerAscii(h.platform);
+        if (!h.location.empty()) {
+            GeoLocationClue gc;
+            gc.place_name = h.location;
+            gc.source_label = h.platform + " Profile";
+            gc.parent_key = skey;
+            gc.relation = "Локация профиля";
+            gc.details = "Профиль " + h.platform + ": " + h.location;
+            AppendUniqueGeoClue(s.geo_clues, std::move(gc));
+        }
+        for (const auto& c : geoint::ExtractCityMentionsFromText(h.bio)) {
+            GeoLocationClue gc;
+            gc.place_name = c;
+            gc.source_label = h.platform + " Bio";
+            gc.parent_key = skey;
+            gc.relation = "Город в био";
+            gc.details = h.bio;
+            AppendUniqueGeoClue(s.geo_clues, std::move(gc));
+        }
+    }
+
+    if (s.has_telegram && !s.telegram.username.empty()) {
+        const std::string tkey = "tg:" + utils::ToLowerAscii(s.telegram.username);
+        for (const auto& loc : s.telegram.extracted_locations) {
+            GeoLocationClue gc;
+            gc.place_name = loc;
+            gc.source_label = "Telegram @" + s.telegram.username;
+            gc.parent_key = tkey;
+            gc.relation = "Локация в TG";
+            gc.details = "Упомянуто в профиле/постах @" + s.telegram.username;
+            AppendUniqueGeoClue(s.geo_clues, std::move(gc));
+        }
+    }
+
+    if (s.has_email && !s.email.gravatar_location.empty()) {
+        GeoLocationClue gc;
+        gc.place_name = s.email.gravatar_location;
+        gc.source_label = "Gravatar";
+        gc.parent_key = "grav:" + s.email.md5_hash;
+        gc.relation = "Локация Gravatar";
+        gc.details = s.email.gravatar_location;
+        AppendUniqueGeoClue(s.geo_clues, std::move(gc));
+    }
+
+    if (s.has_network && s.network.geo_ok && !s.network.city.empty()) {
+        GeoLocationClue gc;
+        gc.place_name = s.network.city;
+        gc.source_label = "GeoIP (" + s.network.geo_ip + ")";
+        gc.parent_key = "domain:" + utils::ToLowerAscii(s.network.target);
+        gc.relation = "GeoIP сервер";
+        gc.lat = s.network.lat;
+        gc.lon = s.network.lon;
+        gc.has_coord = (std::abs(gc.lat) > 0.0001 || std::abs(gc.lon) > 0.0001);
+        gc.maps_url = gc.has_coord ? geoint::BuildGoogleMapsUrl(gc.lat, gc.lon) : "";
+        gc.details = s.network.country + ", " + s.network.city + " | " + s.network.asn;
+        AppendUniqueGeoClue(s.geo_clues, std::move(gc));
+    }
+
+    auto collect_img_geo = [&](const ImageIntel& im, const std::string& pkey) {
+        if (im.has_gps) {
+            char cb[64];
+            std::snprintf(cb, sizeof(cb), "%.4f, %.4f", im.gps_lat, im.gps_lon);
+            GeoLocationClue gc;
+            gc.place_name = cb;
+            gc.source_label = "Photo EXIF (" + im.file_name + ")";
+            gc.parent_key = pkey;
+            gc.relation = "GPS EXIF";
+            gc.lat = im.gps_lat;
+            gc.lon = im.gps_lon;
+            gc.has_coord = true;
+            gc.maps_url = geoint::BuildGoogleMapsUrl(im.gps_lat, im.gps_lon);
+            gc.details = "EXIF GPS файла " + im.file_name;
+            AppendUniqueGeoClue(s.geo_clues, std::move(gc));
+        }
+    };
+    if (s.has_image) collect_img_geo(s.image, "photo:main");
+    for (size_t i = 0; i < s.extra_images.size(); ++i) {
+        collect_img_geo(s.extra_images[i], "photo:extra_" + std::to_string(i));
+    }
+
+    if (s.has_geoint) {
+        const auto& g = s.geoint;
+        for (size_t i = 0; i < std::min<size_t>(g.matched_places.size(), 3); ++i) {
+            const auto& pl = g.matched_places[i];
+            GeoLocationClue gc;
+            gc.place_name = !pl.city.empty() ? pl.city : pl.name;
+            gc.source_label = "GEOINT OSM";
+            gc.parent_key = "geo_coord";
+            gc.relation = "Ориентир/Город";
+            gc.lat = pl.lat;
+            gc.lon = pl.lon;
+            gc.has_coord = true;
+            gc.maps_url = pl.maps_url;
+            gc.details = pl.name + (pl.address.empty() ? "" : (" — " + pl.address));
+            AppendUniqueGeoClue(s.geo_clues, std::move(gc));
+        }
+    }
+
+    if (resolve_online && cfg.enable_online_geo) {
+        int resolved_budget = 0;
+        for (auto& gc : s.geo_clues) {
+            if (gc.has_coord || resolved_budget >= 3) continue;
+            if (cancel_flag && cancel_flag->load()) break;
+            GeoCoordinate coord;
+            std::string addr;
+            std::vector<GeoPoiPlace> pois;
+            if (geoint::ResolvePlaceNameOnline(gc.place_name, cfg.country, cfg, coord, addr, pois, cancel_flag)) {
+                gc.has_coord = true;
+                gc.lat = coord.lat;
+                gc.lon = coord.lon;
+                gc.maps_url = coord.maps_url;
+                if (!addr.empty()) gc.details += (gc.details.empty() ? "" : "\n") + addr;
+            }
+            ++resolved_budget;
+        }
+    }
 }
 
 void AppendUniquePivotLink(
@@ -346,6 +584,7 @@ AppGui::~AppGui() {
     }
     tasks_.clear();
     ReleasePreviewTexture();
+    ReleaseGraphThumbs();
 }
 
 void AppGui::PushLog(LogLevel level, const std::string& module, const std::string& msg) {
@@ -427,6 +666,34 @@ void AppGui::ReleasePreviewTexture() {
     }
 }
 
+void AppGui::ReleaseGraphThumbs() {
+    for (auto& [k, th] : graph_thumbs_) {
+        if (th.srv) th.srv->Release();
+    }
+    graph_thumbs_.clear();
+}
+
+const GraphThumb* AppGui::GetOrCreateGraphThumb(const std::string& file_path) {
+    if (file_path.empty() || !d3d_device_) return nullptr;
+    auto it = graph_thumbs_.find(file_path);
+    if (it != graph_thumbs_.end()) {
+        return it->second.srv ? &it->second : nullptr;
+    }
+    GraphThumb entry;
+    image::LoadedImage img;
+    if (image::LoadImageRgba(file_path, img)) {
+        int tw = 0, th = 0;
+        std::vector<uint8_t> rgba;
+        image::BuildPreviewRgba(img, 144, tw, th, rgba);
+        if (CreateDxTextureFromRgba(d3d_device_, rgba.data(), tw, th, entry.srv)) {
+            entry.width = tw;
+            entry.height = th;
+        }
+    }
+    auto [ins_it, _] = graph_thumbs_.emplace(file_path, entry);
+    return ins_it->second.srv ? &ins_it->second : nullptr;
+}
+
 bool AppGui::ApplyLoadedImage(image::LoadedImage img) {
     ReleasePreviewTexture();
 
@@ -435,41 +702,8 @@ bool AppGui::ApplyLoadedImage(image::LoadedImage img) {
     std::vector<uint8_t> preview_rgba;
     image::BuildPreviewRgba(img, 2048, pw, ph, preview_rgba);
 
-    if (!d3d_device_ || pw <= 0 || ph <= 0 || preview_rgba.empty()) {
-        image_load_error_ = "Ошибка подготовки превью изображения";
-        return false;
-    }
-
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = static_cast<UINT>(pw);
-    desc.Height = static_cast<UINT>(ph);
-    desc.MipLevels = 1;
-    desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    desc.SampleDesc.Count = 1;
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-    D3D11_SUBRESOURCE_DATA sub{};
-    sub.pSysMem = preview_rgba.data();
-    sub.SysMemPitch = static_cast<UINT>(pw * 4);
-
-    ID3D11Texture2D* tex = nullptr;
-    HRESULT hr_tex = d3d_device_->CreateTexture2D(&desc, &sub, &tex);
-    if (FAILED(hr_tex) || !tex) {
-        image_load_error_ = "DirectX CreateTexture2D error";
-        PushLog(LogLevel::Err, "PHOTO", image_load_error_);
-        return false;
-    }
-
-    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
-    srv_desc.Format = desc.Format;
-    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    srv_desc.Texture2D.MipLevels = 1;
-    HRESULT hr_srv = d3d_device_->CreateShaderResourceView(tex, &srv_desc, &image_srv_);
-    tex->Release();
-    if (FAILED(hr_srv) || !image_srv_) {
-        image_load_error_ = "DirectX CreateShaderResourceView error";
+    if (!CreateDxTextureFromRgba(d3d_device_, preview_rgba.data(), pw, ph, image_srv_)) {
+        image_load_error_ = "Ошибка подготовки DirectX превью изображения";
         PushLog(LogLevel::Err, "PHOTO", image_load_error_);
         return false;
     }
@@ -637,7 +871,9 @@ void AppGui::ProcessPendingActions() {
     if (!pending_dropped_path_.empty()) {
         std::string path = std::move(pending_dropped_path_);
         pending_dropped_path_.clear();
-        if (LoadPreviewImage(path)) {
+        if (active_tab_ == NavTab::LinkGraph) {
+            AttachPhotoToGraph(path, graph_parent_key_, "Фото цели");
+        } else if (LoadPreviewImage(path)) {
             if (active_tab_ != NavTab::GeoInt) active_tab_ = NavTab::PhotoIntel;
             status_toast_ = "Фото загружено";
             toast_timer_ = 2.0f;
@@ -655,6 +891,11 @@ void AppGui::ProcessPendingActions() {
                 status_toast_ = "Фото загружено";
                 toast_timer_ = 2.0f;
             }
+        }
+    } else if (dlg == PendingDialog::AddGraphPhoto) {
+        std::string path = image::PromptOpenImageFile(hwnd_);
+        if (!path.empty()) {
+            AttachPhotoToGraph(path, graph_parent_key_, "Фото цели");
         }
     } else if (dlg == PendingDialog::SaveCrop) {
         if (!loaded_image_.rgba.empty()) {
@@ -715,6 +956,11 @@ std::string SessionRootNodeKey(const ScanSession& s) {
     if (s.kind == TargetKind::Username && !s.target.empty()) {
         return "user:" + utils::ToLowerAscii(CleanHandleString(s.target));
     }
+    if (s.kind == TargetKind::Image && s.has_image) return "photo:main";
+    if (s.kind == TargetKind::GeoInt && !s.target.empty()) {
+        std::string d;
+        return CanonicalCityKey(s.target, d);
+    }
     if (s.has_phone && !s.phone.normalized_e164.empty()) return "phone:" + s.phone.normalized_e164;
     if (s.has_telegram && !s.telegram.username.empty()) return "tg:" + utils::ToLowerAscii(s.telegram.username);
     if (s.has_email && !s.email.email.empty()) return "email:" + utils::ToLowerAscii(s.email.email);
@@ -736,6 +982,13 @@ std::string TargetKeyForInput(TargetKind kind, const std::string& target, Search
     }
     if (kind == TargetKind::Username) {
         return "user:" + utils::ToLowerAscii(CleanHandleString(target));
+    }
+    if (kind == TargetKind::GeoInt) {
+        std::string disp;
+        return CanonicalCityKey(target, disp);
+    }
+    if (kind == TargetKind::Image) {
+        return "photo:" + utils::ToLowerAscii(utils::Trim(target));
     }
     return "root:" + target;
 }
@@ -1050,6 +1303,17 @@ void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
             PushLog(LogLevel::Err, "TASK#" + std::to_string(task->id), "Unknown worker error");
         }
 
+        if (!task->cancel.load()) {
+            ScanSession snap_geo;
+            {
+                std::lock_guard<std::mutex> lock(task->mtx);
+                snap_geo = task->session;
+            }
+            PopulateSessionGeoClues(snap_geo, cfg, true, &task->cancel);
+            std::lock_guard<std::mutex> lock(task->mtx);
+            task->session.geo_clues = std::move(snap_geo.geo_clues);
+        }
+
         const auto t1 = std::chrono::steady_clock::now();
         const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
         {
@@ -1084,8 +1348,9 @@ void AppGui::StartChainPivot(
     }
 
     TargetKind kind = (pivot_kind == TargetKind::Auto) ? utils::DetectTargetKind(trimmed) : pivot_kind;
-    if (kind == TargetKind::Image || kind == TargetKind::GeoInt) {
-        kind = TargetKind::Username;
+    if (kind == TargetKind::Image) {
+        AttachPhotoToGraph(trimmed, from_key, relation);
+        return;
     }
 
     auto task = std::make_shared<ScanTask>();
@@ -1223,11 +1488,106 @@ void AppGui::StartChainPivot(
                         AppendUniquePivotLink(task->session.pivot_links, tg_key, "phone:" + p.normalized_e164, "Найден в TG");
                     }
                 }
+            } else if (kind == TargetKind::GeoInt) {
+                std::string handle_hint;
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    if (task->session.has_telegram && !task->session.telegram.username.empty()) {
+                        handle_hint = task->session.telegram.username;
+                    } else if (task->session.kind == TargetKind::Username && !task->session.target.empty()) {
+                        handle_hint = CleanHandleString(task->session.target);
+                    } else if (task->session.has_email) {
+                        handle_hint = ExtractPrimaryHandleFromEmail(task->session.email);
+                    }
+                }
+                CitySocialResult cs = geoint::SearchSocialsByCity(trimmed, handle_hint, cfg, &task->cancel);
+                std::string city_disp;
+                const std::string city_key = CanonicalCityKey(
+                    cs.resolved_name.empty() ? trimmed : cs.resolved_name, city_disp);
+
+                ScanSession snap_corr;
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    snap_corr = task->session;
+                }
+                const std::string city_low = utils::ToLowerAscii(city_disp);
+                auto city_matches = [&](std::string_view txt) -> bool {
+                    if (txt.empty()) return false;
+                    for (const auto& tok : geoint::ExtractCityMentionsFromText(txt)) {
+                        std::string td;
+                        if (CanonicalCityKey(tok, td) == city_key) return true;
+                    }
+                    return !city_low.empty() && utils::ContainsInsensitive(txt, city_low);
+                };
+
+                for (const auto& h : snap_corr.username_hits) {
+                    if (h.status != MatchStatus::Confirmed && h.status != MatchStatus::Probable) continue;
+                    if (city_matches(h.location) || city_matches(h.bio)) {
+                        cs.correlated_notes.push_back("Совпадение с профилем " + h.platform + " (" + h.location + ")");
+                        AppendUniquePivotLink(snap_corr.pivot_links, "soc:" + utils::ToLowerAscii(h.platform), city_key, "Подтв. город");
+                    }
+                }
+                if (snap_corr.has_phone && city_matches(snap_corr.phone.region)) {
+                    cs.correlated_notes.push_back("Совпадение с регионом телефона: " + snap_corr.phone.region);
+                    AppendUniquePivotLink(snap_corr.pivot_links, "phone:" + snap_corr.phone.normalized_e164, city_key, "Регион номера");
+                }
+                if (snap_corr.has_telegram) {
+                    bool tg_hit = false;
+                    for (const auto& l : snap_corr.telegram.extracted_locations) {
+                        std::string ld;
+                        if (CanonicalCityKey(l, ld) == city_key) tg_hit = true;
+                    }
+                    if (tg_hit || city_matches(snap_corr.telegram.bio)) {
+                        cs.correlated_notes.push_back("Город упоминается в Telegram @" + snap_corr.telegram.username);
+                        AppendUniquePivotLink(snap_corr.pivot_links, "tg:" + utils::ToLowerAscii(snap_corr.telegram.username), city_key, "Упомянут в TG");
+                    }
+                }
+                if (snap_corr.has_network && snap_corr.network.geo_ok && city_matches(snap_corr.network.city)) {
+                    cs.correlated_notes.push_back("Совпадение с GeoIP хоста (" + snap_corr.network.geo_ip + ")");
+                    AppendUniquePivotLink(snap_corr.pivot_links, "domain:" + utils::ToLowerAscii(snap_corr.network.target), city_key, "GeoIP");
+                }
+
+                std::lock_guard<std::mutex> lock(task->mtx);
+                task->session.has_city_social = true;
+                task->session.city_social = cs;
+                task->session.pivot_links = std::move(snap_corr.pivot_links);
+                if (!task->session.has_geoint && cs.has_coord) {
+                    GeoIntIntel gi;
+                    gi.query_used = cs.resolved_name;
+                    gi.has_solved_coord = true;
+                    gi.solved_lat = cs.lat;
+                    gi.solved_lon = cs.lon;
+                    gi.resolved_address = cs.resolved_name + (cs.country.empty() ? "" : (", " + cs.country));
+                    gi.confidence_note = "GEOINT привязка города по графу";
+                    GeoPoiPlace pl;
+                    pl.name = cs.resolved_name;
+                    pl.city = cs.resolved_name;
+                    pl.country = cs.country;
+                    pl.lat = cs.lat;
+                    pl.lon = cs.lon;
+                    pl.maps_url = cs.maps_url;
+                    pl.yandex_url = geoint::BuildYandexMapsUrl(cs.lat, cs.lon);
+                    pl.street_view_url = geoint::BuildStreetViewUrl(cs.lat, cs.lon);
+                    gi.matched_places.push_back(std::move(pl));
+                    task->session.has_geoint = true;
+                    task->session.geoint = std::move(gi);
+                }
             }
         } catch (const std::exception& ex) {
             PushLog(LogLevel::Err, "CHAIN#" + std::to_string(task->id), std::string("Exception: ") + ex.what());
         } catch (...) {
             PushLog(LogLevel::Err, "CHAIN#" + std::to_string(task->id), "Unknown pivot error");
+        }
+
+        if (!task->cancel.load()) {
+            ScanSession snap_geo;
+            {
+                std::lock_guard<std::mutex> lock(task->mtx);
+                snap_geo = task->session;
+            }
+            PopulateSessionGeoClues(snap_geo, cfg, true, &task->cancel);
+            std::lock_guard<std::mutex> lock(task->mtx);
+            task->session.geo_clues = std::move(snap_geo.geo_clues);
         }
 
         const auto t1 = std::chrono::steady_clock::now();
@@ -1290,6 +1650,16 @@ void AppGui::StartImageScan(bool upload_reverse_search, const std::string& local
                 task->session.has_image = true;
                 task->session.image = intel;
             }
+            if (!task->cancel.load()) {
+                ScanSession snap_geo;
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    snap_geo = task->session;
+                }
+                PopulateSessionGeoClues(snap_geo, cfg, true, &task->cancel);
+                std::lock_guard<std::mutex> lock(task->mtx);
+                task->session.geo_clues = std::move(snap_geo.geo_clues);
+            }
             PushLog(LogLevel::Hit, "PHOTO#" + std::to_string(task->id),
                     "dHash=" + intel.dhash_hex +
                     (intel.has_gps ? " | GPS FOUND" : "") +
@@ -1350,6 +1720,16 @@ void AppGui::StartGeoIntScan(const geoint::GeoIntRequest& req) {
                 task->session.has_geoint = true;
                 task->session.geoint = gi;
             }
+            if (!task->cancel.load()) {
+                ScanSession snap_geo;
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    snap_geo = task->session;
+                }
+                PopulateSessionGeoClues(snap_geo, cfg, false, &task->cancel);
+                std::lock_guard<std::mutex> lock(task->mtx);
+                task->session.geo_clues = std::move(snap_geo.geo_clues);
+            }
             std::string log_msg = "Places=" + std::to_string(gi.matched_places.size()) +
                                   " | OCR=" + std::to_string(gi.ocr_lines.size());
             if (gi.has_solved_coord) {
@@ -1377,6 +1757,180 @@ void AppGui::StartGeoIntScan(const geoint::GeoIntRequest& req) {
         }
         task->running.store(false);
     });
+}
+
+void AppGui::AttachPhotoToGraph(const std::string& file_path, const std::string& from_key, const std::string& relation) {
+    image::LoadedImage img;
+    std::string err;
+    if (!image::LoadImageRgba(file_path, img, &err)) {
+        status_toast_ = err.empty() ? "Не удалось открыть фото для графа" : err;
+        toast_timer_ = 2.5f;
+        PushLog(LogLevel::Err, "GRAPH", status_toast_);
+        return;
+    }
+    AttachLoadedImageToGraph(std::move(img), from_key, relation);
+}
+
+void AppGui::AttachLoadedImageToGraph(image::LoadedImage img, const std::string& from_key, const std::string& relation) {
+    if (img.rgba.empty()) {
+        status_toast_ = "Пустое изображение";
+        toast_timer_ = 2.0f;
+        return;
+    }
+    if (img.file_path.empty()) {
+        std::error_code ec;
+        std::filesystem::path tmp = std::filesystem::temp_directory_path(ec) /
+            ("osint_graph_clip_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()) + ".png");
+        if (image::SaveCroppedPngToFile(img, {0.0f, 0.0f, 1.0f, 1.0f}, utils::WideToUtf8(tmp.wstring()))) {
+            img.file_path = utils::WideToUtf8(tmp.wstring());
+            img.file_name = utils::WideToUtf8(tmp.filename().wstring());
+        } else if (img.file_name.empty()) {
+            img.file_name = "clipboard_photo.png";
+        }
+    }
+
+    ScanSession base = SnapshotDisplayedSession();
+    const bool new_root = base.target.empty();
+    auto task = std::make_shared<ScanTask>();
+    task->id = next_session_id_++;
+    task->target = new_root ? img.file_name : base.target;
+    task->kind = new_root ? TargetKind::Image : base.kind;
+    task->phase = "GRAPH PHOTO ANALYSIS & LINKING";
+    task->total.store(2);
+    if (new_root) {
+        task->session.id = task->id;
+        task->session.timestamp = utils::NowTimestamp();
+        task->session.target = img.file_name;
+        task->session.kind = TargetKind::Image;
+    } else {
+        base.id = task->id;
+        base.timestamp = utils::NowTimestamp();
+        task->session = std::move(base);
+    }
+
+    const std::string photo_key = new_root
+        ? std::string("photo:main")
+        : (!task->session.has_image ? std::string("photo:main") : ("photo:extra_" + std::to_string(task->session.extra_images.size())));
+    const std::string src_key = !from_key.empty() ? from_key : SessionRootNodeKey(task->session);
+    if (!new_root && src_key != photo_key) {
+        AppendUniquePivotLink(task->session.pivot_links, src_key, photo_key, relation.empty() ? "Фото" : relation);
+    }
+    selected_graph_node_key_ = photo_key;
+
+    tasks_.push_back(task);
+    displayed_task_id_ = task->id;
+    viewing_history_override_ = false;
+
+    const AppSettings cfg = settings_;
+    const bool do_rev = reverse_upload_enabled_;
+    PushLog(LogLevel::Sys, "GRAPH#" + std::to_string(task->id),
+            "Adding photo [" + img.file_name + "] -> node " + photo_key);
+
+    task->worker = std::thread([this, task, img_copy = std::move(img), new_root, photo_key, do_rev, cfg]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            ImageIntel intel = image::AnalyzeAndReverseSearchImage(
+                img_copy, {0.0f, 0.0f, 1.0f, 1.0f}, do_rev, "", cfg, &task->cancel);
+            task->done.store(1);
+            {
+                std::lock_guard<std::mutex> lock(task->mtx);
+                if (new_root || !task->session.has_image) {
+                    task->session.has_image = true;
+                    task->session.image = intel;
+                } else {
+                    task->session.extra_images.push_back(intel);
+                }
+            }
+            if (!task->cancel.load()) {
+                ScanSession snap_geo;
+                {
+                    std::lock_guard<std::mutex> lock(task->mtx);
+                    snap_geo = task->session;
+                }
+                PopulateSessionGeoClues(snap_geo, cfg, true, &task->cancel);
+                std::lock_guard<std::mutex> lock(task->mtx);
+                task->session.geo_clues = std::move(snap_geo.geo_clues);
+            }
+            task->done.store(2);
+            PushLog(LogLevel::Hit, "GRAPH#" + std::to_string(task->id),
+                    "Photo added: " + intel.file_name + " (" + std::to_string(intel.face_candidates.size()) + " faces" +
+                    (intel.has_gps ? ", GPS EXIF FOUND" : "") + ")");
+        } catch (const std::exception& ex) {
+            PushLog(LogLevel::Err, "GRAPH#" + std::to_string(task->id), std::string("Exception: ") + ex.what());
+        } catch (...) {
+            PushLog(LogLevel::Err, "GRAPH#" + std::to_string(task->id), "Photo attach error");
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        {
+            std::lock_guard<std::mutex> lock(task->mtx);
+            task->session.duration_ms = elapsed;
+            task->phase = task->cancel.load() ? "ABORTED" : ("COMPLETE // " + std::to_string(elapsed) + " ms");
+        }
+        task->running.store(false);
+    });
+}
+
+void AppGui::AttachCustomNodeToGraph(
+    const std::string& label,
+    const std::string& details,
+    const std::string& url,
+    const std::string& from_key,
+    const std::string& relation) {
+    const std::string clean_lbl = utils::Trim(label);
+    if (clean_lbl.empty()) return;
+
+    auto ensure_active_task = [&]() -> std::shared_ptr<ScanTask> {
+        if (!viewing_history_override_) {
+            auto t = FindActiveTask();
+            if (t && !t->running.load()) return t;
+        }
+        ScanSession base = SnapshotDisplayedSession();
+        auto nt = std::make_shared<ScanTask>();
+        nt->id = next_session_id_++;
+        if (base.target.empty()) {
+            base.target = clean_lbl;
+            base.kind = TargetKind::Auto;
+        }
+        base.id = nt->id;
+        base.timestamp = utils::NowTimestamp();
+        nt->target = base.target;
+        nt->kind = base.kind;
+        nt->phase = "GRAPH UPDATED";
+        nt->session = std::move(base);
+        nt->running.store(false);
+        nt->recorded_in_history.store(true);
+        tasks_.push_back(nt);
+        displayed_task_id_ = nt->id;
+        viewing_history_override_ = false;
+        return nt;
+    };
+
+    auto t = ensure_active_task();
+    std::lock_guard<std::mutex> lock(t->mtx);
+    CustomGraphNode cn;
+    cn.key = "custom:" + std::to_string(GetTickCount64()) + "_" + std::to_string(t->session.custom_nodes.size());
+    cn.parent_key = !from_key.empty() ? from_key : SessionRootNodeKey(t->session);
+    cn.relation = relation.empty() ? "Заметка / Связь" : relation;
+    cn.label = clean_lbl;
+    cn.sublabel = "CUSTOM ENTITY";
+    cn.details = details;
+    cn.url = url;
+    selected_graph_node_key_ = cn.key;
+    t->session.custom_nodes.push_back(std::move(cn));
+    PushLog(LogLevel::Hit, "GRAPH", "Added node [" + clean_lbl + "] -> " + t->session.custom_nodes.back().parent_key);
+}
+
+void AppGui::RemoveCustomNodeFromGraph(const std::string& node_key) {
+    if (viewing_history_override_) return;
+    auto t = FindActiveTask();
+    if (!t || t->running.load()) return;
+    std::lock_guard<std::mutex> lock(t->mtx);
+    auto& vec = t->session.custom_nodes;
+    vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const CustomGraphNode& cn) {
+        return cn.key == node_key;
+    }), vec.end());
+    if (selected_graph_node_key_ == node_key) selected_graph_node_key_.clear();
 }
 
 void AppGui::RebuildLinkGraph(const ScanSession& s) {
@@ -1440,7 +1994,8 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         return d;
     };
 
-    const std::string root_key = SessionRootNodeKey(s);
+    const std::string root_key_const = (s.kind == TargetKind::Image && s.has_image) ? std::string("photo:main") : SessionRootNodeKey(s);
+    std::string root_key = root_key_const;
     GraphNode root;
     root.key = root_key;
     root.label = s.target;
@@ -1466,6 +2021,18 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
     } else if (s.kind == TargetKind::Username) {
         root.label = "@" + CleanHandleString(s.target);
         root.sublabel = "USERNAME";
+    } else if (s.kind == TargetKind::Image && s.has_image) {
+        root.label = s.image.file_name;
+        root.sublabel = "PHOTO (" + std::to_string(s.image.width) + "x" + std::to_string(s.image.height) + ")";
+        root.image_path = s.image.file_path;
+        root.kind_tag = "photo";
+        root.radius = 28.0f;
+        root.details = "dHash: " + s.image.dhash_hex + (s.image.camera_model.empty() ? "" : ("\nКамера: " + s.image.camera_make + " " + s.image.camera_model));
+    } else if (s.kind == TargetKind::GeoInt && s.has_geoint) {
+        root.label = !s.geoint.query_used.empty() ? s.geoint.query_used : s.target;
+        root.sublabel = "GEOINT TARGET";
+        root.kind_tag = "city";
+        if (s.geoint.has_solved_coord) root.url = geoint::BuildGoogleMapsUrl(s.geoint.solved_lat, s.geoint.solved_lon);
     }
     graph_nodes_.push_back(root);
     key_to_idx[root_key] = 0;
@@ -1571,25 +2138,25 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         const auto& p = s.phone;
         if (!p.operator_name.empty()) {
             ensure_node("p_op:" + p.operator_name,
-                        {"", p.operator_name, "OPERATOR // " + p.country_iso, "", p.region + " | " + p.timezone, {}, colors::NeonAmber, 15.0f, false, 0},
+                        {"", p.operator_name, "OPERATOR // " + p.country_iso, "", p.region + " | " + p.timezone, {}, colors::NeonAmber, 15.0f, false, 0, "", ""},
                         phone_hub, "Оператор");
         }
         if (!p.region.empty()) {
             ensure_node("p_reg:" + p.region,
-                        {"", p.region, "REGION // " + p.country_name, "", p.timezone, {}, colors::NeonCyan, 14.0f, false, 0},
+                        {"", p.region, "REGION // " + p.country_name, "", p.timezone, {}, colors::NeonCyan, 14.0f, false, 0, "", ""},
                         phone_hub, "Регион");
         }
         for (size_t i = 0; i < std::min<size_t>(p.breaches.size(), 8); ++i) {
             const auto& br = p.breaches[i];
             ensure_node("p_br:" + br.source,
-                        {"", br.source, "PHONE BREACH (" + (br.date.empty() ? "?" : br.date) + ")", "", make_breach_details(br), {}, colors::NeonRed, 15.0f, false, 0},
+                        {"", br.source, "PHONE BREACH (" + (br.date.empty() ? "?" : br.date) + ")", "", make_breach_details(br), {}, colors::NeonRed, 15.0f, false, 0, "", ""},
                         phone_hub, "Утечка");
         }
         size_t added_links = 0;
         for (const auto& [lbl, url] : p.osint_links) {
             if (added_links >= 4) break;
             ensure_node("p_lnk:" + lbl,
-                        {"", lbl, "OSINT LINK", url, url, {}, colors::NeonPurple, 12.0f, false, 0},
+                        {"", lbl, "OSINT LINK", url, url, {}, colors::NeonPurple, 12.0f, false, 0, "", ""},
                         phone_hub, "");
             ++added_links;
         }
@@ -1601,7 +2168,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             const std::string pk = "phone:" + phone::AnalyzePhoneNumber(ph, settings_.country).normalized_e164;
             if (key_to_idx.find(pk) == key_to_idx.end()) {
                 ensure_node(pk,
-                            {"", ph, "TG EXTRACTED PHONE", "", "", {}, colors::NeonRed, 15.0f, false, 0},
+                            {"", ph, "TG EXTRACTED PHONE", "", "", {}, colors::NeonRed, 15.0f, false, 0, "", ""},
                             tg_hub, "Найден в TG");
             }
         }
@@ -1609,15 +2176,65 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             const std::string ek = "email:" + utils::ToLowerAscii(em);
             if (key_to_idx.find(ek) == key_to_idx.end()) {
                 ensure_node(ek,
-                            {"", em, "TG EXTRACTED EMAIL", "", "", {}, colors::NeonGreen, 15.0f, false, 0},
+                            {"", em, "TG EXTRACTED EMAIL", "", "", {}, colors::NeonGreen, 15.0f, false, 0, "", ""},
                             tg_hub, "Найден в TG");
             }
         }
         for (size_t i = 0; i < std::min<size_t>(tg.extracted_mentions.size(), 5); ++i) {
             const std::string& m = tg.extracted_mentions[i];
-            ensure_node("tg_ment:" + utils::ToLowerAscii(m),
-                        {"", m, "TG MENTION", "https://t.me/" + CleanHandleString(m), "", {}, colors::NeonPurple, 13.0f, false, 0},
-                        tg_hub, "Упоминание");
+            GraphNode mn;
+            mn.label = m;
+            mn.sublabel = "TG MENTION";
+            mn.url = "https://t.me/" + CleanHandleString(m);
+            mn.color = colors::NeonPurple;
+            mn.radius = 13.0f;
+            mn.kind_tag = "tg";
+            ensure_node("tg_ment:" + utils::ToLowerAscii(m), std::move(mn), tg_hub, "Упоминание");
+        }
+        for (size_t i = 0; i < std::min<size_t>(tg.forwarded_from.size(), 6); ++i) {
+            const std::string& f = tg.forwarded_from[i];
+            GraphNode fn;
+            fn.label = f;
+            fn.sublabel = "FORWARDED FROM";
+            if (!f.empty() && f.front() == '@') fn.url = "https://t.me/" + CleanHandleString(f);
+            fn.color = colors::NeonGreen;
+            fn.radius = 14.0f;
+            fn.kind_tag = "tg";
+            ensure_node("tg_fwd:" + utils::ToLowerAscii(f), std::move(fn), tg_hub, "Пересылка из");
+        }
+        for (size_t i = 0; i < std::min<size_t>(tg.linked_chats.size(), 6); ++i) {
+            const std::string& ch = tg.linked_chats[i];
+            if (key_to_idx.find("tg_fwd:" + utils::ToLowerAscii(ch)) != key_to_idx.end()) continue;
+            GraphNode cn;
+            cn.label = ch;
+            cn.sublabel = "TG COMMUNITY / CHAT";
+            cn.url = "https://t.me/" + CleanHandleString(ch);
+            cn.color = colors::NeonCyan;
+            cn.radius = 14.0f;
+            cn.kind_tag = "tg";
+            ensure_node("tg_chat:" + utils::ToLowerAscii(ch), std::move(cn), tg_hub, "Сообщество");
+        }
+        for (size_t i = 0; i < std::min<size_t>(tg.invite_links.size(), 4); ++i) {
+            ensure_node("tg_inv:" + tg.invite_links[i],
+                        {"", tg.invite_links[i], "TG INVITE LINK", tg.invite_links[i], tg.invite_links[i], {}, colors::NeonAmber, 13.0f, false, 0, "", ""},
+                        tg_hub, "Инвайт");
+        }
+        for (size_t i = 0; i < std::min<size_t>(tg.mentioned_bots.size(), 4); ++i) {
+            const std::string& bt = tg.mentioned_bots[i];
+            ensure_node("tg_bot:" + utils::ToLowerAscii(bt),
+                        {"", bt, "TG BOT", "https://t.me/" + CleanHandleString(bt), bt, {}, colors::NeonPurple, 13.0f, false, 0, "", "tg"},
+                        tg_hub, "Бот");
+        }
+        for (size_t i = 0; i < std::min<size_t>(tg.crypto_addresses.size(), 4); ++i) {
+            ensure_node("tg_cry:" + tg.crypto_addresses[i],
+                        {"", tg.crypto_addresses[i], "CRYPTO WALLET", "", tg.crypto_addresses[i], {}, colors::NeonRed, 14.0f, false, 0, "", ""},
+                        tg_hub, "Кошелёк");
+        }
+        for (size_t i = 0; i < std::min<size_t>(tg.external_domains.size(), 4); ++i) {
+            const std::string& dm = tg.external_domains[i];
+            ensure_node("domain:" + utils::ToLowerAscii(dm),
+                        {"", dm, "TG EXTERNAL SITE", "https://" + dm, dm, {}, colors::NeonCyan, 13.0f, false, 0, "", "domain"},
+                        tg_hub, "Сайт");
         }
     }
 
@@ -1631,19 +2248,19 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             if (!h.extra_info.empty()) det += (det.empty() ? "" : "\n") + h.extra_info;
             ensure_node("soc:" + utils::ToLowerAscii(h.platform),
                         {"", h.platform, h.display_name.empty() ? h.category : h.display_name, h.profile_url, det, {},
-                         (h.status == MatchStatus::Confirmed) ? colors::NeonGreen : colors::NeonAmber, 14.0f, false, 0},
+                         (h.status == MatchStatus::Confirmed) ? colors::NeonGreen : colors::NeonAmber, 14.0f, false, 0, "", ""},
                         user_hub, h.category);
             ++shown_hits;
         }
         for (size_t i = 0; i < std::min<size_t>(s.username_breaches.size(), 8); ++i) {
             const auto& br = s.username_breaches[i];
             ensure_node("u_br:" + br.source,
-                        {"", br.source, "USER BREACH (" + (br.date.empty() ? "?" : br.date) + ")", "", make_breach_details(br), {}, colors::NeonRed, 14.0f, false, 0},
+                        {"", br.source, "USER BREACH (" + (br.date.empty() ? "?" : br.date) + ")", "", make_breach_details(br), {}, colors::NeonRed, 14.0f, false, 0, "", ""},
                         user_hub, "Утечка");
         }
         if (s.username_stealer_found) {
             ensure_node("u_stealer",
-                        {"", "Stealer Logs (Ник)", s.username_stealer_summary, "", s.username_stealer_summary, {}, colors::NeonRed, 15.0f, false, 0},
+                        {"", "Stealer Logs (Ник)", s.username_stealer_summary, "", s.username_stealer_summary, {}, colors::NeonRed, 15.0f, false, 0, "", ""},
                         user_hub, "Инфостиллер");
         }
     }
@@ -1654,7 +2271,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             const std::string dk = "domain:" + utils::ToLowerAscii(e.domain);
             if (key_to_idx.find(dk) == key_to_idx.end()) {
                 ensure_node(dk,
-                            {"", e.domain, "MAIL DOMAIN", "", e.provider_hint, {}, colors::NeonCyan, 15.0f, false, 0},
+                            {"", e.domain, "MAIL DOMAIN", "", e.provider_hint, {}, colors::NeonCyan, 15.0f, false, 0, "", ""},
                             email_hub, "Домен");
             }
         }
@@ -1662,84 +2279,162 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             const std::string g_title = e.gravatar_name.empty() ? e.gravatar_username : e.gravatar_name;
             const size_t g_idx = ensure_node(
                 "grav:" + e.md5_hash,
-                {"", "Gravatar: " + g_title, "VERIFIED PROFILE", e.gravatar_url, e.gravatar_bio, {}, colors::NeonGreen, 16.0f, false, 0},
+                {"", "Gravatar: " + g_title, "VERIFIED PROFILE", e.gravatar_url, e.gravatar_bio, {}, colors::NeonGreen, 16.0f, false, 0, "", ""},
                 email_hub, "Gravatar");
             for (const auto& [acc_lbl, acc_url] : e.gravatar_accounts) {
                 ensure_node("grav_acc:" + acc_url,
-                            {"", acc_lbl, "LINKED PROFILE", acc_url, acc_url, {}, colors::NeonGreen, 14.0f, false, 0},
+                            {"", acc_lbl, "LINKED PROFILE", acc_url, acc_url, {}, colors::NeonGreen, 14.0f, false, 0, "", ""},
                             g_idx, "Профиль");
             }
         }
         for (const auto& [wf_lbl, wf_url] : e.webfinger_links) {
             ensure_node("wf:" + wf_url,
-                        {"", wf_lbl, "WEBFINGER", wf_url, wf_url, {}, colors::NeonCyan, 13.0f, false, 0},
+                        {"", wf_lbl, "WEBFINGER", wf_url, wf_url, {}, colors::NeonCyan, 13.0f, false, 0, "", ""},
                         email_hub, "WebFinger");
         }
         for (const auto& gh : e.github_accounts) {
             ensure_node("gh:" + gh,
-                        {"", "GitHub: " + gh, "PUBLIC USER", "", gh, {}, colors::NeonGreen, 15.0f, false, 0},
+                        {"", "GitHub: " + gh, "PUBLIC USER", "", gh, {}, colors::NeonGreen, 15.0f, false, 0, "", ""},
                         email_hub, "GitHub");
         }
         for (size_t i = 0; i < std::min<size_t>(e.github_commit_handles.size(), 4); ++i) {
             ensure_node("ghc:" + e.github_commit_handles[i],
-                        {"", e.github_commit_handles[i], "GITHUB COMMIT", "", "", {}, colors::NeonGreen, 14.0f, false, 0},
+                        {"", e.github_commit_handles[i], "GITHUB COMMIT", "", "", {}, colors::NeonGreen, 14.0f, false, 0, "", ""},
                         email_hub, "Коммит");
         }
         if (e.proton_account_found) {
             ensure_node("proton_hkp",
-                        {"", "Proton Account", e.proton_key_created, "", "Найден ключ Proton HKP", {}, colors::NeonGreen, 14.0f, false, 0},
+                        {"", "Proton Account", e.proton_key_created, "", "Найден ключ Proton HKP", {}, colors::NeonGreen, 14.0f, false, 0, "", ""},
                         email_hub, "Proton HKP");
         }
         for (size_t i = 0; i < std::min<size_t>(e.pgp_keys.size(), 4); ++i) {
             ensure_node("pgp:" + e.pgp_keys[i].key_id,
-                        {"", "PGP " + e.pgp_keys[i].key_id, e.pgp_keys[i].keyserver, "", "", {}, colors::NeonPurple, 13.0f, false, 0},
+                        {"", "PGP " + e.pgp_keys[i].key_id, e.pgp_keys[i].keyserver, "", "", {}, colors::NeonPurple, 13.0f, false, 0, "", ""},
                         email_hub, "PGP");
         }
         for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 12); ++i) {
             const auto& br = e.breaches[i];
             ensure_node("e_br:" + br.source,
-                        {"", br.source, "BREACH (" + (br.date.empty() ? "?" : br.date) + ")", "", make_breach_details(br), {}, colors::NeonRed, 15.0f, false, 0},
+                        {"", br.source, "BREACH (" + (br.date.empty() ? "?" : br.date) + ")", "", make_breach_details(br), {}, colors::NeonRed, 15.0f, false, 0, "", ""},
                         email_hub, "Утечка");
         }
         if (e.stealer_intel_found) {
             ensure_node("e_stealer",
-                        {"", "Stealer Logs Match", e.stealer_intel_summary, "", e.stealer_intel_summary, {}, colors::NeonRed, 16.0f, false, 0},
+                        {"", "Stealer Logs Match", e.stealer_intel_summary, "", e.stealer_intel_summary, {}, colors::NeonRed, 16.0f, false, 0, "", ""},
                         email_hub, "Инфостиллер");
+        }
+        if (e.domain_stealer_checked && e.domain_stealer_total > 0) {
+            ensure_node("e_dom_stealer",
+                        {"", "Corporate Stealers (" + std::to_string(e.domain_stealer_total) + ")", e.domain_stealer_summary, "", e.domain_stealer_summary, {}, colors::NeonRed, 15.0f, false, 0, "", ""},
+                        email_hub, "Стиллеры домена");
+        }
+        for (size_t i = 0; i < std::min<size_t>(e.github_gists.size(), 4); ++i) {
+            ensure_node("gist:" + e.github_gists[i],
+                        {"", "GitHub Gist", e.github_gists[i], "", e.github_gists[i], {}, colors::NeonGreen, 13.0f, false, 0, "", ""},
+                        email_hub, "Gist");
         }
     }
 
     if (s.has_network && domain_hub != SIZE_MAX) {
         const auto& n = s.network;
         for (const auto& ip : n.ipv4_records) {
-            ensure_node("ip:" + ip, {"", ip, "IPv4 A-RECORD", "", "", {}, colors::NeonCyan, 14.0f, false, 0}, domain_hub, "IP");
+            ensure_node("ip:" + ip, {"", ip, "IPv4 A-RECORD", "", "", {}, colors::NeonCyan, 14.0f, false, 0, "", ""}, domain_hub, "IP");
         }
         if (n.geo_ok) {
-            ensure_node("geo:" + n.city, {"", n.country + ", " + n.city, "GEO LOCATION", "", n.asn, {}, colors::NeonGreen, 15.0f, false, 0}, domain_hub, "GeoIP");
             if (!n.asn.empty()) {
-                ensure_node("asn:" + n.asn, {"", n.asn, "ASN / ISP", "", n.isp, {}, colors::NeonAmber, 14.0f, false, 0}, domain_hub, "ASN");
+                ensure_node("asn:" + n.asn, {"", n.asn, "ASN / ISP", "", n.isp, {}, colors::NeonAmber, 14.0f, false, 0, "", ""}, domain_hub, "ASN");
             }
         }
         if (!n.registrar.empty()) {
-            ensure_node("reg:" + n.registrar, {"", n.registrar, "WHOIS REGISTRAR", "", n.creation_date, {}, colors::NeonPurple, 14.0f, false, 0}, domain_hub, "WHOIS");
+            ensure_node("reg:" + n.registrar, {"", n.registrar, "WHOIS REGISTRAR", "", n.creation_date, {}, colors::NeonPurple, 14.0f, false, 0, "", ""}, domain_hub, "WHOIS");
         }
         for (size_t i = 0; i < std::min<size_t>(n.subdomains.size(), 6); ++i) {
-            ensure_node("sub:" + n.subdomains[i], {"", n.subdomains[i], "SUBDOMAIN (CT)", "", "", {}, colors::NeonCyan, 12.0f, false, 0}, domain_hub, "Поддомен");
+            ensure_node("sub:" + n.subdomains[i], {"", n.subdomains[i], "SUBDOMAIN (CT/HT)", "", "", {}, colors::NeonCyan, 12.0f, false, 0, "", ""}, domain_hub, "Поддомен");
+        }
+        if (!n.shodan_open_ports.empty() || !n.shodan_vulns.empty()) {
+            std::string p_det = "Ports: ";
+            for (size_t i = 0; i < n.shodan_open_ports.size(); ++i) {
+                if (i > 0) p_det += ", ";
+                p_det += std::to_string(n.shodan_open_ports[i]);
+            }
+            if (!n.shodan_vulns.empty()) {
+                p_det += "\nCVEs: ";
+                for (size_t i = 0; i < std::min<size_t>(n.shodan_vulns.size(), 6); ++i) {
+                    if (i > 0) p_det += ", ";
+                    p_det += n.shodan_vulns[i];
+                }
+            }
+            ensure_node("net_shodan",
+                        {"", "Shodan (" + std::to_string(n.shodan_open_ports.size()) + " ports)",
+                         n.shodan_vulns.empty() ? "INTERNETDB" : (std::to_string(n.shodan_vulns.size()) + " CVEs"),
+                         "", p_det, {}, n.shodan_vulns.empty() ? colors::NeonAmber : colors::NeonRed, 15.0f, false, 0, "", ""},
+                        domain_hub, "Порты / CVE");
+        }
+        if (n.otx_pulse_count > 0) {
+            ensure_node("net_otx",
+                        {"", "OTX Pulses: " + std::to_string(n.otx_pulse_count), "ALIENVAULT THREAT", "", n.otx_summary, {}, colors::NeonRed, 14.0f, false, 0, "", ""},
+                        domain_hub, "Threat Intel");
+        }
+        if (n.domain_stealer_checked && n.domain_stealer_total > 0) {
+            std::string ds_det = "Total: " + std::to_string(n.domain_stealer_total) +
+                                 " | Employees: " + std::to_string(n.domain_stealer_employees) +
+                                 " | Users: " + std::to_string(n.domain_stealer_users);
+            ensure_node("net_stealer",
+                        {"", "Domain Stealers (" + std::to_string(n.domain_stealer_total) + ")",
+                         "CAVALIER DOMAIN", "", ds_det, {}, colors::NeonRed, 16.0f, false, 0, "", ""},
+                        domain_hub, "Инфостиллеры");
         }
     }
 
-    if (s.has_image) {
-        const auto& im = s.image;
+    auto append_image_subtree = [&](const ImageIntel& im, const std::string& pkey, size_t default_parent, const std::string& def_rel) {
+        size_t pidx = default_parent;
+        std::string prel = def_rel;
+        std::tie(pidx, prel) = find_pivot_parent(pkey, default_parent, def_rel);
+        size_t img_idx = 0;
+        if (key_to_idx.find(pkey) != key_to_idx.end()) {
+            img_idx = key_to_idx[pkey];
+            graph_nodes_[img_idx].image_path = im.file_path;
+            graph_nodes_[img_idx].kind_tag = "photo";
+        } else {
+            GraphNode pn;
+            pn.label = im.file_name.empty() ? "Photo" : im.file_name;
+            pn.sublabel = "PHOTO (" + std::to_string(im.width) + "x" + std::to_string(im.height) + ")";
+            pn.url = im.uploaded_url;
+            pn.image_path = im.file_path;
+            pn.kind_tag = "photo";
+            pn.color = colors::NeonAmber;
+            pn.radius = 23.0f;
+            pn.details = "dHash: " + im.dhash_hex;
+            if (!im.camera_model.empty()) pn.details += "\nКамера: " + im.camera_make + " " + im.camera_model;
+            if (!im.date_taken.empty()) pn.details += "\nДата: " + im.date_taken;
+            if (!im.face_candidates.empty()) pn.details += "\nЛица: " + std::to_string(im.face_candidates.size());
+            img_idx = ensure_node(pkey, std::move(pn), pidx, prel);
+        }
+
         if (!im.camera_model.empty()) {
-            ensure_node("img_cam", {"", im.camera_make + " " + im.camera_model, "CAMERA EXIF", "", im.date_taken, {}, colors::NeonAmber, 15.0f, false, 0}, 0, "EXIF");
+            ensure_node(pkey + "_cam",
+                        {"", im.camera_make + " " + im.camera_model, "CAMERA EXIF", "", im.date_taken, {}, colors::NeonAmber, 14.0f, false, 0, "", ""},
+                        img_idx, "EXIF");
         }
         if (im.has_gps) {
-            ensure_node("img_gps", {"", "GPS EXIF", std::to_string(im.gps_lat) + ", " + std::to_string(im.gps_lon), "", "", {}, colors::NeonRed, 16.0f, false, 0}, 0, "GPS");
+            char gbuf[64];
+            std::snprintf(gbuf, sizeof(gbuf), "%.5f, %.5f", im.gps_lat, im.gps_lon);
+            ensure_node(pkey + "_gps",
+                        {"", "GPS EXIF", gbuf, geoint::BuildGoogleMapsUrl(im.gps_lat, im.gps_lon), gbuf, {}, colors::NeonRed, 15.0f, false, 0, "", "city"},
+                        img_idx, "GPS");
         }
-        for (size_t i = 0; i < std::min<size_t>(im.reverse_links.size(), 6); ++i) {
-            ensure_node("img_rev:" + im.reverse_links[i].first,
-                        {"", im.reverse_links[i].first, "IMAGE SEARCH", im.reverse_links[i].second, im.reverse_links[i].second, {}, colors::NeonCyan, 13.0f, false, 0},
-                        0, "Обратный поиск");
+        for (size_t i = 0; i < std::min<size_t>(im.reverse_links.size(), 4); ++i) {
+            ensure_node(pkey + "_rev:" + im.reverse_links[i].first,
+                        {"", im.reverse_links[i].first, "IMAGE SEARCH", im.reverse_links[i].second, im.reverse_links[i].second, {}, colors::NeonCyan, 12.0f, false, 0, "", ""},
+                        img_idx, "Reverse");
         }
+    };
+
+    if (s.has_image) {
+        append_image_subtree(s.image, "photo:main", 0, "Фото");
+    }
+    for (size_t i = 0; i < s.extra_images.size(); ++i) {
+        append_image_subtree(s.extra_images[i], "photo:extra_" + std::to_string(i), 0, "Фото #" + std::to_string(i + 1));
     }
 
     if (s.has_geoint) {
@@ -1747,16 +2442,117 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         if (g.has_solved_coord) {
             char cb[64];
             std::snprintf(cb, sizeof(cb), "%.5f, %.5f", g.solved_lat, g.solved_lon);
-            ensure_node("geo_coord",
-                        {"", cb, g.has_exif_gps ? "EXIF GPS" : "SOLVED COORD", geoint::BuildGoogleMapsUrl(g.solved_lat, g.solved_lon), g.resolved_address, {}, colors::NeonGreen, 17.0f, false, 0},
-                        0, "Координата");
+            GraphNode cn;
+            cn.label = cb;
+            cn.sublabel = g.has_exif_gps ? "EXIF GPS" : "SOLVED COORD";
+            cn.url = geoint::BuildGoogleMapsUrl(g.solved_lat, g.solved_lon);
+            cn.details = g.resolved_address;
+            cn.color = colors::NeonGreen;
+            cn.radius = 17.0f;
+            cn.kind_tag = "city";
+            ensure_node("geo_coord", std::move(cn), 0, "Координата");
         }
-        for (size_t i = 0; i < std::min<size_t>(g.matched_places.size(), 6); ++i) {
+        for (size_t i = 0; i < std::min<size_t>(g.matched_places.size(), 5); ++i) {
             const auto& p = g.matched_places[i];
-            ensure_node("geo_poi:" + p.name,
-                        {"", p.name, p.city.empty() ? p.category : p.city, p.maps_url, p.address, {}, colors::NeonGreen, 15.0f, false, 0},
-                        0, "Локация");
+            GraphNode pln;
+            pln.label = p.name;
+            pln.sublabel = p.city.empty() ? p.category : p.city;
+            pln.url = p.maps_url;
+            pln.details = p.address;
+            pln.color = colors::NeonGreen;
+            pln.radius = 14.0f;
+            pln.kind_tag = "city";
+            ensure_node("geo_poi:" + p.name, std::move(pln), 0, "Локация");
         }
+    }
+
+    std::unordered_map<std::string, int> city_sources;
+    for (const auto& gc : s.geo_clues) {
+        std::string disp;
+        const std::string ckey = CanonicalCityKey(gc.place_name, disp);
+        ++city_sources[ckey];
+        size_t pidx = 0;
+        if (!gc.parent_key.empty()) {
+            auto itp = key_to_idx.find(gc.parent_key);
+            if (itp != key_to_idx.end()) pidx = itp->second;
+        }
+        GraphNode cn;
+        cn.label = disp;
+        const int cnt = city_sources[ckey];
+        cn.sublabel = cnt >= 2 ? ("CITY (" + std::to_string(cnt) + " источн.)") : ("CITY // " + gc.source_label);
+        cn.url = gc.maps_url;
+        cn.details = gc.details;
+        cn.color = (cnt >= 2) ? colors::NeonGreen : colors::NeonCyan;
+        cn.radius = (cnt >= 2) ? 20.0f : 16.0f;
+        cn.kind_tag = "city";
+        const size_t cidx = ensure_node(ckey, std::move(cn), pidx, gc.relation);
+        graph_nodes_[cidx].sublabel = (city_sources[ckey] >= 2)
+            ? ("CITY (" + std::to_string(city_sources[ckey]) + " источн.)")
+            : graph_nodes_[cidx].sublabel;
+        if (city_sources[ckey] >= 2) {
+            graph_nodes_[cidx].color = colors::NeonGreen;
+            graph_nodes_[cidx].radius = 20.0f;
+        }
+        if (!gc.details.empty() && graph_nodes_[cidx].details.find(gc.details) == std::string::npos) {
+            graph_nodes_[cidx].details += "\n[" + gc.source_label + "] " + gc.details;
+        }
+    }
+
+    if (s.has_city_social) {
+        const auto& cs = s.city_social;
+        std::string disp;
+        const std::string ckey = CanonicalCityKey(cs.resolved_name.empty() ? cs.city_query : cs.resolved_name, disp);
+        auto [pidx, prel] = find_pivot_parent(ckey, 0, "Город (GEOINT)");
+        GraphNode chub;
+        chub.label = disp;
+        chub.sublabel = "GEOINT CITY // " + (cs.country.empty() ? "OSINT" : cs.country);
+        chub.url = cs.maps_url;
+        chub.color = colors::NeonGreen;
+        chub.radius = 21.0f;
+        chub.kind_tag = "city";
+        if (!cs.correlated_notes.empty()) {
+            for (const auto& note : cs.correlated_notes) chub.details += "\n" + note;
+        }
+        const size_t cidx = ensure_node(ckey, std::move(chub), pidx, prel);
+        for (size_t i = 0; i < std::min<size_t>(cs.github_users.size(), 5); ++i) {
+            std::string u_line = cs.github_users[i];
+            std::string url;
+            const size_t lp = u_line.find(" (");
+            if (lp != std::string::npos && u_line.back() == ')') {
+                url = u_line.substr(lp + 2, u_line.size() - lp - 3);
+                u_line = u_line.substr(0, lp);
+            }
+            ensure_node("cs_gh:" + u_line, {"", "GH: " + u_line, "GITHUB IN CITY", url, cs.github_users[i], {}, colors::NeonGreen, 13.0f, false, 0, "", ""}, cidx, "GitHub город");
+        }
+        for (size_t i = 0; i < std::min<size_t>(cs.bluesky_users.size(), 4); ++i) {
+            ensure_node("cs_bs:" + cs.bluesky_users[i], {"", "BSky: " + cs.bluesky_users[i], "BLUESKY MATCH", "", cs.bluesky_users[i], {}, colors::NeonCyan, 13.0f, false, 0, "", ""}, cidx, "Bluesky");
+        }
+        for (size_t i = 0; i < std::min<size_t>(cs.mastodon_users.size(), 4); ++i) {
+            ensure_node("cs_ma:" + cs.mastodon_users[i], {"", "Mast: " + cs.mastodon_users[i], "MASTODON MATCH", "", cs.mastodon_users[i], {}, colors::NeonPurple, 13.0f, false, 0, "", ""}, cidx, "Mastodon");
+        }
+        for (size_t i = 0; i < std::min<size_t>(cs.osint_links.size(), 4); ++i) {
+            ensure_node("cs_lnk:" + cs.osint_links[i].first,
+                        {"", cs.osint_links[i].first, "CITY SOCIAL DORK", cs.osint_links[i].second, cs.osint_links[i].second, {}, colors::NeonAmber, 12.0f, false, 0, "", ""},
+                        cidx, "Поиск");
+        }
+    }
+
+    for (const auto& cn : s.custom_nodes) {
+        size_t pidx = 0;
+        if (!cn.parent_key.empty()) {
+            auto itp = key_to_idx.find(cn.parent_key);
+            if (itp != key_to_idx.end()) pidx = itp->second;
+        }
+        GraphNode gcn;
+        gcn.label = cn.label;
+        gcn.sublabel = cn.sublabel;
+        gcn.url = cn.url;
+        gcn.details = cn.details;
+        gcn.image_path = cn.image_path;
+        gcn.kind_tag = cn.image_path.empty() ? "custom" : "photo";
+        gcn.color = colors::NeonAmber;
+        gcn.radius = 16.0f;
+        ensure_node(cn.key, std::move(gcn), pidx, cn.relation);
     }
 
     for (const auto& pl : s.pivot_links) {
@@ -2687,6 +3483,10 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
             KeyValueRow("Cavalier Stealer DB", e.stealer_intel_summary, status_toast_, toast_timer_, 209,
                         e.stealer_intel_found ? &colors::NeonRed : &colors::NeonGreen);
         }
+        if (e.domain_stealer_checked) {
+            KeyValueRow("Стиллеры домена", e.domain_stealer_summary, status_toast_, toast_timer_, 215,
+                        e.domain_stealer_total > 0 ? &colors::NeonRed : &colors::NeonGreen);
+        }
         ImGui::EndTable();
     }
 
@@ -2735,14 +3535,17 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
         }
     }
 
-    if (!e.github_accounts.empty() || !e.github_commit_handles.empty()) {
+    if (!e.github_accounts.empty() || !e.github_commit_handles.empty() || !e.github_gists.empty()) {
         ImGui::Spacing();
-        ImGui::TextColored(colors::NeonGreen, "GitHub Public Email / Commit Matches:");
+        ImGui::TextColored(colors::NeonGreen, "GitHub Public Email / Commits / Gists:");
         for (const auto& acc : e.github_accounts) {
             ImGui::BulletText("%s", acc.c_str());
         }
         for (const auto& ch : e.github_commit_handles) {
             ImGui::BulletText("Commit: %s", ch.c_str());
+        }
+        for (const auto& gi : e.github_gists) {
+            ImGui::BulletText("Gist: %s", gi.c_str());
         }
     }
 
@@ -2933,7 +3736,57 @@ void AppGui::RenderTabNetWhois(const ScanSession& s) {
             KeyValueRow("HTTP Status / Server", std::to_string(n.http_status) + " | " + n.http_server, status_toast_, toast_timer_, 312);
             KeyValueRow("Page Title", n.page_title, status_toast_, toast_timer_, 313);
         }
+        if (!n.ripe_prefix.empty() || !n.ripe_abuse_email.empty()) {
+            KeyValueRow("RIPE Prefix / Abuse",
+                        n.ripe_prefix + (n.ripe_abuse_email.empty() ? "" : (" | Abuse: " + n.ripe_abuse_email)),
+                        status_toast_, toast_timer_, 315, &colors::NeonCyan);
+        }
+        if (!n.otx_summary.empty()) {
+            KeyValueRow("AlienVault OTX", n.otx_summary, status_toast_, toast_timer_, 316,
+                        n.otx_pulse_count > 0 ? &colors::NeonRed : &colors::NeonGreen);
+        }
+        if (!n.shodan_open_ports.empty() || !n.shodan_vulns.empty()) {
+            std::string p_str;
+            for (size_t i = 0; i < n.shodan_open_ports.size(); ++i) {
+                if (i > 0) p_str += ", ";
+                p_str += std::to_string(n.shodan_open_ports[i]);
+            }
+            if (!n.shodan_vulns.empty()) {
+                p_str += " | CVEs: " + std::to_string(n.shodan_vulns.size()) + " (" + join_vec(n.shodan_vulns) + ")";
+            }
+            KeyValueRow("Shodan InternetDB", p_str, status_toast_, toast_timer_, 317,
+                        n.shodan_vulns.empty() ? &colors::NeonAmber : &colors::NeonRed);
+        }
+        if (n.domain_stealer_checked) {
+            std::string ds = "Всего: " + std::to_string(n.domain_stealer_total) +
+                             " (Сотрудники: " + std::to_string(n.domain_stealer_employees) +
+                             ", Пользователи: " + std::to_string(n.domain_stealer_users) +
+                             ", 3rd-party: " + std::to_string(n.domain_stealer_third_parties) + ")";
+            if (!n.domain_stealer_last_date.empty()) ds += " | Последний: " + n.domain_stealer_last_date;
+            KeyValueRow("Cavalier Stealer Domain", ds, status_toast_, toast_timer_, 318,
+                        n.domain_stealer_total > 0 ? &colors::NeonRed : &colors::NeonGreen);
+        }
         ImGui::EndTable();
+    }
+
+    if (n.geo_ok && !n.city.empty()) {
+        ImGui::Spacing();
+        if (ImGui::SmallButton(("Город GeoIP \"" + n.city + "\" -> Соцсети / В граф").c_str())) {
+            StartChainPivot(TargetKind::GeoInt, n.city, "domain:" + utils::ToLowerAscii(n.target), "GeoIP город");
+            active_tab_ = NavTab::LinkGraph;
+        }
+    }
+
+    if (!n.domain_stealer_urls.empty() || !n.urlscan_hits.empty()) {
+        ImGui::Spacing();
+        if (!n.domain_stealer_urls.empty()) {
+            ImGui::TextColored(colors::NeonRed, "ТОП URL СТИЛЛЕРОВ ПО ДОМЕНУ (%zu):", n.domain_stealer_urls.size());
+            for (const auto& u : n.domain_stealer_urls) ImGui::BulletText("%s", u.c_str());
+        }
+        if (!n.urlscan_hits.empty()) {
+            ImGui::TextColored(colors::NeonCyan, "URLScan.io ИНДЕКС (%zu):", n.urlscan_hits.size());
+            for (const auto& u : n.urlscan_hits) ImGui::BulletText("%s", u.c_str());
+        }
     }
 
     if (!n.subdomains.empty()) {
@@ -3082,6 +3935,13 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
     if (ImGui::Button("GEOINT / Солнце [08]")) {
         RefreshLiveGeoPreview();
         active_tab_ = NavTab::GeoInt;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("+ Фото в граф [09]")) {
+        if (!loaded_image_.rgba.empty()) {
+            AttachLoadedImageToGraph(loaded_image_, graph_parent_key_, "Фото цели");
+            active_tab_ = NavTab::LinkGraph;
+        }
     }
 
     if (!image_load_error_.empty()) {
@@ -3340,6 +4200,10 @@ void AppGui::RenderTabTelegram(const ScanSession& s, bool scanning) {
         ImGui::SameLine();
         DrawStatusPill(tg.entity_type.c_str(), colors::NeonCyan);
     }
+    if (tg.is_verified) {
+        ImGui::SameLine();
+        DrawStatusPill("VERIFIED", colors::NeonGreen);
+    }
 
     ImGui::Separator();
 
@@ -3350,9 +4214,20 @@ void AppGui::RenderTabTelegram(const ScanSession& s, bool scanning) {
 
         KeyValueRow("Имя / Название", tg.display_name, status_toast_, toast_timer_, 601, &colors::NeonGreen);
         KeyValueRow("Тип / Подписчики", tg.entity_type + (tg.extra_counter.empty() ? "" : (" | " + tg.extra_counter)), status_toast_, toast_timer_, 602, &colors::NeonCyan);
+        if (!tg.photos_counter.empty() || !tg.videos_counter.empty() || !tg.files_counter.empty() || !tg.links_counter.empty()) {
+            std::string media_cnt =
+                "Фото: " + (tg.photos_counter.empty() ? "0" : tg.photos_counter) +
+                " | Видео: " + (tg.videos_counter.empty() ? "0" : tg.videos_counter) +
+                " | Файлы: " + (tg.files_counter.empty() ? "0" : tg.files_counter) +
+                " | Ссылки: " + (tg.links_counter.empty() ? "0" : tg.links_counter);
+            KeyValueRow("Медиа / Контент", media_cnt, status_toast_, toast_timer_, 605, &colors::NeonAmber);
+        }
         KeyValueRow("Bio / Описание", tg.bio, status_toast_, toast_timer_, 603);
         KeyValueRow("Профиль URL", tg.profile_url, status_toast_, toast_timer_, 604);
         ImGui::EndTable();
+    }
+    if (!tg.visibility_note.empty()) {
+        ImGui::TextColored(colors::TextMuted, "%s", tg.visibility_note.c_str());
     }
 
     if (!tg.username.empty()) {
@@ -3418,6 +4293,100 @@ void AppGui::RenderTabTelegram(const ScanSession& s, bool scanning) {
                 StartChainPivot(TargetKind::Telegram, tg.extracted_mentions[i], "tg:" + utils::ToLowerAscii(tg.username), "Упоминание");
             }
             ImGui::PopID();
+        }
+    }
+
+    if (!tg.forwarded_from.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonGreen, "ПЕРЕСЫЛКИ ИЗ КАНАЛОВ (FORWARDS, %zu):", tg.forwarded_from.size());
+        for (size_t i = 0; i < tg.forwarded_from.size(); ++i) {
+            if (i > 0 && i % 4 != 0) ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(8340 + i));
+            if (ImGui::SmallButton((tg.forwarded_from[i] + " +граф##FWD").c_str())) {
+                StartChainPivot(TargetKind::Telegram, tg.forwarded_from[i], "tg:" + utils::ToLowerAscii(tg.username), "Пересылка из");
+            }
+            ImGui::PopID();
+        }
+    }
+
+    if (!tg.linked_chats.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonCyan, "СООБЩЕСТВА, ЧАТЫ И АДМИНЫ (%zu):", tg.linked_chats.size());
+        for (size_t i = 0; i < tg.linked_chats.size(); ++i) {
+            if (i > 0 && i % 4 != 0) ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(8380 + i));
+            if (ImGui::SmallButton((tg.linked_chats[i] + " -> Скан + Граф").c_str())) {
+                StartChainPivot(TargetKind::Telegram, tg.linked_chats[i], "tg:" + utils::ToLowerAscii(tg.username), "Сообщество");
+            }
+            ImGui::PopID();
+        }
+    }
+
+    if (!tg.invite_links.empty() || !tg.mentioned_bots.empty()) {
+        ImGui::Spacing();
+        if (!tg.invite_links.empty()) {
+            ImGui::TextColored(colors::NeonAmber, "ПРИГЛАШЕНИЯ (t.me/+ / joinchat, %zu):", tg.invite_links.size());
+            for (size_t i = 0; i < tg.invite_links.size(); ++i) {
+                ImGui::PushID(static_cast<int>(8420 + i));
+                ImGui::BulletText("%s", tg.invite_links[i].c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Open##INV")) utils::OpenUrlInBrowser(tg.invite_links[i]);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Copy##INV")) CopyToClipboard(tg.invite_links[i], status_toast_, toast_timer_);
+                ImGui::PopID();
+            }
+        }
+        if (!tg.mentioned_bots.empty()) {
+            ImGui::TextColored(colors::NeonPurple, "БОТЫ В ОПИСАНИИ/ПОСТАХ (%zu):", tg.mentioned_bots.size());
+            for (size_t i = 0; i < tg.mentioned_bots.size(); ++i) {
+                if (i > 0 && i % 4 != 0) ImGui::SameLine();
+                ImGui::PushID(static_cast<int>(8450 + i));
+                if (ImGui::SmallButton((tg.mentioned_bots[i] + " +граф##BOT").c_str())) {
+                    StartChainPivot(TargetKind::Telegram, tg.mentioned_bots[i], "tg:" + utils::ToLowerAscii(tg.username), "Бот");
+                }
+                ImGui::PopID();
+            }
+        }
+    }
+
+    if (!tg.extracted_locations.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonGreen, "ЛОКАЦИИ / ГОРОДА ИЗ TG (%zu):", tg.extracted_locations.size());
+        for (size_t i = 0; i < tg.extracted_locations.size(); ++i) {
+            if (i > 0 && i % 4 != 0) ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(8480 + i));
+            if (ImGui::SmallButton((tg.extracted_locations[i] + " -> GEO граф").c_str())) {
+                StartChainPivot(TargetKind::GeoInt, tg.extracted_locations[i], "tg:" + utils::ToLowerAscii(tg.username), "Локация из TG");
+                active_tab_ = NavTab::LinkGraph;
+            }
+            ImGui::PopID();
+        }
+    }
+
+    if (!tg.crypto_addresses.empty() || !tg.hashtags.empty() || !tg.external_domains.empty()) {
+        ImGui::Spacing();
+        if (!tg.crypto_addresses.empty()) {
+            ImGui::TextColored(colors::NeonRed, "КРИПТОКОШЕЛЬКИ (%zu):", tg.crypto_addresses.size());
+            for (const auto& c : tg.crypto_addresses) ImGui::BulletText("%s", c.c_str());
+        }
+        if (!tg.external_domains.empty()) {
+            ImGui::TextColored(colors::NeonCyan, "ВНЕШНИЕ ДОМЕНЫ (%zu):", tg.external_domains.size());
+            for (size_t i = 0; i < tg.external_domains.size(); ++i) {
+                if (i > 0 && i % 4 != 0) ImGui::SameLine();
+                ImGui::PushID(static_cast<int>(8520 + i));
+                if (ImGui::SmallButton((tg.external_domains[i] + " -> Net + Граф").c_str())) {
+                    StartChainPivot(TargetKind::DomainOrIp, tg.external_domains[i], "tg:" + utils::ToLowerAscii(tg.username), "Сайт в TG");
+                }
+                ImGui::PopID();
+            }
+        }
+        if (!tg.hashtags.empty()) {
+            std::string hline;
+            for (size_t i = 0; i < tg.hashtags.size(); ++i) {
+                if (i > 0) hline += " ";
+                hline += tg.hashtags[i];
+            }
+            ImGui::TextColored(colors::TextMuted, "Хэштеги: %s", hline.c_str());
         }
     }
 
@@ -3569,6 +4538,27 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
             StartGeoIntScan(BuildGeoIntRequest());
         }
         ImGui::PopStyleColor();
+        ImGui::SameLine();
+        if (ImGui::Button("Город -> Соцсети / Граф [09]")) {
+            std::string city_q = utils::Trim(geo_clues_buf_);
+            if (city_q.empty() && s.has_geoint) {
+                if (!s.geoint.matched_places.empty()) {
+                    city_q = !s.geoint.matched_places.front().city.empty()
+                        ? s.geoint.matched_places.front().city
+                        : s.geoint.matched_places.front().name;
+                } else if (!s.geoint.matched_cities.empty()) {
+                    city_q = s.geoint.matched_cities.front().label;
+                    const size_t sp = city_q.find(" (");
+                    if (sp != std::string::npos) city_q.resize(sp);
+                }
+            }
+            if (!city_q.empty()) {
+                StartChainPivot(TargetKind::GeoInt, city_q, SessionRootNodeKey(s), "Город GEOINT");
+            } else {
+                status_toast_ = "Введите город или выполните GEOINT-поиск";
+                toast_timer_ = 2.0f;
+            }
+        }
 
         bool solar_dirty = false;
         ImGui::SetNextItemWidth(165.0f * ui_scale_);
@@ -3932,53 +4922,145 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
         RenderPivotLinks(g.osint_links);
     }
 
+    if (s.has_city_social) {
+        const auto& cs = s.city_social;
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextColored(colors::NeonGreen, "СОЦСЕТИ И СВЯЗИ ПО ГОРОДУ: %s",
+                           cs.resolved_name.empty() ? cs.city_query.c_str() : cs.resolved_name.c_str());
+        for (const auto& note : cs.correlated_notes) {
+            ImGui::TextColored(colors::NeonAmber, "  * %s", note.c_str());
+        }
+        if (!cs.github_users.empty()) {
+            ImGui::TextColored(colors::NeonCyan, "GitHub (%zu):", cs.github_users.size());
+            for (const auto& u : cs.github_users) ImGui::BulletText("%s", u.c_str());
+        }
+        if (!cs.bluesky_users.empty()) {
+            ImGui::TextColored(colors::NeonCyan, "Bluesky (%zu):", cs.bluesky_users.size());
+            for (const auto& u : cs.bluesky_users) ImGui::BulletText("%s", u.c_str());
+        }
+        if (!cs.mastodon_users.empty()) {
+            ImGui::TextColored(colors::NeonCyan, "Mastodon (%zu):", cs.mastodon_users.size());
+            for (const auto& u : cs.mastodon_users) ImGui::BulletText("%s", u.c_str());
+        }
+        if (!cs.osint_links.empty()) {
+            RenderPivotLinks(cs.osint_links);
+        }
+    }
+
     ImGui::EndChild();
     ImGui::PopStyleColor();
 }
 
 void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
-    DrawSectionHeader("09", "INTERACTIVE OSINT LINK GRAPH", mono_font_);
+    DrawSectionHeader("09", "INTERACTIVE OSINT LINK GRAPH (PHOTO, GEOINT & SOCIAL PIVOTS)", mono_font_);
 
     const size_t sig = ComputeSessionGraphSig(s);
     if (s.id != graph_session_id_ || sig != graph_data_sig_ || (graph_nodes_.empty() && !s.target.empty())) {
         RebuildLinkGraph(s);
     }
 
-    ImGui::TextColored(colors::TextMuted, "ЛКМ — перетаскивание, колесо — масштаб [%.0f%%]. Клик по узлу со ссылкой открывает URL.", graph_zoom_ * 100.0f);
+    std::string parent_preview = "Корень графа";
+    if (!graph_parent_key_.empty()) {
+        for (const auto& gn : graph_nodes_) {
+            if (gn.key == graph_parent_key_) {
+                parent_preview = gn.label;
+                break;
+            }
+        }
+    }
+    ImGui::SetNextItemWidth(175.0f * ui_scale_);
+    if (ImGui::BeginCombo("##GRAPH_PARENT", parent_preview.c_str())) {
+        if (ImGui::Selectable("Корень графа", graph_parent_key_.empty())) {
+            graph_parent_key_.clear();
+        }
+        for (size_t i = 0; i < std::min<size_t>(graph_nodes_.size(), 30); ++i) {
+            const auto& gn = graph_nodes_[i];
+            if (gn.key.empty()) continue;
+            ImGui::PushID(static_cast<int>(i));
+            std::string item_lbl = gn.label + " [" + (gn.sublabel.empty() ? gn.kind_tag : gn.sublabel) + "]";
+            if (ImGui::Selectable(item_lbl.c_str(), graph_parent_key_ == gn.key)) {
+                graph_parent_key_ = gn.key;
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+
+    const char* chain_types[] = {"Авто", "Telegram @", "Username", "Email", "Телефон", "Домен / IP", "Город / GEOINT", "Заметка / Факт"};
+    const TargetKind chain_kinds[] = {
+        TargetKind::Auto, TargetKind::Telegram, TargetKind::Username,
+        TargetKind::Email, TargetKind::Phone, TargetKind::DomainOrIp,
+        TargetKind::GeoInt, TargetKind::Auto
+    };
+    ImGui::SetNextItemWidth(135.0f * ui_scale_);
+    ImGui::Combo("##GRAPH_CHAIN_TYPE", &graph_chain_kind_idx_, chain_types, 8);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240.0f * ui_scale_);
+    bool enter_gchain = ImGui::InputTextWithHint(
+        "##GRAPH_CHAIN_IN",
+        "@tg, ник, email, +тел, домен, город или заметка...",
+        graph_chain_buf_,
+        sizeof(graph_chain_buf_),
+        ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(125.0f * ui_scale_);
+    ImGui::InputTextWithHint("##GRAPH_REL", "Связь...", graph_relation_buf_, sizeof(graph_relation_buf_));
+    ImGui::SameLine();
+    if (ImGui::Button("+ В граф") || enter_gchain) {
+        const int idx = std::clamp(graph_chain_kind_idx_, 0, 7);
+        const std::string from_k = graph_parent_key_.empty() ? SessionRootNodeKey(s) : graph_parent_key_;
+        const std::string rel_s = utils::Trim(graph_relation_buf_);
+        if (idx == 7) {
+            AttachCustomNodeToGraph(graph_chain_buf_, graph_chain_buf_, "", from_k, rel_s.empty() ? "Заметка" : rel_s);
+            graph_chain_buf_[0] = '\0';
+        } else {
+            const TargetKind ck = chain_kinds[idx];
+            StartChainPivot(ck, graph_chain_buf_, from_k, rel_s.empty() ? (idx == 6 ? "Город GEOINT" : "Связано") : rel_s);
+        }
+    }
+
+    if (ImGui::SmallButton("+ Фото с диска")) {
+        pending_dialog_ = PendingDialog::AddGraphPhoto;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("+ Фото Ctrl+V")) {
+        image::LoadedImage clip_img;
+        std::string err;
+        if (image::LoadImageFromClipboard(hwnd_, clip_img, &err)) {
+            const std::string from_k = graph_parent_key_.empty() ? SessionRootNodeKey(s) : graph_parent_key_;
+            AttachLoadedImageToGraph(std::move(clip_img), from_k, utils::Trim(graph_relation_buf_).empty() ? "Фото (буфер)" : graph_relation_buf_);
+        } else {
+            status_toast_ = err.empty() ? "Буфер не содержит изображения" : err;
+            toast_timer_ = 2.0f;
+        }
+    }
+    if (!loaded_image_.rgba.empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("+ Текущее фото [06]")) {
+            const std::string from_k = graph_parent_key_.empty() ? SessionRootNodeKey(s) : graph_parent_key_;
+            AttachLoadedImageToGraph(loaded_image_, from_k, "Фото [06]");
+        }
+    }
     ImGui::SameLine();
     if (ImGui::SmallButton("Reset View")) {
         graph_pan_ = ImVec2(0, 0);
         graph_zoom_ = 1.0f;
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Rebuild Graph")) {
+    if (ImGui::SmallButton("Rebuild")) {
         RebuildLinkGraph(s);
     }
+    ImGui::SameLine();
+    ImGui::TextColored(colors::TextMuted, "[%.0f%%] Клик — инспектор, 2xКлик — URL", graph_zoom_ * 100.0f);
 
-    const char* chain_types[] = {"Авто", "Telegram @", "Username", "Email", "Телефон", "Домен"};
-    const TargetKind chain_kinds[] = {
-        TargetKind::Auto, TargetKind::Telegram, TargetKind::Username,
-        TargetKind::Email, TargetKind::Phone, TargetKind::DomainOrIp
-    };
-    ImGui::SetNextItemWidth(115.0f * ui_scale_);
-    ImGui::Combo("##GRAPH_CHAIN_TYPE", &graph_chain_kind_idx_, chain_types, 6);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(280.0f * ui_scale_);
-    bool enter_gchain = ImGui::InputTextWithHint(
-        "##GRAPH_CHAIN_IN",
-        "Продолжить цепочку (@tg, ник, email, +тел, домен)...",
-        graph_chain_buf_,
-        sizeof(graph_chain_buf_),
-        ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::SameLine();
-    if (ImGui::Button("+ В граф") || enter_gchain) {
-        const TargetKind ck = chain_kinds[std::clamp(graph_chain_kind_idx_, 0, 5)];
-        StartChainPivot(ck, graph_chain_buf_, SessionRootNodeKey(s), "Связано");
-    }
+    const ImVec2 avail_sz = ImGui::GetContentRegionAvail();
+    if (avail_sz.x < 100.0f || avail_sz.y < 80.0f) return;
+    const float canvas_w = std::max(120.0f, avail_sz.x * 0.72f);
 
     const ImVec2 canvas_p0 = ImGui::GetCursorScreenPos();
-    const ImVec2 canvas_sz = ImGui::GetContentRegionAvail();
-    if (canvas_sz.x < 50.0f || canvas_sz.y < 50.0f) return;
+    const ImVec2 canvas_sz(canvas_w, avail_sz.y);
     const ImVec2 canvas_p1(canvas_p0.x + canvas_sz.x, canvas_p0.y + canvas_sz.y);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -4004,83 +5086,192 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
         canvas_p0.x + canvas_sz.x * 0.5f + graph_pan_.x,
         canvas_p0.y + canvas_sz.y * 0.5f + graph_pan_.y);
 
-    if (graph_nodes_.empty()) {
-        dl->AddText(ImVec2(origin.x - 130.0f, origin.y - 10.0f), IM_COL32(120, 150, 180, 220),
-                    "Run a scan to populate the OSINT Link Graph");
-        dl->PopClipRect();
-        return;
-    }
-
-    const ImVec2 mouse = ImGui::GetIO().MousePos;
     size_t hovered_idx = SIZE_MAX;
-    for (size_t i = 0; i < graph_nodes_.size(); ++i) {
-        const auto& n = graph_nodes_[i];
-        const ImVec2 p(origin.x + n.pos.x * graph_zoom_, origin.y + n.pos.y * graph_zoom_);
-        const float r = n.radius * graph_zoom_;
-        const float dx = mouse.x - p.x;
-        const float dy = mouse.y - p.y;
-        if (hovered && (dx * dx + dy * dy) <= (r + 9.0f) * (r + 9.0f)) {
-            hovered_idx = i;
-        }
-    }
-
-    for (const auto& edge : graph_edges_) {
-        const auto& a = graph_nodes_[edge.from];
-        const auto& b = graph_nodes_[edge.to];
-        const ImVec2 pa(origin.x + a.pos.x * graph_zoom_, origin.y + a.pos.y * graph_zoom_);
-        const ImVec2 pb(origin.x + b.pos.x * graph_zoom_, origin.y + b.pos.y * graph_zoom_);
-        const bool highlight = (hovered_idx != SIZE_MAX) && (edge.from == hovered_idx || edge.to == hovered_idx);
-        const ImU32 col = highlight
-            ? IM_COL32(0, 240, 255, 225)
-            : ImGui::ColorConvertFloat4ToU32(edge.color);
-        dl->AddLine(pa, pb, col, highlight ? 2.2f : 1.4f);
-        if (highlight && !edge.relation.empty()) {
-            const ImVec2 mid(0.5f * (pa.x + pb.x), 0.5f * (pa.y + pb.y));
-            dl->AddRectFilled(ImVec2(mid.x - 2.0f, mid.y - 8.0f), ImVec2(mid.x + 88.0f, mid.y + 8.0f), IM_COL32(8, 14, 24, 210));
-            dl->AddText(ImVec2(mid.x, mid.y - 7.0f), IM_COL32(0, 240, 255, 255), edge.relation.c_str());
-        }
-    }
-
-    const GraphNode* hovered_node = (hovered_idx < graph_nodes_.size()) ? &graph_nodes_[hovered_idx] : nullptr;
-    for (size_t i = 0; i < graph_nodes_.size(); ++i) {
-        const auto& n = graph_nodes_[i];
-        const ImVec2 p(origin.x + n.pos.x * graph_zoom_, origin.y + n.pos.y * graph_zoom_);
-        const float r = n.radius * graph_zoom_;
-        const ImU32 col = ImGui::ColorConvertFloat4ToU32(n.color);
-        const ImU32 glow = ImGui::ColorConvertFloat4ToU32(ImVec4(n.color.x, n.color.y, n.color.z, 0.20f));
-
-        const float pulse = n.is_root ? (3.0f + std::sin(time_sec * 3.5f) * 2.5f) : 2.0f;
-        dl->AddCircleFilled(p, r + pulse + 4.0f, glow, 28);
-        dl->AddCircleFilled(p, r, IM_COL32(10, 18, 30, 245), 28);
-        dl->AddCircle(p, r, col, 28, (i == hovered_idx || n.is_root) ? 2.4f : 1.6f);
-
-        dl->AddText(ImVec2(p.x + r + 6.0f, p.y - 8.0f), IM_COL32(230, 242, 252, 240), n.label.c_str());
-        if (!n.sublabel.empty()) {
-            dl->AddText(ImVec2(p.x + r + 6.0f, p.y + 7.0f), IM_COL32(130, 165, 195, 200), n.sublabel.c_str());
+    if (graph_nodes_.empty()) {
+        dl->AddText(ImVec2(origin.x - 160.0f, origin.y - 10.0f), IM_COL32(120, 150, 180, 220),
+                    "Запустите поиск или добавьте фото / город / заметку сверху");
+    } else {
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+        for (size_t i = 0; i < graph_nodes_.size(); ++i) {
+            const auto& n = graph_nodes_[i];
+            const ImVec2 p(origin.x + n.pos.x * graph_zoom_, origin.y + n.pos.y * graph_zoom_);
+            const float r = n.radius * graph_zoom_;
+            const float dx = mouse.x - p.x;
+            const float dy = mouse.y - p.y;
+            if (hovered && (dx * dx + dy * dy) <= (r + 10.0f) * (r + 10.0f)) {
+                hovered_idx = i;
+            }
         }
 
-        if (i == hovered_idx && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !n.url.empty()) {
-            utils::OpenUrlInBrowser(n.url);
+        for (const auto& edge : graph_edges_) {
+            const auto& a = graph_nodes_[edge.from];
+            const auto& b = graph_nodes_[edge.to];
+            const ImVec2 pa(origin.x + a.pos.x * graph_zoom_, origin.y + a.pos.y * graph_zoom_);
+            const ImVec2 pb(origin.x + b.pos.x * graph_zoom_, origin.y + b.pos.y * graph_zoom_);
+            const bool highlight = (hovered_idx != SIZE_MAX) && (edge.from == hovered_idx || edge.to == hovered_idx);
+            const ImU32 col = highlight
+                ? IM_COL32(0, 240, 255, 225)
+                : ImGui::ColorConvertFloat4ToU32(edge.color);
+            dl->AddLine(pa, pb, col, highlight ? 2.2f : 1.4f);
+            if (highlight && !edge.relation.empty()) {
+                const ImVec2 mid(0.5f * (pa.x + pb.x), 0.5f * (pa.y + pb.y));
+                const ImVec2 tsz = ImGui::CalcTextSize(edge.relation.c_str());
+                dl->AddRectFilled(ImVec2(mid.x - 4.0f, mid.y - 9.0f),
+                                  ImVec2(mid.x + tsz.x + 6.0f, mid.y + 8.0f),
+                                  IM_COL32(8, 14, 24, 220), 3.0f);
+                dl->AddText(ImVec2(mid.x, mid.y - 7.0f), IM_COL32(0, 240, 255, 255), edge.relation.c_str());
+            }
+        }
+
+        const bool clicked_no_drag = hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                                     ImGui::GetIO().MouseDragMaxDistanceSqr[0] < 25.0f;
+
+        for (size_t i = 0; i < graph_nodes_.size(); ++i) {
+            const auto& n = graph_nodes_[i];
+            const ImVec2 p(origin.x + n.pos.x * graph_zoom_, origin.y + n.pos.y * graph_zoom_);
+            const float r = n.radius * graph_zoom_;
+            const ImU32 col = ImGui::ColorConvertFloat4ToU32(n.color);
+            const ImU32 glow = ImGui::ColorConvertFloat4ToU32(ImVec4(n.color.x, n.color.y, n.color.z, 0.22f));
+            const bool is_sel = (!selected_graph_node_key_.empty() && selected_graph_node_key_ == n.key);
+
+            const GraphThumb* thumb = (!n.image_path.empty()) ? GetOrCreateGraphThumb(n.image_path) : nullptr;
+            if (thumb && thumb->srv) {
+                const float half = std::max(14.0f, r * 1.05f);
+                const ImVec2 tp0(p.x - half, p.y - half);
+                const ImVec2 tp1(p.x + half, p.y + half);
+                dl->AddRectFilled(ImVec2(tp0.x - 3.0f, tp0.y - 3.0f), ImVec2(tp1.x + 3.0f, tp1.y + 3.0f), glow, 5.0f);
+                dl->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(thumb->srv)), tp0, tp1);
+                dl->AddRect(tp0, tp1, is_sel ? IM_COL32(0, 255, 156, 255) : col, 4.0f, 0, (i == hovered_idx || is_sel) ? 2.6f : 1.8f);
+            } else {
+                const float pulse = n.is_root ? (3.0f + std::sin(time_sec * 3.5f) * 2.5f) : (is_sel ? 3.0f : 2.0f);
+                dl->AddCircleFilled(p, r + pulse + 4.0f, glow, 28);
+                dl->AddCircleFilled(p, r, IM_COL32(10, 18, 30, 245), 28);
+                dl->AddCircle(p, r, is_sel ? IM_COL32(255, 255, 255, 245) : col, 28,
+                              (i == hovered_idx || n.is_root || is_sel) ? 2.5f : 1.6f);
+            }
+
+            dl->AddText(ImVec2(p.x + r + 8.0f, p.y - 8.0f), IM_COL32(230, 242, 252, 240), n.label.c_str());
+            if (!n.sublabel.empty()) {
+                dl->AddText(ImVec2(p.x + r + 8.0f, p.y + 7.0f), IM_COL32(130, 165, 195, 200), n.sublabel.c_str());
+            }
+
+            if (i == hovered_idx) {
+                if (clicked_no_drag) {
+                    selected_graph_node_key_ = n.key;
+                }
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !n.url.empty()) {
+                    utils::OpenUrlInBrowser(n.url);
+                }
+            }
         }
     }
 
     dl->PopClipRect();
 
-    if (hovered_node) {
+    if (hovered_idx < graph_nodes_.size()) {
+        const GraphNode& hn = graph_nodes_[hovered_idx];
         ImGui::BeginTooltip();
-        ImGui::PushTextWrapPos(360.0f * ui_scale_);
-        ImGui::TextColored(hovered_node->color, "%s", hovered_node->label.c_str());
-        if (!hovered_node->sublabel.empty()) ImGui::Text("%s", hovered_node->sublabel.c_str());
-        if (!hovered_node->details.empty()) {
+        ImGui::PushTextWrapPos(340.0f * ui_scale_);
+        ImGui::TextColored(hn.color, "%s", hn.label.c_str());
+        if (!hn.sublabel.empty()) ImGui::Text("%s", hn.sublabel.c_str());
+        if (!hn.details.empty()) {
             ImGui::Separator();
-            ImGui::TextWrapped("%s", hovered_node->details.c_str());
+            ImGui::TextWrapped("%s", hn.details.c_str());
         }
-        if (!hovered_node->url.empty()) {
-            ImGui::TextColored(colors::NeonCyan, "Click to open: %s", hovered_node->url.c_str());
-        }
+        if (!hn.url.empty()) ImGui::TextColored(colors::NeonCyan, "2xClick: %s", hn.url.c_str());
         ImGui::PopTextWrapPos();
         ImGui::EndTooltip();
     }
+
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+    ImGui::BeginChild("##GRAPH_INSPECTOR", ImVec2(0, avail_sz.y), ImGuiChildFlags_Borders);
+    ImGui::TextColored(colors::NeonCyan, "NODE INSPECTOR");
+    ImGui::Separator();
+
+    const GraphNode* sel_node = nullptr;
+    if (!selected_graph_node_key_.empty()) {
+        for (const auto& gn : graph_nodes_) {
+            if (gn.key == selected_graph_node_key_) {
+                sel_node = &gn;
+                break;
+            }
+        }
+    }
+    if (!sel_node && !graph_nodes_.empty()) sel_node = &graph_nodes_[0];
+
+    if (!sel_node) {
+        ImGui::TextColored(colors::TextMuted, "Кликните по любому узлу графа, чтобы просмотреть детали, фото или продолжить цепочку от него.");
+    } else {
+        if (mono_big_font_) ImGui::PushFont(mono_big_font_);
+        ImGui::TextColored(sel_node->color, "%s", sel_node->label.c_str());
+        if (mono_big_font_) ImGui::PopFont();
+        if (!sel_node->sublabel.empty()) {
+            DrawStatusPill(sel_node->sublabel.c_str(), sel_node->color);
+        }
+
+        if (!sel_node->image_path.empty()) {
+            if (const GraphThumb* thumb = GetOrCreateGraphThumb(sel_node->image_path)) {
+                ImGui::Spacing();
+                const float max_p = std::min(ImGui::GetContentRegionAvail().x - 10.0f, 190.0f * ui_scale_);
+                const float asp = static_cast<float>(thumb->width) / static_cast<float>(std::max(1, thumb->height));
+                float pw = max_p;
+                float ph = pw / std::max(0.2f, asp);
+                if (ph > 160.0f * ui_scale_) {
+                    ph = 160.0f * ui_scale_;
+                    pw = ph * asp;
+                }
+                ImGui::Image(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(thumb->srv)), ImVec2(pw, ph));
+            }
+        }
+
+        if (!sel_node->details.empty()) {
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::TextWrapped("%s", sel_node->details.c_str());
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        if (!sel_node->key.empty()) {
+            if (ImGui::Button("Выбрать родителем (От узла)", ImVec2(-1.0f, 0.0f))) {
+                graph_parent_key_ = sel_node->key;
+                status_toast_ = "Родительский узел: " + sel_node->label;
+                toast_timer_ = 2.0f;
+            }
+        }
+        if (sel_node->kind_tag == "city") {
+            if (ImGui::Button("Искать соцсети по этому городу ->", ImVec2(-1.0f, 0.0f))) {
+                StartChainPivot(TargetKind::GeoInt, sel_node->label, sel_node->key, "Город GEOINT");
+            }
+        } else if (sel_node->kind_tag == "tg") {
+            if (ImGui::Button("Углубленный скан TG + Граф ->", ImVec2(-1.0f, 0.0f))) {
+                StartChainPivot(TargetKind::Telegram, sel_node->label, sel_node->key, "TG Deep");
+            }
+        } else if (sel_node->kind_tag == "domain") {
+            if (ImGui::Button("Скан хоста / доменов ->", ImVec2(-1.0f, 0.0f))) {
+                StartChainPivot(TargetKind::DomainOrIp, sel_node->label, sel_node->key, "Host Recon");
+            }
+        }
+        if (!sel_node->url.empty()) {
+            if (ImGui::Button("Открыть URL", ImVec2(-1.0f, 0.0f))) {
+                utils::OpenUrlInBrowser(sel_node->url);
+            }
+        }
+        if (ImGui::Button("Копировать инфо", ImVec2(-1.0f, 0.0f))) {
+            std::string full = sel_node->label + "\n" + sel_node->sublabel + "\n" + sel_node->details +
+                               (sel_node->url.empty() ? "" : ("\n" + sel_node->url));
+            CopyToClipboard(full, status_toast_, toast_timer_);
+        }
+        if (sel_node->key.rfind("custom:", 0) == 0) {
+            if (ImGui::Button("Удалить узел", ImVec2(-1.0f, 0.0f))) {
+                RemoveCustomNodeFromGraph(sel_node->key);
+            }
+        }
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
 }
 
 void AppGui::RenderTabHistoryConfig() {

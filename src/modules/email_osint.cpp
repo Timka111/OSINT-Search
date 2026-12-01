@@ -1167,12 +1167,18 @@ EmailIntel AnalyzeEmail(
         (out.domain == "proton.me" || out.domain == "protonmail.com" ||
          out.domain == "pm.me" || out.domain == "protonmail.ch" ||
          mx_has_proton);
+    NetworkIntel corp_dom_intel;
     const bool check_webfinger = (!IsFreeWebmailDomain(out.domain) && !out.is_disposable);
 
     std::vector<std::thread> workers;
     workers.emplace_back([&]() {
         EnsureBreachCatalogLoaded(settings, cancel_flag);
     });
+    if (check_webfinger) {
+        workers.emplace_back([&]() {
+            network::QueryDomainStealerIntel(out.domain, settings, corp_dom_intel, cancel_flag);
+        });
+    }
     workers.emplace_back([&]() {
         if (out.md5_hash.empty()) return;
         HttpResponse r = HttpGet("https://en.gravatar.com/" + out.md5_hash + ".json", req_opts);
@@ -1337,6 +1343,44 @@ EmailIntel AnalyzeEmail(
     }
 
     if (!hr_body.empty()) ParseHudsonRockJson(hr_body, out);
+    if (corp_dom_intel.domain_stealer_checked) {
+        out.domain_stealer_checked = true;
+        out.domain_stealer_total = corp_dom_intel.domain_stealer_total;
+        out.domain_stealer_employees = corp_dom_intel.domain_stealer_employees;
+        out.domain_stealer_users = corp_dom_intel.domain_stealer_users;
+        out.domain_stealer_summary =
+            "Домен " + out.domain + ": " + std::to_string(corp_dom_intel.domain_stealer_total) +
+            " стиллеров (Сотр: " + std::to_string(corp_dom_intel.domain_stealer_employees) +
+            ", Польз: " + std::to_string(corp_dom_intel.domain_stealer_users) + ")";
+    }
+
+    if (!(cancel_flag && cancel_flag->load())) {
+        std::string gh_login;
+        if (!out.github_accounts.empty()) {
+            const size_t sp = out.github_accounts.front().find(' ');
+            gh_login = out.github_accounts.front().substr(0, sp);
+        } else if (!out.github_commit_handles.empty() && out.github_commit_handles.front().rfind("commit @", 0) != 0) {
+            const size_t sp = out.github_commit_handles.front().find(' ');
+            gh_login = out.github_commit_handles.front().substr(0, sp);
+        }
+        if (!gh_login.empty()) {
+            HttpResponse rg = HttpGet("https://api.github.com/users/" + utils::UrlEncode(gh_login) + "/gists?per_page=4", fast_opts);
+            if (rg.ok && rg.status_code == 200) {
+                auto jg = nlohmann::json::parse(rg.body, nullptr, false);
+                if (jg.is_array()) {
+                    for (const auto& g : jg) {
+                        if (!g.is_object()) continue;
+                        std::string desc = jutil::GetStr(g, "description", 80);
+                        std::string hurl = jutil::GetStr(g, "html_url", 160);
+                        if (!hurl.empty()) {
+                            AddUniqueString(out.github_gists, desc.empty() ? hurl : (desc + " | " + hurl), 6);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if (!xon_analytics_body.empty()) ParseXposedOrNotAnalyticsJson(xon_analytics_body, out);
     if (!xon_check_body.empty()) ParseXposedOrNotCheckJson(xon_check_body, out);
     if (!leakcheck_body.empty()) ParseLeakCheckJson(leakcheck_body, out);
@@ -1390,6 +1434,8 @@ EmailIntel AnalyzeEmail(
                                  "https://www.google.com/search?q=" + utils::UrlEncode("\"" + out.email + "\" (site:pastebin.com OR filetype:pdf OR filetype:txt)") + gl_param);
     out.osint_links.emplace_back("Gravatar Avatar Check", "https://www.gravatar.com/avatar/" + grav_hash_used + "?d=404");
     out.osint_links.emplace_back("HaveIBeenPwned", "https://haveibeenpwned.com/unifiedsearch/" + q_raw_email);
+    out.osint_links.emplace_back("XposedOrNot", "https://xposedornot.com/");
+    out.osint_links.emplace_back("HudsonRock Domain Tool", "https://www.hudsonrock.com/free-tools");
     out.osint_links.emplace_back("Epieos Lookup", "https://epieos.com/?q=" + q_raw_email + "&t=email");
     out.osint_links.emplace_back("Keys.OpenPGP.org", "https://keys.openpgp.org/search?q=" + q_raw_email);
     out.osint_links.emplace_back("Ubuntu PGP Index", "https://keyserver.ubuntu.com/pks/lookup?search=" + q_raw_email + "&fingerprint=on&op=index");

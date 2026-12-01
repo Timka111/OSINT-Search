@@ -178,6 +178,11 @@ struct EmailIntel {
     bool stealer_intel_found = false;
     std::string stealer_intel_summary;
     std::vector<EmailStealerEntry> stealer_entries;
+    bool domain_stealer_checked = false;
+    int domain_stealer_total = 0;
+    int domain_stealer_employees = 0;
+    int domain_stealer_users = 0;
+    std::string domain_stealer_summary;
 
     bool pgp_vks_verified = false;
     bool proton_account_found = false;
@@ -187,6 +192,7 @@ struct EmailIntel {
     std::vector<std::pair<std::string, std::string>> webfinger_links;
     std::vector<std::string> github_accounts;
     std::vector<std::string> github_commit_handles;
+    std::vector<std::string> github_gists;
     std::string reputation_summary;
     std::vector<std::string> reputation_profiles;
     std::vector<std::pair<std::string, std::string>> osint_links;
@@ -237,6 +243,23 @@ struct NetworkIntel {
     bool has_robots_txt = false;
     bool has_security_txt = false;
     std::vector<std::pair<std::string, std::string>> security_headers;
+    std::vector<int> shodan_open_ports;
+    std::vector<std::string> shodan_hostnames;
+    std::vector<std::string> shodan_vulns;
+    std::vector<std::string> shodan_tags;
+    int otx_pulse_count = 0;
+    std::string otx_summary;
+    std::string ripe_prefix;
+    std::string ripe_abuse_email;
+    std::vector<std::string> urlscan_hits;
+    bool domain_stealer_checked = false;
+    int domain_stealer_total = 0;
+    int domain_stealer_employees = 0;
+    int domain_stealer_users = 0;
+    int domain_stealer_third_parties = 0;
+    std::string domain_stealer_last_date;
+    std::vector<std::string> domain_stealer_urls;
+    std::vector<std::string> domain_stealer_families;
     std::vector<std::pair<std::string, std::string>> osint_links;
 };
 
@@ -387,19 +410,72 @@ struct TelegramIntel {
     std::string profile_url;
     std::string preview_url;
     bool exists = false;
+    bool is_verified = false;
     std::string entity_type;
     std::string display_name;
     std::string extra_counter;
+    std::string photos_counter;
+    std::string videos_counter;
+    std::string files_counter;
+    std::string links_counter;
     std::string bio;
     std::string avatar_url;
     std::string action_label;
+    std::string visibility_note;
 
     std::vector<std::string> extracted_phones;
     std::vector<std::string> extracted_emails;
     std::vector<std::string> extracted_mentions;
+    std::vector<std::string> linked_chats;
+    std::vector<std::string> forwarded_from;
+    std::vector<std::string> invite_links;
+    std::vector<std::string> mentioned_bots;
+    std::vector<std::string> hashtags;
+    std::vector<std::string> crypto_addresses;
+    std::vector<std::string> extracted_locations;
+    std::vector<std::string> media_photo_urls;
+    std::vector<std::string> external_domains;
     std::vector<std::string> extracted_urls;
     std::vector<std::string> recent_posts;
     std::vector<std::pair<std::string, std::string>> osint_links;
+};
+
+struct GeoLocationClue {
+    std::string place_name;
+    std::string source_label;
+    std::string parent_key;
+    std::string relation;
+    double lat = 0.0;
+    double lon = 0.0;
+    bool has_coord = false;
+    std::string maps_url;
+    std::string details;
+};
+
+struct CitySocialResult {
+    std::string city_query;
+    std::string resolved_name;
+    std::string country;
+    double lat = 0.0;
+    double lon = 0.0;
+    bool has_coord = false;
+    std::string maps_url;
+    std::vector<std::string> github_users;
+    std::vector<std::string> bluesky_users;
+    std::vector<std::string> mastodon_users;
+    std::vector<std::string> correlated_notes;
+    std::vector<std::pair<std::string, std::string>> osint_links;
+};
+
+struct CustomGraphNode {
+    std::string key;
+    std::string parent_key;
+    std::string relation;
+    std::string label;
+    std::string sublabel;
+    std::string url;
+    std::string details;
+    std::string image_path;
 };
 
 struct LogEntry {
@@ -442,12 +518,18 @@ struct ScanSession {
 
     bool has_image = false;
     ImageIntel image;
+    std::vector<ImageIntel> extra_images;
 
     bool has_telegram = false;
     TelegramIntel telegram;
 
     bool has_geoint = false;
     GeoIntIntel geoint;
+
+    std::vector<GeoLocationClue> geo_clues;
+    bool has_city_social = false;
+    CitySocialResult city_social;
+    std::vector<CustomGraphNode> custom_nodes;
 
     std::vector<GraphPivotLink> pivot_links;
 };
