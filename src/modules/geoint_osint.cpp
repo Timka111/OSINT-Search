@@ -1406,7 +1406,7 @@ GeoIntIntel AnalyzeGeoLocation(
 
             if (!(cancel_flag && cancel_flag->load())) {
                 std::string ph_q =
-                    "https://photon.komoot.io/api/?q=" + utils::UrlEncode(queries[qi]) + "&limit=6";
+                    "https://photon.komoot.io/api/?q=" + utils::UrlEncode(queries[qi]) + "&limit=12";
                 if (has_ref) {
                     char ll[96];
                     std::snprintf(ll, sizeof(ll), "&lat=%.5f&lon=%.5f", ref_lat, ref_lon);
@@ -1418,6 +1418,33 @@ GeoIntIntel AnalyzeGeoLocation(
                 }
             }
             if (!text_places.empty()) break;
+        }
+
+        if (text_places.size() > 1) {
+            auto score_place = [&](const GeoPoiPlace& p) -> int {
+                int sc = 0;
+                if (has_cbox && p.lat >= cbox.min_lat && p.lat <= cbox.max_lat &&
+                    p.lon >= cbox.min_lon && p.lon <= cbox.max_lon) {
+                    sc += 4;
+                }
+                if (!p.city.empty() && queries.front().find(p.city) != std::string::npos) {
+                    sc += 2;
+                }
+                if (!p.address.empty() && !ocr_city_hint.empty() &&
+                    p.address.find(ocr_city_hint) != std::string::npos) {
+                    sc += 2;
+                }
+                return sc;
+            };
+            std::stable_sort(text_places.begin(), text_places.end(), [&](const GeoPoiPlace& a, const GeoPoiPlace& b) {
+                const int sa = score_place(a);
+                const int sb = score_place(b);
+                if (sa != sb) return sa > sb;
+                if (has_ref && a.distance_km >= 0.0 && b.distance_km >= 0.0) {
+                    return a.distance_km < b.distance_km;
+                }
+                return false;
+            });
         }
 
         for (auto& tp : text_places) {

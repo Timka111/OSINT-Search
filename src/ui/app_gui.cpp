@@ -2655,6 +2655,7 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
                                std::clamp((m.y - img_p0.y) / draw_h, 0.0f, 1.0f));
                     if (shadow_pts_count_ >= 3) shadow_pts_count_ = 0;
                     shadow_pts_norm_[shadow_pts_count_++] = npt;
+                    geo_use_manual_ratio_ = false;
                     RefreshLiveGeoPreview();
                 }
             }
@@ -2776,6 +2777,8 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
         }
         if (!g.exif_datetime.empty()) {
             KeyValueRow("EXIF Дата / Offset", g.exif_datetime + " (" + g.exif_utc_offset + ")", status_toast_, toast_timer_, 954);
+        } else if (!g.file_timestamp.empty()) {
+            KeyValueRow("Дата файла (ОС)", g.file_timestamp, status_toast_, toast_timer_, 954);
         }
         if (!g.camera_info.empty()) {
             KeyValueRow("Камера", g.camera_info, status_toast_, toast_timer_, 955);
@@ -2799,9 +2802,31 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
         }
     }
 
+    if (!g.extracted_phone_hints.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonCyan, "ТЕЛЕФОНЫ / РЕГИОН ИЗ ТЕКСТА:");
+        for (const auto& ph : g.extracted_phone_hints) {
+            ImGui::BulletText("%s", ph.c_str());
+        }
+    }
+
+    if (!g.matched_cities.empty() && !g.has_exif_gps) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonCyan, "ПОДХОДЯЩИЕ ГОРОДА НА СОЛНЕЧНОЙ ДУГЕ (%zu):", g.matched_cities.size());
+        for (size_t i = 0; i < g.matched_cities.size(); ++i) {
+            const auto& mc = g.matched_cities[i];
+            if (i > 0 && i % 2 != 0) ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(9650 + i));
+            if (ImGui::SmallButton(mc.label.c_str())) {
+                utils::OpenUrlInBrowser(mc.maps_url);
+            }
+            ImGui::PopID();
+        }
+    }
+
     if (!g.regional_candidates.empty() && !g.has_exif_gps) {
         ImGui::Spacing();
-        ImGui::TextColored(colors::NeonAmber, "ТОЧКИ НА ДУГЕ СОЛНЦА (%zu) ДЛЯ ВЫБРАННОЙ СТРАНЫ:", g.regional_candidates.size());
+        ImGui::TextColored(colors::NeonAmber, "ТОЧКИ НА ДУГЕ СОЛНЦА (%zu) ДЛЯ РЕГИОНА:", g.regional_candidates.size());
         for (size_t i = 0; i < g.regional_candidates.size(); ++i) {
             const auto& rc = g.regional_candidates[i];
             if (i > 0 && i % 2 != 0) ImGui::SameLine();
@@ -2818,7 +2843,7 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
     if (!g.matched_places.empty()) {
         ImGui::Spacing();
         ImGui::Separator();
-        ImGui::TextColored(colors::NeonGreen, "НАЙДЕННЫЕ КОФЕЙНИ, МЕСТА И АДРЕСА (%zu):", g.matched_places.size());
+        ImGui::TextColored(colors::NeonGreen, "НАЙДЕННЫЕ ЛОКАЦИИ, ОРИЕНТИРЫ И АДРЕСА (OSM + Wikipedia) (%zu):", g.matched_places.size());
         const float pt_h = std::min(190.0f, 36.0f + static_cast<float>(g.matched_places.size()) * 26.0f) * ui_scale_;
         if (ImGui::BeginTable("##GEO_POIS", 4,
                 ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
