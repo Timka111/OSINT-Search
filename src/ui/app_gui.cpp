@@ -3,6 +3,7 @@
 #include "core/report_exporter.hpp"
 #include "modules/domain_ip_osint.hpp"
 #include "modules/email_osint.hpp"
+#include "modules/geoint_osint.hpp"
 #include "modules/phone_osint.hpp"
 #include "modules/telegram_osint.hpp"
 #include "modules/username_osint.hpp"
@@ -275,11 +276,142 @@ bool AppGui::ApplyLoadedImage(image::LoadedImage img) {
         std::snprintf(image_path_buf_, sizeof(image_path_buf_), "%s", loaded_image_.file_path.c_str());
     }
     crop_rect_ = {0.0f, 0.0f, 1.0f, 1.0f};
+    shadow_pts_count_ = 0;
     image_load_error_.clear();
+
+    ImageIntel meta;
+    bool loaded_meta = !loaded_image_.file_path.empty() && image::ExtractFileMetadataOnly(loaded_image_.file_path, meta);
+    std::string ts_src = (loaded_meta && !meta.date_taken.empty())
+        ? meta.date_taken
+        : (!loaded_image_.file_path.empty() ? geoint::GetFileLastWriteExifFormat(loaded_image_.file_path) : std::string{});
+    int ey = 0, em = 0, ed = 0, eh = 0, emin = 0, esec = 0;
+    if (!ts_src.empty() &&
+        (std::sscanf(ts_src.c_str(), "%d:%d:%d %d:%d:%d", &ey, &em, &ed, &eh, &emin, &esec) >= 5 ||
+         std::sscanf(ts_src.c_str(), "%d-%d-%d %d:%d:%d", &ey, &em, &ed, &eh, &emin, &esec) >= 5)) {
+        geo_date_[0] = ey; geo_date_[1] = em; geo_date_[2] = ed;
+        geo_time_[0] = eh; geo_time_[1] = emin; geo_time_[2] = esec;
+    }
+    if (loaded_meta) {
+        if (!meta.offset_time.empty()) {
+            int sign = 1;
+            std::string os = utils::Trim(meta.offset_time);
+            if (!os.empty() && os.front() == '-') { sign = -1; os.erase(os.begin()); }
+            else if (!os.empty() && os.front() == '+') { os.erase(os.begin()); }
+            int oh = 0, om = 0;
+            if (std::sscanf(os.c_str(), "%d:%d", &oh, &om) >= 1) {
+                geo_utc_offset_h_ = static_cast<float>(sign * (oh + om / 60.0));
+            }
+        }
+        if (meta.has_camera_direction) {
+            geo_shadow_compass_deg_ = static_cast<float>(meta.camera_direction_deg);
+        }
+    }
+    RefreshLiveGeoPreview();
+
     PushLog(LogLevel::Sys, "PHOTO",
             "Loaded image: " + loaded_image_.file_name + " (" +
             std::to_string(loaded_image_.width) + "x" + std::to_string(loaded_image_.height) + ")");
     return true;
+}
+
+geoint::GeoIntRequest AppGui::BuildGeoIntRequest() const {
+    geoint::GeoIntRequest req;
+    std::tm loc{};
+    loc.tm_year = std::clamp(geo_date_[0], 1970, 2100) - 1900;
+    loc.tm_mon = std::clamp(geo_date_[1], 1, 12) - 1;
+    loc.tm_mday = std::clamp(geo_date_[2], 1, 31);
+    loc.tm_hour = std::clamp(geo_time_[0], 0, 23);
+    loc.tm_min = std::clamp(geo_time_[1], 0, 59);
+    loc.tm_sec = std::clamp(geo_time_[2], 0, 59);
+
+    const long long loc_sec = static_cast<long long>(_mkgmtime(&loc));
+    const long long off_sec = static_cast<long long>(std::llround(static_cast<double>(geo_utc_offset_h_) * 3600.0));
+    std::time_t utc_t = static_cast<std::time_t>(loc_sec - off_sec);
+    std::tm utc_tm{};
+    if (loc_sec != -1 && gmtime_s(&utc_tm, &utc_t) == 0) {
+        req.year = utc_tm.tm_year + 1900;
+        req.month = utc_tm.tm_mon + 1;
+        req.day = utc_tm.tm_mday;
+        req.utc_hour = utc_tm.tm_hour;
+        req.utc_minute = utc_tm.tm_min;
+        req.utc_second = utc_tm.tm_sec;
+    } else {
+        req.year = geo_date_[0];
+        req.month = geo_date_[1];
+        req.day = geo_date_[2];
+        req.utc_hour = geo_time_[0];
+        req.utc_minute = geo_time_[1];
+        req.utc_second = geo_time_[2];
+    }
+
+    if (shadow_pts_count_ >= 3 && loaded_image_.width > 0 && loaded_image_.height > 0) {
+        const double w = static_cast<double>(loaded_image_.width);
+        const double h = static_cast<double>(loaded_image_.height);
+        const double oh = std::hypot(
+            (shadow_pts_norm_[1].x - shadow_pts_norm_[0].x) * w,
+            (shadow_pts_norm_[1].y - shadow_pts_norm_[0].y) * h);
+        const double sl = std::hypot(
+            (shadow_pts_norm_[2].x - shadow_pts_norm_[1].x) * w,
+            (shadow_pts_norm_[2].y - shadow_pts_norm_[1].y) * h);
+        if (oh > 1.0 && sl > 1.0) {
+            req.has_shadow_points = true;
+            req.object_height_px = oh;
+            req.shadow_length_px = sl;
+            const double dx = (shadow_pts_norm_[2].x - shadow_pts_norm_[1].x) * w;
+            const double dy = (shadow_pts_norm_[2].y - shadow_pts_norm_[1].y) * h;
+            double img_ang = std::atan2(dx, -dy) * (180.0 / 3.14159265358979323846);
+            if (img_ang < 0.0) img_ang += 360.0;
+            req.shadow_image_angle_deg = img_ang;
+        }
+    }
+    req.surface_tilt_factor = geo_tilt_factor_;
+    req.use_compass_azimuth = geo_use_compass_;
+    req.shadow_compass_deg = geo_shadow_compass_deg_;
+    req.has_manual_ratio = geo_use_manual_ratio_;
+    req.manual_height_val = geo_manual_h_;
+    req.manual_shadow_val = geo_manual_l_;
+    req.run_ocr = geo_run_ocr_;
+    req.upload_crop_reverse = geo_upload_crop_;
+    req.text_clues = geo_clues_buf_;
+    return req;
+}
+
+void AppGui::RefreshLiveGeoPreview() {
+    GeoIntIntel tmp;
+    tmp.file_path = loaded_image_.file_path;
+    tmp.file_name = loaded_image_.file_name;
+    tmp.width = loaded_image_.width;
+    tmp.height = loaded_image_.height;
+
+    if (!loaded_image_.file_path.empty()) {
+        ImageIntel meta;
+        if (image::ExtractFileMetadataOnly(loaded_image_.file_path, meta)) {
+            tmp.has_exif_gps = meta.has_gps;
+            tmp.exif_lat = meta.gps_lat;
+            tmp.exif_lon = meta.gps_lon;
+            tmp.has_camera_bearing = meta.has_camera_direction;
+            tmp.camera_bearing_deg = meta.camera_direction_deg;
+            tmp.has_altitude = meta.has_gps_altitude;
+            tmp.altitude_m = meta.gps_altitude_m;
+            tmp.exif_datetime = meta.date_taken;
+            tmp.exif_utc_offset = meta.offset_time;
+            if (!meta.camera_make.empty() || !meta.camera_model.empty()) {
+                tmp.camera_info = utils::Trim(meta.camera_make + " " + meta.camera_model);
+            }
+        }
+    }
+    if (!loaded_image_.rgba.empty()) {
+        geoint::AnalyzeImageLighting(loaded_image_, crop_rect_, tmp);
+    }
+    const geoint::GeoIntRequest req = BuildGeoIntRequest();
+    geoint::ComputeSolarModelOnly(req, settings_.country, geo_utc_offset_h_, true, tmp);
+    if (tmp.has_exif_gps) {
+        tmp.has_solved_coord = true;
+        tmp.solved_lat = tmp.exif_lat;
+        tmp.solved_lon = tmp.exif_lon;
+        tmp.confidence_note = "Точные EXIF GPS координаты файла";
+    }
+    geo_live_preview_ = std::move(tmp);
 }
 
 bool AppGui::LoadPreviewImage(const std::string& utf8_path) {
@@ -302,7 +434,7 @@ void AppGui::ProcessPendingActions() {
         std::string path = std::move(pending_dropped_path_);
         pending_dropped_path_.clear();
         if (LoadPreviewImage(path)) {
-            active_tab_ = NavTab::PhotoIntel;
+            if (active_tab_ != NavTab::GeoInt) active_tab_ = NavTab::PhotoIntel;
             status_toast_ = "Фото загружено";
             toast_timer_ = 2.0f;
         }
@@ -606,6 +738,74 @@ void AppGui::StartImageScan(bool upload_reverse_search, const std::string& local
     });
 }
 
+void AppGui::StartGeoIntScan(const geoint::GeoIntRequest& req) {
+    if (loaded_image_.rgba.empty() && utils::Trim(req.text_clues).empty()) {
+        status_toast_ = "Загрузите фото или введите подсказку (вывеска, бренд, город)";
+        toast_timer_ = 2.5f;
+        return;
+    }
+
+    auto task = std::make_shared<ScanTask>();
+    task->id = next_session_id_++;
+    task->target = !loaded_image_.file_name.empty() ? loaded_image_.file_name : utils::Trim(req.text_clues);
+    task->kind = TargetKind::GeoInt;
+    task->phase = "SOLAR / OCR / OSM GEOINT RECON";
+    task->total.store(4);
+    task->session.id = task->id;
+    task->session.timestamp = utils::NowTimestamp();
+    task->session.target = task->target;
+    task->session.kind = TargetKind::GeoInt;
+
+    tasks_.push_back(task);
+    displayed_task_id_ = task->id;
+    viewing_history_override_ = false;
+
+    const image::LoadedImage img_copy = loaded_image_;
+    const image::CropRectNorm crop_copy = crop_rect_;
+    const AppSettings cfg = settings_;
+
+    PushLog(LogLevel::Sys, "GEO#" + std::to_string(task->id),
+            "GEOINT analysis started for [" + task->target + "]");
+
+    task->worker = std::thread([this, task, img_copy, crop_copy, req, cfg]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            GeoIntIntel gi = geoint::AnalyzeGeoLocation(img_copy, crop_copy, req, cfg, &task->cancel);
+            task->done.store(4);
+            {
+                std::lock_guard<std::mutex> lock(task->mtx);
+                task->session.has_geoint = true;
+                task->session.geoint = gi;
+            }
+            std::string log_msg = "Places=" + std::to_string(gi.matched_places.size()) +
+                                  " | OCR=" + std::to_string(gi.ocr_lines.size());
+            if (gi.has_solved_coord) {
+                char cb[64];
+                std::snprintf(cb, sizeof(cb), " | Coord=%.5f,%.5f", gi.solved_lat, gi.solved_lon);
+                log_msg += cb;
+            }
+            if (gi.shadow_measured) {
+                char sb[48];
+                std::snprintf(sb, sizeof(sb), " | SunEl=%.1f deg", gi.solar_elevation_deg);
+                log_msg += sb;
+            }
+            PushLog(LogLevel::Hit, "GEO#" + std::to_string(task->id), log_msg);
+        } catch (const std::exception& ex) {
+            PushLog(LogLevel::Err, "GEO#" + std::to_string(task->id), std::string("Exception: ") + ex.what());
+        } catch (...) {
+            PushLog(LogLevel::Err, "GEO#" + std::to_string(task->id), "Unknown geoint worker error");
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        {
+            std::lock_guard<std::mutex> lock(task->mtx);
+            task->session.duration_ms = elapsed;
+            task->phase = task->cancel.load() ? "ABORTED" : ("COMPLETE // " + std::to_string(elapsed) + " ms");
+        }
+        task->running.store(false);
+    });
+}
+
 void AppGui::RebuildLinkGraph(const ScanSession& s) {
     graph_nodes_.clear();
     graph_edges_.clear();
@@ -736,6 +936,31 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         }
         for (size_t i = 0; i < std::min<size_t>(tg.extracted_mentions.size(), 6); ++i) {
             leaves.push_back({tg.extracted_mentions[i], "TG MENTION", "", {}, colors::NeonPurple, 14.0f, false});
+        }
+    }
+
+    if (s.has_geoint) {
+        const auto& g = s.geoint;
+        if (g.has_solved_coord) {
+            char cb[64];
+            std::snprintf(cb, sizeof(cb), "%.5f, %.5f", g.solved_lat, g.solved_lon);
+            leaves.push_back({cb, g.has_exif_gps ? "EXIF GPS" : "SOLVED COORD",
+                              geoint::BuildGoogleMapsUrl(g.solved_lat, g.solved_lon), {}, colors::NeonGreen, 18.0f, false});
+        }
+        if (!g.resolved_address.empty()) {
+            leaves.push_back({g.resolved_address, "ADDRESS / POI", "", {}, colors::NeonCyan, 15.0f, false});
+        }
+        if (g.shadow_measured) {
+            char sb[48];
+            std::snprintf(sb, sizeof(sb), "Sun El %.1f deg", g.solar_elevation_deg);
+            leaves.push_back({sb, "SHADOW SOLAR", "", {}, colors::NeonAmber, 15.0f, false});
+        }
+        for (size_t i = 0; i < std::min<size_t>(g.matched_places.size(), 6); ++i) {
+            const auto& p = g.matched_places[i];
+            leaves.push_back({p.name, p.city.empty() ? p.category : p.city, p.maps_url, {}, colors::NeonGreen, 16.0f, false});
+        }
+        for (size_t i = 0; i < std::min<size_t>(g.ocr_lines.size(), 4); ++i) {
+            leaves.push_back({g.ocr_lines[i], "OCR TEXT", "", {}, colors::NeonPurple, 13.0f, false});
         }
     }
 
@@ -933,6 +1158,7 @@ void AppGui::RenderTaskStrip() {
             else if (t->kind == TargetKind::DomainOrIp) active_tab_ = NavTab::NetWhois;
             else if (t->kind == TargetKind::Image) active_tab_ = NavTab::PhotoIntel;
             else if (t->kind == TargetKind::Telegram) active_tab_ = NavTab::TelegramRecon;
+            else if (t->kind == TargetKind::GeoInt) active_tab_ = NavTab::GeoInt;
         }
         ImGui::PopStyleColor(2);
         if (is_run) {
@@ -965,8 +1191,9 @@ void AppGui::RenderSidebar() {
         {NavTab::NetWhois,      "05", "NET / WHOIS"},
         {NavTab::PhotoIntel,    "06", "PHOTO / CROP"},
         {NavTab::TelegramRecon, "07", "TG RECON"},
-        {NavTab::LinkGraph,     "08", "LINK GRAPH"},
-        {NavTab::HistoryConfig, "09", "HISTORY & CFG"},
+        {NavTab::GeoInt,        "08", "GEOINT / SUN"},
+        {NavTab::LinkGraph,     "09", "LINK GRAPH"},
+        {NavTab::HistoryConfig, "10", "HISTORY & CFG"},
     };
 
     for (const auto& item : items) {
@@ -1028,6 +1255,7 @@ void AppGui::RenderActiveWorkspace(float time_sec) {
         case NavTab::NetWhois: RenderTabNetWhois(snap); break;
         case NavTab::PhotoIntel: RenderTabPhoto(snap, cur_running); break;
         case NavTab::TelegramRecon: RenderTabTelegram(snap, cur_running); break;
+        case NavTab::GeoInt: RenderTabGeoInt(snap, cur_running); break;
         case NavTab::LinkGraph: RenderTabLinkGraph(snap, time_sec); break;
         case NavTab::HistoryConfig: RenderTabHistoryConfig(); break;
     }
@@ -1066,6 +1294,10 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
     if (ImGui::Button("Photo Search [06]")) {
         active_tab_ = NavTab::PhotoIntel;
     }
+    ImGui::SameLine();
+    if (ImGui::Button("GeoInt / Sun [08]")) {
+        active_tab_ = NavTab::GeoInt;
+    }
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -1083,6 +1315,7 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
         ImGui::BulletText("Email & Hash: MX/SPF/DMARC/DKIM/BIMI, базы утечек (XposedOrNot + LeakCheck + Cavalier), PGP-ключи, Gravatar/WebFinger и дорки.");
         ImGui::BulletText("Net / WHOIS: DNS, мульти-провайдер GeoIP/ASN, WHOIS порт 43, RDAP и поддомены из CT-логов crt.sh.");
         ImGui::BulletText("Photo / Crop: EXIF/GPS/dHash анализ, выделение части фото для обратного поиска (Yandex, Google Lens, Bing, TinEye) и поиск фрагмента в папке.");
+        ImGui::BulletText("GEOINT / Sun: геолокация по теням и положению Солнца, распознавание текста (OCR), поиск кофеен/адресов в OSM и ссылки на Google Maps.");
         ImGui::EndChild();
         ImGui::PopStyleColor();
         return;
@@ -1158,6 +1391,10 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
 
     if (s.has_telegram) {
         RenderTabTelegram(s, scanning);
+    }
+
+    if (s.has_geoint) {
+        RenderTabGeoInt(s, scanning);
     }
 }
 
@@ -1857,6 +2094,11 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
         StartImageScan(reverse_upload_enabled_, local_folder_buf_);
     }
     ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (ImGui::Button("GEOINT / Солнце [08]")) {
+        RefreshLiveGeoPreview();
+        active_tab_ = NavTab::GeoInt;
+    }
 
     if (!image_load_error_.empty()) {
         ImGui::TextColored(colors::NeonRed, "%s", image_load_error_.c_str());
@@ -2145,8 +2387,482 @@ void AppGui::RenderTabTelegram(const ScanSession& s, bool scanning) {
     ImGui::PopStyleColor();
 }
 
+void AppGui::RenderGeoMiniMap(const GeoIntIntel& gi, float width, float height) {
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 sz(std::max(120.0f, width), std::max(90.0f, height));
+    const ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p0, p1, IM_COL32(6, 11, 20, 245), 4.0f);
+    dl->AddRect(p0, p1, IM_COL32(30, 62, 96, 220), 4.0f);
+    dl->PushClipRect(p0, p1, true);
+
+    auto project = [&](double lat, double lon) -> ImVec2 {
+        float nx = static_cast<float>((lon + 180.0) / 360.0);
+        float ny = static_cast<float>((82.0 - std::clamp(lat, -72.0, 82.0)) / 154.0);
+        return ImVec2(p0.x + nx * sz.x, p0.y + ny * sz.y);
+    };
+
+    for (int lon = -150; lon <= 150; lon += 30) {
+        float x = project(0.0, static_cast<double>(lon)).x;
+        dl->AddLine(ImVec2(x, p0.y), ImVec2(x, p1.y), IM_COL32(25, 42, 65, 110));
+    }
+    for (int lat = -60; lat <= 60; lat += 30) {
+        float y = project(static_cast<double>(lat), 0.0).y;
+        dl->AddLine(ImVec2(p0.x, y), ImVec2(p1.x, y),
+                    lat == 0 ? IM_COL32(0, 210, 255, 110) : IM_COL32(25, 42, 65, 110));
+    }
+
+    if (gi.solar_curve.size() >= 2) {
+        for (size_t i = 0; i < gi.solar_curve.size(); ++i) {
+            ImVec2 cp = project(gi.solar_curve[i].lat, gi.solar_curve[i].lon);
+            dl->AddCircleFilled(cp, 2.0f * ui_scale_, IM_COL32(0, 229, 255, 185));
+        }
+    }
+
+    for (const auto& rc : gi.regional_candidates) {
+        ImVec2 rp = project(rc.lat, rc.lon);
+        dl->AddCircle(rp, 5.0f * ui_scale_, IM_COL32(255, 184, 0, 210), 12, 1.3f);
+    }
+
+    for (const auto& mc : gi.matched_cities) {
+        ImVec2 cp = project(mc.lat, mc.lon);
+        dl->AddCircleFilled(cp, 4.0f * ui_scale_, IM_COL32(0, 210, 255, 240));
+    }
+
+    for (const auto& mp : gi.matched_places) {
+        ImVec2 mpt = project(mp.lat, mp.lon);
+        dl->AddCircleFilled(mpt, 4.5f * ui_scale_, IM_COL32(0, 255, 156, 255));
+    }
+
+    if (std::abs(gi.subsolar_lat) > 0.001 || std::abs(gi.subsolar_lon) > 0.001) {
+        ImVec2 sun_p = project(gi.subsolar_lat, gi.subsolar_lon);
+        dl->AddCircleFilled(sun_p, 6.0f * ui_scale_, IM_COL32(255, 220, 40, 235));
+        dl->AddCircle(sun_p, 9.5f * ui_scale_, IM_COL32(255, 220, 40, 120), 16, 1.2f);
+        dl->AddText(ImVec2(sun_p.x + 8.0f, sun_p.y - 6.0f), IM_COL32(255, 230, 90, 240), "SUN");
+    }
+
+    if (gi.has_solved_coord) {
+        ImVec2 tp = project(gi.solved_lat, gi.solved_lon);
+        dl->AddCircle(tp, 8.0f * ui_scale_, IM_COL32(255, 65, 108, 255), 16, 2.0f);
+        dl->AddLine(ImVec2(tp.x - 11.0f, tp.y), ImVec2(tp.x + 11.0f, tp.y), IM_COL32(255, 65, 108, 255), 1.5f);
+        dl->AddLine(ImVec2(tp.x, tp.y - 11.0f), ImVec2(tp.x, tp.y + 11.0f), IM_COL32(255, 65, 108, 255), 1.5f);
+        char lbl[48];
+        std::snprintf(lbl, sizeof(lbl), "%.2f, %.2f", gi.solved_lat, gi.solved_lon);
+        dl->AddText(ImVec2(tp.x + 10.0f, tp.y - 7.0f), IM_COL32(0, 255, 156, 255), lbl);
+    }
+
+    dl->PopClipRect();
+    ImGui::InvisibleButton("##GEO_MINIMAP_BTN", sz);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Cyan: дуга равных высот солнца | Amber: зона страны | SUN: зенит | Crosshair: цель");
+    }
+}
+
+void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
+    if (active_tab_ == NavTab::GeoInt) {
+        DrawSectionHeader("08", "GEOINT, SOLAR SHADOW CHRONOLOCATION & POI FINDER", mono_font_);
+
+        if (ImGui::Button("Выбрать фото...##GEO")) {
+            pending_dialog_ = PendingDialog::OpenImage;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Ctrl+V фото##GEO")) {
+            image::LoadedImage clip_img;
+            std::string err;
+            if (image::LoadImageFromClipboard(hwnd_, clip_img, &err)) {
+                ApplyLoadedImage(std::move(clip_img));
+            } else {
+                image_load_error_ = err;
+            }
+        }
+        ImGui::SameLine();
+        ImGui::RadioButton("Кроп (OCR / Lens)", &geo_canvas_mode_, 0);
+        ImGui::SameLine();
+        ImGui::RadioButton("Тень (3 клика)", &geo_canvas_mode_, 1);
+        ImGui::SameLine();
+        if (ImGui::Button("Сбросить тень")) {
+            shadow_pts_count_ = 0;
+            RefreshLiveGeoPreview();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Сейчас (Время UTC+)")) {
+            std::time_t now_t = std::time(nullptr);
+            std::tm tm_loc{};
+            localtime_s(&tm_loc, &now_t);
+            geo_date_[0] = tm_loc.tm_year + 1900;
+            geo_date_[1] = tm_loc.tm_mon + 1;
+            geo_date_[2] = tm_loc.tm_mday;
+            geo_time_[0] = tm_loc.tm_hour;
+            geo_time_[1] = tm_loc.tm_min;
+            geo_time_[2] = tm_loc.tm_sec;
+            RefreshLiveGeoPreview();
+        }
+
+        ImGui::SetNextItemWidth(340.0f * ui_scale_);
+        bool enter_go = ImGui::InputTextWithHint(
+            "##GEO_CLUES",
+            "Любая зацепка: вывеска, улица, здание, ориентир, город...",
+            geo_clues_buf_,
+            sizeof(geo_clues_buf_),
+            ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        bool country_chg = RenderCountryCombo("##GEO_COUNTRY", settings_.country, 150.0f * ui_scale_);
+        if (country_chg) RefreshLiveGeoPreview();
+        ImGui::SameLine();
+        ImGui::Checkbox("OCR текста", &geo_run_ocr_);
+        ImGui::SameLine();
+        ImGui::Checkbox("Обратный поиск", &geo_upload_crop_);
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.55f, 0.36f, 0.90f));
+        if (ImGui::Button(scanning ? "Поиск локации..." : "Определить локацию") || enter_go) {
+            StartGeoIntScan(BuildGeoIntRequest());
+        }
+        ImGui::PopStyleColor();
+
+        bool solar_dirty = false;
+        ImGui::SetNextItemWidth(165.0f * ui_scale_);
+        if (ImGui::InputInt3("Дата Г/М/Д", geo_date_)) solar_dirty = true;
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(155.0f * ui_scale_);
+        if (ImGui::InputInt3("Время Ч/М/С", geo_time_)) solar_dirty = true;
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(70.0f * ui_scale_);
+        if (ImGui::DragFloat("UTC+", &geo_utc_offset_h_, 0.5f, -12.0f, 14.0f, "%.1f")) solar_dirty = true;
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(95.0f * ui_scale_);
+        if (ImGui::SliderFloat("Перспектива", &geo_tilt_factor_, 0.6f, 2.2f, "%.2fx")) solar_dirty = true;
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Азимут тени", &geo_use_compass_)) solar_dirty = true;
+        if (geo_use_compass_) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(135.0f * ui_scale_);
+            if (ImGui::SliderFloat("##GEO_AZ", &geo_shadow_compass_deg_, 0.0f, 359.0f, "%.0f deg")) {
+                solar_dirty = true;
+            }
+        }
+
+        if (ImGui::Checkbox("Пропорция H:L", &geo_use_manual_ratio_)) solar_dirty = true;
+        if (geo_use_manual_ratio_) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(65.0f * ui_scale_);
+            if (ImGui::DragFloat("H", &geo_manual_h_, 0.1f, 0.1f, 100.0f, "%.1f")) solar_dirty = true;
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(65.0f * ui_scale_);
+            if (ImGui::DragFloat("L", &geo_manual_l_, 0.1f, 0.1f, 100.0f, "%.1f")) solar_dirty = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("1:1 (45°)")) {
+            geo_use_manual_ratio_ = true; geo_manual_h_ = 1.0f; geo_manual_l_ = 1.0f; solar_dirty = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("2:1 (63°)")) {
+            geo_use_manual_ratio_ = true; geo_manual_h_ = 2.0f; geo_manual_l_ = 1.0f; solar_dirty = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("1:2 (26.6°)")) {
+            geo_use_manual_ratio_ = true; geo_manual_h_ = 1.0f; geo_manual_l_ = 2.0f; solar_dirty = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("1:3 (18.4°)")) {
+            geo_use_manual_ratio_ = true; geo_manual_h_ = 1.0f; geo_manual_l_ = 3.0f; solar_dirty = true;
+        }
+        if (solar_dirty) RefreshLiveGeoPreview();
+
+        ImGui::Spacing();
+        const float avail_h = ImGui::GetContentRegionAvail().y;
+        const float left_w = ImGui::GetContentRegionAvail().x * 0.47f;
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+        ImGui::BeginChild("##GEO_LEFT_PANE", ImVec2(left_w, avail_h), ImGuiChildFlags_Borders);
+        if (geo_canvas_mode_ == 1) {
+            const char* hint = "Клик [1]: верх любого вертикального объекта (столб, здание, предмет)";
+            if (shadow_pts_count_ == 1) hint = "Клик [2]: основание объекта (начало тени)";
+            else if (shadow_pts_count_ == 2) hint = "Клик [3]: кончик тени на земле / поверхности";
+            else if (shadow_pts_count_ >= 3) hint = "Готово! (клик по фото начнет новую разметку тени)";
+            ImGui::TextColored(colors::NeonAmber, "%s", hint);
+        } else {
+            ImGui::TextColored(colors::NeonCyan, "ВЫДЕЛЕНИЕ ОБЛАСТИ (вывеска, здание, номер авто, логотип, фон)");
+        }
+        ImGui::Separator();
+
+        const float img_area_h = std::max(140.0f, avail_h - 175.0f * ui_scale_);
+        if (loaded_image_.rgba.empty() || !image_srv_) {
+            ImGui::BeginChild("##GEO_NO_IMG", ImVec2(0, img_area_h), ImGuiChildFlags_None);
+            ImGui::TextColored(colors::TextMuted, "Работает для любого места с минимальными данными (даже без EXIF/GPS):");
+            ImGui::Spacing();
+            ImGui::BulletText("1) Выделите любой фрагмент кадра (вывеску, дом, фон) -> OCR текста + Google Lens + OSM.");
+            ImGui::BulletText("2) Укажите 3 точки тени по объекту (или H:L сверху) + время -> города и дуга Солнца.");
+            ImGui::BulletText("3) Или введите минимальную зацепку (слово с вывески, телефон, ориентир) в строку выше.");
+            ImGui::EndChild();
+        } else {
+            const float max_w = std::max(64.0f, ImGui::GetContentRegionAvail().x - 8.0f);
+            const float max_h = std::max(64.0f, img_area_h - 24.0f);
+            const float aspect = static_cast<float>(loaded_image_.width) / static_cast<float>(std::max(1, loaded_image_.height));
+            float draw_w = max_w;
+            float draw_h = draw_w / std::max(0.05f, aspect);
+            if (draw_h > max_h) {
+                draw_h = max_h;
+                draw_w = draw_h * aspect;
+            }
+
+            const ImVec2 img_p0 = ImGui::GetCursorScreenPos();
+            const ImVec2 img_p1(img_p0.x + draw_w, img_p0.y + draw_h);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+
+            ImGui::Image(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(image_srv_)), ImVec2(draw_w, draw_h));
+            ImGui::SetCursorScreenPos(img_p0);
+            ImGui::InvisibleButton("##GEO_CANVAS_BTN", ImVec2(draw_w, draw_h), ImGuiButtonFlags_MouseButtonLeft);
+
+            if (geo_canvas_mode_ == 0) {
+                if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    const ImVec2 m = ImGui::GetIO().MousePos;
+                    drag_start_norm_.x = std::clamp((m.x - img_p0.x) / draw_w, 0.0f, 1.0f);
+                    drag_start_norm_.y = std::clamp((m.y - img_p0.y) / draw_h, 0.0f, 1.0f);
+                    dragging_crop_ = true;
+                }
+                if (dragging_crop_) {
+                    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                        const ImVec2 m = ImGui::GetIO().MousePos;
+                        float cx = std::clamp((m.x - img_p0.x) / draw_w, 0.0f, 1.0f);
+                        float cy = std::clamp((m.y - img_p0.y) / draw_h, 0.0f, 1.0f);
+                        crop_rect_.x0 = std::min(drag_start_norm_.x, cx);
+                        crop_rect_.y0 = std::min(drag_start_norm_.y, cy);
+                        crop_rect_.x1 = std::max(drag_start_norm_.x, cx);
+                        crop_rect_.y1 = std::max(drag_start_norm_.y, cy);
+                    } else {
+                        dragging_crop_ = false;
+                        if ((crop_rect_.x1 - crop_rect_.x0) < 0.02f || (crop_rect_.y1 - crop_rect_.y0) < 0.02f) {
+                            crop_rect_ = {0.0f, 0.0f, 1.0f, 1.0f};
+                        }
+                        RefreshLiveGeoPreview();
+                    }
+                }
+                const bool has_crop = (crop_rect_.x0 > 0.01f || crop_rect_.y0 > 0.01f || crop_rect_.x1 < 0.99f || crop_rect_.y1 < 0.99f);
+                if (has_crop) {
+                    const ImVec2 r0(img_p0.x + crop_rect_.x0 * draw_w, img_p0.y + crop_rect_.y0 * draw_h);
+                    const ImVec2 r1(img_p0.x + crop_rect_.x1 * draw_w, img_p0.y + crop_rect_.y1 * draw_h);
+                    dl->AddRectFilled(img_p0, ImVec2(img_p1.x, r0.y), IM_COL32(0, 0, 0, 120));
+                    dl->AddRectFilled(ImVec2(img_p0.x, r1.y), img_p1, IM_COL32(0, 0, 0, 120));
+                    dl->AddRectFilled(ImVec2(img_p0.x, r0.y), ImVec2(r0.x, r1.y), IM_COL32(0, 0, 0, 120));
+                    dl->AddRectFilled(ImVec2(r1.x, r0.y), ImVec2(img_p1.x, r1.y), IM_COL32(0, 0, 0, 120));
+                    dl->AddRect(r0, r1, IM_COL32(0, 255, 156, 255), 0.0f, 0, 2.0f);
+                }
+            } else {
+                if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    const ImVec2 m = ImGui::GetIO().MousePos;
+                    ImVec2 npt(std::clamp((m.x - img_p0.x) / draw_w, 0.0f, 1.0f),
+                               std::clamp((m.y - img_p0.y) / draw_h, 0.0f, 1.0f));
+                    if (shadow_pts_count_ >= 3) shadow_pts_count_ = 0;
+                    shadow_pts_norm_[shadow_pts_count_++] = npt;
+                    RefreshLiveGeoPreview();
+                }
+            }
+
+            if (shadow_pts_count_ >= 1) {
+                ImVec2 s0(img_p0.x + shadow_pts_norm_[0].x * draw_w, img_p0.y + shadow_pts_norm_[0].y * draw_h);
+                dl->AddCircleFilled(s0, 5.0f, IM_COL32(0, 229, 255, 255));
+                dl->AddText(ImVec2(s0.x + 7.0f, s0.y - 7.0f), IM_COL32(0, 229, 255, 255), "1:TOP");
+                if (shadow_pts_count_ >= 2) {
+                    ImVec2 s1(img_p0.x + shadow_pts_norm_[1].x * draw_w, img_p0.y + shadow_pts_norm_[1].y * draw_h);
+                    dl->AddLine(s0, s1, IM_COL32(0, 229, 255, 255), 2.5f);
+                    dl->AddCircleFilled(s1, 5.0f, IM_COL32(0, 255, 156, 255));
+                    dl->AddText(ImVec2(s1.x + 7.0f, s1.y - 7.0f), IM_COL32(0, 255, 156, 255), "2:BASE");
+                    if (shadow_pts_count_ >= 3) {
+                        ImVec2 s2(img_p0.x + shadow_pts_norm_[2].x * draw_w, img_p0.y + shadow_pts_norm_[2].y * draw_h);
+                        dl->AddLine(s1, s2, IM_COL32(255, 184, 0, 255), 2.5f);
+                        dl->AddCircleFilled(s2, 5.5f, IM_COL32(255, 65, 108, 255));
+                        dl->AddText(ImVec2(s2.x + 7.0f, s2.y - 7.0f), IM_COL32(255, 184, 0, 255), "3:TIP");
+                    }
+                }
+            }
+
+            if (geo_live_preview_.shadow_measured) {
+                ImGui::TextColored(colors::NeonGreen,
+                                   "Угол Солнца: %.2f deg | H=%.0fpx / L=%.0fpx",
+                                   geo_live_preview_.solar_elevation_deg,
+                                   geo_live_preview_.object_height_px,
+                                   geo_live_preview_.shadow_length_px);
+            } else {
+                ImGui::TextColored(colors::TextMuted, "Изображение: %d x %d px", loaded_image_.width, loaded_image_.height);
+            }
+        }
+
+        ImGui::Separator();
+        const GeoIntIntel& map_gi = s.has_geoint ? s.geoint : geo_live_preview_;
+        RenderGeoMiniMap(map_gi, ImGui::GetContentRegionAvail().x, ImGui::GetContentRegionAvail().y);
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::SameLine();
+    }
+
+    const GeoIntIntel& g = s.has_geoint ? s.geoint : geo_live_preview_;
+    const bool has_any = s.has_geoint || g.has_solved_coord || g.shadow_measured || !g.lighting_verdict.empty();
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+    ImGui::BeginChild("##GEO_RESULTS_PANE",
+                      active_tab_ == NavTab::GeoInt ? ImVec2(0, ImGui::GetContentRegionAvail().y) : ImVec2(0, 0),
+                      ImGuiChildFlags_Borders | (active_tab_ == NavTab::GeoInt ? ImGuiChildFlags_None : ImGuiChildFlags_AutoResizeY));
+    ImGui::TextColored(colors::NeonCyan, s.has_geoint ? "GEOINT DOSSIER" : "LIVE SOLAR & LIGHTING TELEMETRY");
+    ImGui::Separator();
+
+    if (!has_any) {
+        ImGui::TextColored(colors::TextMuted, "Откройте фото или укажите текстовую подсказку, затем нажмите «Определить локацию».");
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        return;
+    }
+
+    if (g.has_solved_coord) {
+        if (mono_big_font_) ImGui::PushFont(mono_big_font_);
+        ImGui::TextColored(colors::NeonGreen, "%.5f, %.5f", g.solved_lat, g.solved_lon);
+        if (mono_big_font_) ImGui::PopFont();
+        ImGui::SameLine();
+        DrawStatusPill(g.has_exif_gps ? "EXIF GPS" : (g.shadow_measured ? "SOLAR ESTIMATE" : "OSM POI"),
+                       g.has_exif_gps ? colors::NeonGreen : colors::NeonAmber);
+        if (!g.confidence_note.empty()) {
+            ImGui::TextColored(colors::TextMuted, "%s", g.confidence_note.c_str());
+        }
+        char coord_buf[64];
+        std::snprintf(coord_buf, sizeof(coord_buf), "%.6f, %.6f", g.solved_lat, g.solved_lon);
+        if (ImGui::SmallButton("Открыть в Google Maps")) {
+            utils::OpenUrlInBrowser(geoint::BuildGoogleMapsUrl(g.solved_lat, g.solved_lon));
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Street View")) {
+            utils::OpenUrlInBrowser(geoint::BuildStreetViewUrl(g.solved_lat, g.solved_lon));
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Yandex Maps")) {
+            utils::OpenUrlInBrowser(geoint::BuildYandexMapsUrl(g.solved_lat, g.solved_lon));
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("SunCalc 3D")) {
+            utils::OpenUrlInBrowser(geoint::BuildSunCalcUrl(
+                g.solved_lat, g.solved_lon, geo_date_[0], geo_date_[1], geo_date_[2], geo_time_[0], geo_time_[1]));
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Copy Lat,Lon")) {
+            CopyToClipboard(coord_buf, status_toast_, toast_timer_);
+        }
+    }
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##GEO_TBL", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Параметр", ImGuiTableColumnFlags_WidthFixed, 155.0f * ui_scale_);
+        ImGui::TableSetupColumn("Значение", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthFixed, 68.0f * ui_scale_);
+
+        if (!g.resolved_address.empty()) {
+            KeyValueRow("Адрес (OSM)", g.resolved_address, status_toast_, toast_timer_, 951, &colors::NeonGreen);
+        }
+        if (g.shadow_measured) {
+            char sbuf[96];
+            std::snprintf(sbuf, sizeof(sbuf), "%.2f deg | Зенит Солнца: %.2f, %.2f",
+                          g.solar_elevation_deg, g.subsolar_lat, g.subsolar_lon);
+            KeyValueRow("Высота Солнца", sbuf, status_toast_, toast_timer_, 952, &colors::NeonCyan);
+        } else {
+            char sbuf[96];
+            std::snprintf(sbuf, sizeof(sbuf), "%.2f, %.2f (склонение %.2f deg)",
+                          g.subsolar_lat, g.subsolar_lon, g.solar_declination_deg);
+            KeyValueRow("Зенит Солнца (UTC)", sbuf, status_toast_, toast_timer_, 952);
+        }
+        if (!g.lighting_verdict.empty()) {
+            char lbuf[160];
+            std::snprintf(lbuf, sizeof(lbuf), "%s (~%.0f K, свет с %.0f deg)",
+                          g.lighting_verdict.c_str(), g.color_temp_kelvin, g.estimated_light_dir_deg);
+            KeyValueRow("Свет и температура", lbuf, status_toast_, toast_timer_, 953);
+        }
+        if (!g.exif_datetime.empty()) {
+            KeyValueRow("EXIF Дата / Offset", g.exif_datetime + " (" + g.exif_utc_offset + ")", status_toast_, toast_timer_, 954);
+        }
+        if (!g.camera_info.empty()) {
+            KeyValueRow("Камера", g.camera_info, status_toast_, toast_timer_, 955);
+        }
+        if (!g.query_used.empty()) {
+            KeyValueRow("Поисковый запрос", g.query_used, status_toast_, toast_timer_, 956);
+        }
+        ImGui::EndTable();
+    }
+
+    if (!g.ocr_lines.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonGreen, "ТЕКСТ С ФОТО (WinRT OCR — клик подставляет в поиск):");
+        for (size_t i = 0; i < g.ocr_lines.size(); ++i) {
+            if (i > 0 && i % 3 != 0) ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(9600 + i));
+            if (ImGui::SmallButton(g.ocr_lines[i].c_str())) {
+                std::snprintf(geo_clues_buf_, sizeof(geo_clues_buf_), "%s", g.ocr_lines[i].c_str());
+            }
+            ImGui::PopID();
+        }
+    }
+
+    if (!g.regional_candidates.empty() && !g.has_exif_gps) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonAmber, "ТОЧКИ НА ДУГЕ СОЛНЦА (%zu) ДЛЯ ВЫБРАННОЙ СТРАНЫ:", g.regional_candidates.size());
+        for (size_t i = 0; i < g.regional_candidates.size(); ++i) {
+            const auto& rc = g.regional_candidates[i];
+            if (i > 0 && i % 2 != 0) ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(9700 + i));
+            char btxt[64];
+            std::snprintf(btxt, sizeof(btxt), "%.2f, %.2f (Az %.0f°)", rc.lat, rc.lon, rc.azimuth_deg);
+            if (ImGui::SmallButton(btxt)) {
+                utils::OpenUrlInBrowser(rc.maps_url);
+            }
+            ImGui::PopID();
+        }
+    }
+
+    if (!g.matched_places.empty()) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextColored(colors::NeonGreen, "НАЙДЕННЫЕ КОФЕЙНИ, МЕСТА И АДРЕСА (%zu):", g.matched_places.size());
+        const float pt_h = std::min(190.0f, 36.0f + static_cast<float>(g.matched_places.size()) * 26.0f) * ui_scale_;
+        if (ImGui::BeginTable("##GEO_POIS", 4,
+                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+                ImVec2(0.0f, pt_h))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Название", ImGuiTableColumnFlags_WidthFixed, 140.0f * ui_scale_);
+            ImGui::TableSetupColumn("Тип / Дист.", ImGuiTableColumnFlags_WidthFixed, 95.0f * ui_scale_);
+            ImGui::TableSetupColumn("Адрес", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Карты", ImGuiTableColumnFlags_WidthFixed, 145.0f * ui_scale_);
+            ImGui::TableHeadersRow();
+            for (size_t i = 0; i < g.matched_places.size(); ++i) {
+                const auto& p = g.matched_places[i];
+                ImGui::TableNextRow();
+                ImGui::PushID(static_cast<int>(9800 + i));
+                ImGui::TableNextColumn();
+                ImGui::TextColored(colors::NeonGreen, "%s", p.name.c_str());
+                ImGui::TableNextColumn();
+                if (p.distance_km >= 0.0) ImGui::Text("%.1f km", p.distance_km);
+                else ImGui::TextUnformatted(p.category.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(p.address.c_str());
+                ImGui::TableNextColumn();
+                if (ImGui::SmallButton("Google")) utils::OpenUrlInBrowser(p.maps_url);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Yandex")) utils::OpenUrlInBrowser(p.yandex_url);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("SV")) utils::OpenUrlInBrowser(p.street_view_url);
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+    }
+
+    if (!g.osint_links.empty()) {
+        ImGui::Spacing();
+        RenderPivotLinks(g.osint_links);
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
 void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
-    DrawSectionHeader("08", "INTERACTIVE OSINT LINK GRAPH", mono_font_);
+    DrawSectionHeader("09", "INTERACTIVE OSINT LINK GRAPH", mono_font_);
 
     if (s.id != graph_session_id_ || (graph_nodes_.empty() && !s.target.empty())) {
         RebuildLinkGraph(s);
@@ -2247,7 +2963,7 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
 }
 
 void AppGui::RenderTabHistoryConfig() {
-    DrawSectionHeader("09", "SCAN HISTORY, ENGINE SETTINGS & SOURCES", mono_font_);
+    DrawSectionHeader("10", "SCAN HISTORY, ENGINE SETTINGS & SOURCES", mono_font_);
 
     const float half_w = ImGui::GetContentRegionAvail().x * 0.48f;
     const float avail_h = ImGui::GetContentRegionAvail().y;

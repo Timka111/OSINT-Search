@@ -14,7 +14,8 @@ enum class TargetKind {
     Email,
     DomainOrIp,
     Image,
-    Telegram
+    Telegram,
+    GeoInt
 };
 
 enum class SearchCountry {
@@ -256,16 +257,107 @@ struct ImageIntel {
     std::string camera_model;
     std::string software;
     std::string date_taken;
+    std::string offset_time;
     std::string description;
     bool has_gps = false;
     double gps_lat = 0.0;
     double gps_lon = 0.0;
+    bool has_gps_altitude = false;
+    double gps_altitude_m = 0.0;
+    bool has_camera_direction = false;
+    double camera_direction_deg = 0.0;
     std::vector<std::pair<std::string, std::string>> extra_metadata;
 
     std::string uploaded_url;
     std::string upload_error;
     std::vector<std::pair<std::string, std::string>> reverse_links;
     std::vector<FragmentMatch> local_matches;
+};
+
+struct GeoCoordinate {
+    double lat = 0.0;
+    double lon = 0.0;
+    double azimuth_deg = 0.0;
+    std::string label;
+    std::string maps_url;
+};
+
+struct GeoPoiPlace {
+    std::string name;
+    std::string category;
+    std::string address;
+    std::string city;
+    std::string country;
+    double lat = 0.0;
+    double lon = 0.0;
+    double distance_km = -1.0;
+    std::string maps_url;
+    std::string yandex_url;
+    std::string street_view_url;
+};
+
+struct GeoIntIntel {
+    std::string file_path;
+    std::string file_name;
+    int width = 0;
+    int height = 0;
+
+    bool has_exif_gps = false;
+    double exif_lat = 0.0;
+    double exif_lon = 0.0;
+    bool has_camera_bearing = false;
+    double camera_bearing_deg = 0.0;
+    bool has_altitude = false;
+    double altitude_m = 0.0;
+    std::string exif_datetime;
+    std::string exif_utc_offset;
+    std::string file_timestamp;
+    std::string camera_info;
+
+    int solar_year = 2026;
+    int solar_month = 6;
+    int solar_day = 21;
+    int utc_hour = 10;
+    int utc_minute = 0;
+    int utc_second = 0;
+
+    bool shadow_measured = false;
+    double object_height_px = 0.0;
+    double shadow_length_px = 0.0;
+    double shadow_image_angle_deg = 0.0;
+    double shadow_compass_deg = 0.0;
+    bool use_compass_azimuth = false;
+    double surface_tilt_factor = 1.0;
+
+    double solar_elevation_deg = 0.0;
+    double solar_declination_deg = 0.0;
+    double subsolar_lat = 0.0;
+    double subsolar_lon = 0.0;
+
+    bool has_solved_coord = false;
+    double solved_lat = 0.0;
+    double solved_lon = 0.0;
+    double solved_sun_azimuth_deg = 0.0;
+    std::string confidence_note;
+
+    double scene_brightness_pct = 0.0;
+    double color_temp_kelvin = 0.0;
+    std::string lighting_verdict;
+    double estimated_light_dir_deg = 0.0;
+
+    std::vector<std::string> ocr_lines;
+    std::vector<std::string> extracted_phone_hints;
+    std::string query_used;
+    std::string resolved_address;
+
+    std::vector<GeoCoordinate> solar_curve;
+    std::vector<GeoCoordinate> regional_candidates;
+    std::vector<GeoCoordinate> matched_cities;
+    std::vector<GeoPoiPlace> matched_places;
+
+    std::string uploaded_crop_url;
+    std::string upload_error;
+    std::vector<std::pair<std::string, std::string>> osint_links;
 };
 
 struct TelegramIntel {
@@ -318,6 +410,9 @@ struct ScanSession {
 
     bool has_telegram = false;
     TelegramIntel telegram;
+
+    bool has_geoint = false;
+    GeoIntIntel geoint;
 };
 
 struct AppSettings {

@@ -357,6 +357,7 @@ std::string TargetKindLabel(TargetKind kind) {
         case TargetKind::DomainOrIp: return "DOMAIN/IP";
         case TargetKind::Image: return "PHOTO/IMG";
         case TargetKind::Telegram: return "TELEGRAM";
+        case TargetKind::GeoInt: return "GEOINT";
     }
     return "UNKNOWN";
 }

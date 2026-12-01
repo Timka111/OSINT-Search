@@ -50,6 +50,15 @@ std::string ComputeDHashRgba(
     int rw,
     int rh);
 
+std::string UploadCropForSearch(
+    const LoadedImage& img,
+    const CropRectNorm& crop,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag = nullptr,
+    std::string* err_out = nullptr);
+
+bool ExtractFileMetadataOnly(std::string_view utf8_path, ImageIntel& out);
+
 ImageIntel AnalyzeAndReverseSearchImage(
     const LoadedImage& img,
     const CropRectNorm& crop,

@@ -29,6 +29,7 @@ add_library(osint_core STATIC
     src/modules/domain_ip_osint.cpp
     src/modules/image_osint.cpp
     src/modules/telegram_osint.cpp
+    src/modules/geoint_osint.cpp
 )
 target_include_directories(osint_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

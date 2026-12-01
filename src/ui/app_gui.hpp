@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "modules/geoint_osint.hpp"
 #include "modules/image_osint.hpp"
 
 #include <imgui.h>
@@ -28,6 +29,7 @@ enum class NavTab {
     NetWhois,
     PhotoIntel,
     TelegramRecon,
+    GeoInt,
     LinkGraph,
     HistoryConfig
 };
@@ -84,6 +86,7 @@ private:
 
     void StartScan(TargetKind forced_kind, const std::string& raw_target);
     void StartImageScan(bool upload_reverse_search, const std::string& local_folder);
+    void StartGeoIntScan(const geoint::GeoIntRequest& req);
     void AbortTask(int task_id);
     void AbortAllTasks();
     void ReapFinishedTasks();
@@ -92,6 +95,8 @@ private:
     bool LoadPreviewImage(const std::string& utf8_path);
     bool ApplyLoadedImage(image::LoadedImage img);
     void ReleasePreviewTexture();
+    geoint::GeoIntRequest BuildGeoIntRequest() const;
+    void RefreshLiveGeoPreview();
 
     ScanSession SnapshotDisplayedSession();
     size_t CountRunningTasks() const;
@@ -112,6 +117,8 @@ private:
     void RenderTabNetWhois(const ScanSession& s);
     void RenderTabPhoto(const ScanSession& s, bool scanning);
     void RenderTabTelegram(const ScanSession& s, bool scanning);
+    void RenderTabGeoInt(const ScanSession& s, bool scanning);
+    void RenderGeoMiniMap(const GeoIntIntel& gi, float width, float height);
     void RenderTabLinkGraph(const ScanSession& s, float time_sec);
     void RenderTabHistoryConfig();
 
@@ -130,6 +137,7 @@ private:
     char user_filter_buf_[128]{};
     char image_path_buf_[512]{};
     char local_folder_buf_[512]{};
+    char geo_clues_buf_[256]{};
     PendingDialog pending_dialog_ = PendingDialog::None;
     std::string pending_dropped_path_;
     bool reverse_upload_enabled_ = true;
@@ -146,6 +154,22 @@ private:
     bool dragging_crop_ = false;
     ImVec2 drag_start_norm_{0.0f, 0.0f};
     std::string image_load_error_;
+
+    int geo_date_[3] = {2026, 6, 21};
+    int geo_time_[3] = {13, 0, 0};
+    float geo_utc_offset_h_ = 3.0f;
+    int geo_canvas_mode_ = 0;
+    int shadow_pts_count_ = 0;
+    ImVec2 shadow_pts_norm_[3]{};
+    float geo_tilt_factor_ = 1.0f;
+    bool geo_use_compass_ = false;
+    float geo_shadow_compass_deg_ = 45.0f;
+    bool geo_use_manual_ratio_ = false;
+    float geo_manual_h_ = 1.0f;
+    float geo_manual_l_ = 1.0f;
+    bool geo_run_ocr_ = true;
+    bool geo_upload_crop_ = true;
+    GeoIntIntel geo_live_preview_;
 
     ImVec2 graph_pan_{0.0f, 0.0f};
     float graph_zoom_ = 1.0f;

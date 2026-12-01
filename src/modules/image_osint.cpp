@@ -201,6 +201,14 @@ std::string ReadPropAscii(const Gdiplus::PropertyItem* item) {
     return utils::SanitizeSingleLine(std::string_view(p, len), 180);
 }
 
+bool ReadSingleRational(const Gdiplus::PropertyItem* item, double& out_val) {
+    if (!item || !item->value || item->length < 8) return false;
+    const uint32_t* vals = static_cast<const uint32_t*>(item->value);
+    if (vals[1] == 0) return false;
+    out_val = static_cast<double>(vals[0]) / static_cast<double>(vals[1]);
+    return true;
+}
+
 bool ReadGpsCoord(const Gdiplus::PropertyItem* item, char ref_char, double& out_deg) {
     if (!item || !item->value || item->length < 24) return false;
     const uint32_t* vals = static_cast<const uint32_t*>(item->value);
@@ -230,8 +238,11 @@ void ExtractExifFromBitmap(Gdiplus::Bitmap& bmp, ImageIntel& out) {
 
     char lat_ref = 'N';
     char lon_ref = 'E';
+    uint8_t alt_ref = 0;
     const Gdiplus::PropertyItem* lat_item = nullptr;
     const Gdiplus::PropertyItem* lon_item = nullptr;
+    const Gdiplus::PropertyItem* alt_item = nullptr;
+    const Gdiplus::PropertyItem* dir_item = nullptr;
 
     for (UINT i = 0; i < count; ++i) {
         const auto& it = items[i];
@@ -242,6 +253,10 @@ void ExtractExifFromBitmap(Gdiplus::Bitmap& bmp, ImageIntel& out) {
             case 0x9003: out.date_taken = ReadPropAscii(&it); break;
             case 0x0132:
                 if (out.date_taken.empty()) out.date_taken = ReadPropAscii(&it);
+                break;
+            case 0x9011:
+            case 0x9010:
+                if (out.offset_time.empty()) out.offset_time = ReadPropAscii(&it);
                 break;
             case 0x010E: out.description = ReadPropAscii(&it); break;
             case 0x0001: {
@@ -256,12 +271,30 @@ void ExtractExifFromBitmap(Gdiplus::Bitmap& bmp, ImageIntel& out) {
                 break;
             }
             case 0x0004: lon_item = &it; break;
-            case 0x829A:
-                out.extra_metadata.emplace_back("Exposure", ReadPropAscii(&it));
+            case 0x0005:
+                if (it.value && it.length >= 1) alt_ref = static_cast<const uint8_t*>(it.value)[0];
                 break;
-            case 0x920A:
-                out.extra_metadata.emplace_back("FocalLen", ReadPropAscii(&it));
+            case 0x0006: alt_item = &it; break;
+            case 0x0011: dir_item = &it; break;
+            case 0x829A: {
+                double exp_s = 0.0;
+                if (ReadSingleRational(&it, exp_s) && exp_s > 0.0) {
+                    char eb[48];
+                    if (exp_s < 1.0) std::snprintf(eb, sizeof(eb), "1/%.0f s", 1.0 / exp_s);
+                    else std::snprintf(eb, sizeof(eb), "%.2f s", exp_s);
+                    out.extra_metadata.emplace_back("Exposure", eb);
+                }
                 break;
+            }
+            case 0x920A: {
+                double fl = 0.0;
+                if (ReadSingleRational(&it, fl) && fl > 0.0) {
+                    char fb[48];
+                    std::snprintf(fb, sizeof(fb), "%.1f mm", fl);
+                    out.extra_metadata.emplace_back("FocalLen", fb);
+                }
+                break;
+            }
             case 0xA431:
                 out.extra_metadata.emplace_back("Serial", ReadPropAscii(&it));
                 break;
@@ -276,6 +309,16 @@ void ExtractExifFromBitmap(Gdiplus::Bitmap& bmp, ImageIntel& out) {
             out.gps_lat = lat;
             out.gps_lon = lon;
         }
+    }
+    double alt = 0.0;
+    if (ReadSingleRational(alt_item, alt)) {
+        out.has_gps_altitude = true;
+        out.gps_altitude_m = (alt_ref == 1) ? -alt : alt;
+    }
+    double dir = 0.0;
+    if (ReadSingleRational(dir_item, dir) && dir >= 0.0 && dir <= 360.0) {
+        out.has_camera_direction = true;
+        out.camera_direction_deg = dir;
     }
 }
 
@@ -759,6 +802,45 @@ std::vector<FragmentMatch> SearchFragmentInFolder(
     return matches;
 }
 
+bool ExtractFileMetadataOnly(std::string_view utf8_path, ImageIntel& out) {
+    EnsureGdiPlus();
+    std::string cleaned = CleanPathString(utf8_path);
+    if (cleaned.empty()) return false;
+
+    std::wstring wpath = utils::Utf8ToWide(cleaned);
+    std::filesystem::path fsp(wpath);
+    std::error_code ec;
+    if (!std::filesystem::exists(fsp, ec) || std::filesystem::is_directory(fsp, ec)) return false;
+
+    Gdiplus::Bitmap bmp(wpath.c_str());
+    if (bmp.GetLastStatus() == Gdiplus::Ok) {
+        ExtractExifFromBitmap(bmp, out);
+    }
+    std::ifstream ifs(fsp, std::ios::binary);
+    if (ifs) {
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ExtractPngTextChunks(raw, out);
+    }
+    return true;
+}
+
+std::string UploadCropForSearch(
+    const LoadedImage& img,
+    const CropRectNorm& crop,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag,
+    std::string* err_out) {
+    std::vector<uint8_t> png_bytes = EncodeRgbaRegionToPng(img, crop);
+    if (png_bytes.empty()) {
+        if (err_out) *err_out = "Empty image region";
+        return {};
+    }
+    std::string up_err;
+    std::string url = UploadTempImageForReverseSearch(png_bytes, settings, cancel_flag, up_err);
+    if (err_out) *err_out = up_err;
+    return url;
+}
+
 ImageIntel AnalyzeAndReverseSearchImage(
     const LoadedImage& img,
     const CropRectNorm& crop,
@@ -790,20 +872,7 @@ ImageIntel AnalyzeAndReverseSearchImage(
     out.dhash_hex = ComputeDHashRgba(img.rgba.data(), img.width, img.height, rx, ry, rw, rh);
 
     if (!img.file_path.empty()) {
-        std::wstring wpath = utils::Utf8ToWide(img.file_path);
-        std::filesystem::path fsp(wpath);
-        std::error_code ec;
-        if (std::filesystem::exists(fsp, ec)) {
-            Gdiplus::Bitmap bmp(wpath.c_str());
-            if (bmp.GetLastStatus() == Gdiplus::Ok) {
-                ExtractExifFromBitmap(bmp, out);
-            }
-            std::ifstream ifs(fsp, std::ios::binary);
-            if (ifs) {
-                std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                ExtractPngTextChunks(raw, out);
-            }
-        }
+        ExtractFileMetadataOnly(img.file_path, out);
     }
 
     if (out.has_gps) {

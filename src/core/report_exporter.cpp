@@ -244,6 +244,63 @@ std::string RenderJson(const ScanSession& session) {
         };
     }
 
+    if (session.has_geoint) {
+        const auto& g = session.geoint;
+        nlohmann::json jplaces = nlohmann::json::array();
+        for (const auto& p : g.matched_places) {
+            jplaces.push_back({
+                {"name", p.name},
+                {"category", p.category},
+                {"address", p.address},
+                {"lat", p.lat},
+                {"lon", p.lon},
+                {"distance_km", p.distance_km},
+                {"maps_url", p.maps_url}
+            });
+        }
+        nlohmann::json jreg = nlohmann::json::array();
+        for (const auto& c : g.regional_candidates) {
+            jreg.push_back({
+                {"lat", c.lat},
+                {"lon", c.lon},
+                {"azimuth_deg", c.azimuth_deg},
+                {"maps_url", c.maps_url}
+            });
+        }
+        nlohmann::json jcities = nlohmann::json::array();
+        for (const auto& c : g.matched_cities) {
+            jcities.push_back({
+                {"label", c.label},
+                {"lat", c.lat},
+                {"lon", c.lon},
+                {"azimuth_deg", c.azimuth_deg},
+                {"maps_url", c.maps_url}
+            });
+        }
+        root["geoint_intel"] = {
+            {"file_path", g.file_path},
+            {"has_exif_gps", g.has_exif_gps},
+            {"exif_lat", g.exif_lat},
+            {"exif_lon", g.exif_lon},
+            {"has_solved_coord", g.has_solved_coord},
+            {"solved_lat", g.solved_lat},
+            {"solved_lon", g.solved_lon},
+            {"resolved_address", g.resolved_address},
+            {"confidence_note", g.confidence_note},
+            {"solar_elevation_deg", g.solar_elevation_deg},
+            {"subsolar_lat", g.subsolar_lat},
+            {"subsolar_lon", g.subsolar_lon},
+            {"color_temp_kelvin", g.color_temp_kelvin},
+            {"lighting_verdict", g.lighting_verdict},
+            {"ocr_lines", g.ocr_lines},
+            {"extracted_phone_hints", g.extracted_phone_hints},
+            {"query_used", g.query_used},
+            {"regional_candidates", jreg},
+            {"matched_cities", jcities},
+            {"matched_places", jplaces}
+        };
+    }
+
     return root.dump(2);
 }
 
@@ -403,6 +460,29 @@ std::string RenderMarkdown(const ScanSession& session) {
                 os << "`" << tg.extracted_emails[i] << "`";
             }
             os << "\n";
+        }
+    }
+
+    if (session.has_geoint) {
+        const auto& g = session.geoint;
+        os << "\n## GEOINT & Solar Chronolocation\n\n";
+        if (g.has_solved_coord) {
+            os << "- **Solved Coordinates:** `" << g.solved_lat << ", " << g.solved_lon << "` (" << g.confidence_note << ")\n";
+        }
+        if (!g.resolved_address.empty()) {
+            os << "- **Resolved Address:** " << g.resolved_address << "\n";
+        }
+        if (g.shadow_measured) {
+            os << "- **Solar Elevation:** " << g.solar_elevation_deg << " deg\n";
+        }
+        if (!g.lighting_verdict.empty()) {
+            os << "- **Lighting / Temp:** " << g.lighting_verdict << " (~" << static_cast<int>(g.color_temp_kelvin) << " K)\n";
+        }
+        for (const auto& p : g.matched_places) {
+            os << "- **POI:** " << p.name << " (" << p.address << ") — [Google Maps](" << p.maps_url << ")\n";
+        }
+        for (const auto& [lbl, url] : g.osint_links) {
+            os << "- [" << lbl << "](" << url << ")\n";
         }
     }
 
@@ -577,6 +657,39 @@ std::string RenderHtml(const ScanSession& session) {
         }
         os << "</table><p>";
         for (const auto& [label, url] : tg.osint_links) {
+            os << "<a href=\"" << HtmlEscape(url) << "\" target=\"_blank\">[" << HtmlEscape(label) << "]</a> &nbsp; ";
+        }
+        os << "</p></div>\n";
+    }
+
+    if (session.has_geoint) {
+        const auto& g = session.geoint;
+        os << "<div class=\"card\"><h2>GEOINT & SOLAR CHRONOLOCATION</h2><table>";
+        if (g.has_solved_coord) {
+            char cb[64];
+            std::snprintf(cb, sizeof(cb), "%.6f, %.6f", g.solved_lat, g.solved_lon);
+            os << "<tr><th>Coordinates</th><td>" << HtmlEscape(cb) << " (" << HtmlEscape(g.confidence_note) << ")</td></tr>";
+        }
+        if (!g.resolved_address.empty()) {
+            os << "<tr><th>Address</th><td>" << HtmlEscape(g.resolved_address) << "</td></tr>";
+        }
+        if (g.shadow_measured) {
+            os << "<tr><th>Solar Elevation</th><td>" << g.solar_elevation_deg << " deg</td></tr>";
+        }
+        if (!g.lighting_verdict.empty()) {
+            os << "<tr><th>Lighting</th><td>" << HtmlEscape(g.lighting_verdict) << "</td></tr>";
+        }
+        os << "</table>";
+        if (!g.matched_places.empty()) {
+            os << "<p><b>Matched POIs:</b><br>";
+            for (const auto& p : g.matched_places) {
+                os << HtmlEscape(p.name) << " — " << HtmlEscape(p.address)
+                   << " <a href=\"" << HtmlEscape(p.maps_url) << "\" target=\"_blank\">[Google Maps]</a><br>";
+            }
+            os << "</p>";
+        }
+        os << "<p>";
+        for (const auto& [label, url] : g.osint_links) {
             os << "<a href=\"" << HtmlEscape(url) << "\" target=\"_blank\">[" << HtmlEscape(label) << "]</a> &nbsp; ";
         }
         os << "</p></div>\n";

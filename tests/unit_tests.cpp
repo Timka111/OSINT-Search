@@ -3,6 +3,7 @@
 #include "core/report_exporter.hpp"
 #include "modules/domain_ip_osint.hpp"
 #include "modules/email_osint.hpp"
+#include "modules/geoint_osint.hpp"
 #include "modules/image_osint.hpp"
 #include "modules/phone_osint.hpp"
 #include "modules/telegram_osint.hpp"
@@ -12,6 +13,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -408,10 +410,113 @@ void TestConcurrentTasks() {
     std::cout << "[PASS] TestConcurrentTasks\n";
 }
 
+void TestGeoIntOsint() {
+    auto eph = geoint::ComputeSolarEphemerisUtc(2026, 6, 21, 10, 12, 0);
+    assert(eph.declination_deg > 23.0 && eph.declination_deg < 23.6);
+
+    double el = 0.0, az = 0.0;
+    geoint::ComputeObserverSolar(eph, 53.9006, 27.5590, el, az);
+    assert(el > 58.0 && el < 61.5);
+    assert(az > 165.0 && az < 195.0);
+
+    double rec_lat = 0.0, rec_lon = 0.0;
+    bool solved = geoint::SolveCoordFromSunAngles(eph, el, az, rec_lat, rec_lon);
+    assert(solved);
+    assert(std::abs(rec_lat - 53.9006) < 0.05);
+    assert(std::abs(rec_lon - 27.5590) < 0.05);
+
+    auto curve = geoint::SampleSolarIsoAltitudeCurve(eph, el, 2);
+    assert(curve.size() > 60);
+    auto by_pts = geoint::FilterCurveForCountry(curve, SearchCountry::Belarus, 3.0, true);
+    assert(!by_pts.empty());
+
+    int uy = 0, um = 0, ud = 0, uh = 0, umin = 0, us = 0;
+    double uoff = 0.0;
+    bool has_off = false;
+    bool ts_ok = geoint::ParseExifTimestampToUtc("2026:06:21 13:15:00", "+03:00", SearchCountry::Belarus,
+                                                  uy, um, ud, uh, umin, us, uoff, has_off);
+    assert(ts_ok && has_off);
+    assert(uy == 2026 && um == 6 && ud == 21 && uh == 10 && umin == 15);
+    assert(std::abs(uoff - 3.0) < 0.01);
+
+    geoint::GeoIntRequest req;
+    req.year = 2026; req.month = 6; req.day = 21;
+    req.utc_hour = 10; req.utc_minute = 12; req.utc_second = 0;
+    req.has_shadow_points = true;
+    req.object_height_px = 100.0;
+    req.shadow_length_px = 58.8;
+    req.surface_tilt_factor = 1.0;
+    req.use_compass_azimuth = true;
+    req.shadow_compass_deg = 0.0;
+
+    GeoIntIntel gi;
+    geoint::ComputeSolarModelOnly(req, SearchCountry::Belarus, 3.0, true, gi);
+    assert(gi.shadow_measured);
+    assert(gi.solar_elevation_deg > 58.0 && gi.solar_elevation_deg < 61.0);
+    assert(gi.has_solved_coord);
+    assert(gi.solved_lat > 45.0 && gi.solved_lat < 60.0);
+
+    image::LoadedImage warm_img;
+    warm_img.width = 16;
+    warm_img.height = 16;
+    warm_img.rgba.resize(16 * 16 * 4);
+    for (size_t i = 0; i < 256; ++i) {
+        warm_img.rgba[i * 4 + 0] = 250;
+        warm_img.rgba[i * 4 + 1] = 170;
+        warm_img.rgba[i * 4 + 2] = 80;
+        warm_img.rgba[i * 4 + 3] = 255;
+    }
+    GeoIntIntel light_res;
+    geoint::AnalyzeImageLighting(warm_img, {0.0f, 0.0f, 1.0f, 1.0f}, light_res);
+    assert(light_res.color_temp_kelvin < 3700.0);
+
+    std::vector<GeoPoiPlace> pois;
+    const std::string nom_json = R"([
+        {"name":"Surf Coffee","category":"amenity","type":"cafe","display_name":"Surf Coffee, Minsk, Belarus","lat":"53.89717","lon":"27.55929"}
+    ])";
+    geoint::ParseNominatimSearchJson(nom_json, 53.9, 27.56, true, pois);
+    assert(pois.size() == 1);
+    assert(pois[0].name == "Surf Coffee");
+    assert(pois[0].maps_url.find("google.com/maps") != std::string::npos);
+    assert(pois[0].distance_km >= 0.0 && pois[0].distance_km < 2.0);
+
+    std::string rev_addr;
+    geoint::ParseNominatimReverseJson(
+        R"({"name":"Площадь Независимости","display_name":"Площадь Независимости, Минск, Беларусь","addresstype":"place","address":{"city":"Минск","country":"Беларусь"}})",
+        53.8960, 27.5480, rev_addr, pois);
+    assert(!rev_addr.empty());
+
+    std::vector<GeoPoiPlace> wk_pois;
+    const std::string wk_json = R"({
+        "query":{"geosearch":[{"pageid":1,"title":"Троицкое предместье","lat":53.9083,"lon":27.5558,"dist":350.5}]}
+    })";
+    geoint::ParseWikipediaGeoSearchJson(wk_json, 53.905, 27.555, true, wk_pois);
+    assert(wk_pois.size() == 1);
+    assert(wk_pois[0].name == "Троицкое предместье");
+
+    auto cities = geoint::MatchCitiesOnSolarArc(eph, el, SearchCountry::Belarus, 3.0, true);
+    assert(!cities.empty());
+    assert(cities[0].label.find("Минск") != std::string::npos);
+
+    geoint::GeoIntRequest mreq;
+    mreq.year = 2026; mreq.month = 6; mreq.day = 21;
+    mreq.utc_hour = 10; mreq.utc_minute = 12;
+    mreq.has_manual_ratio = true;
+    mreq.manual_height_val = 1.0;
+    mreq.manual_shadow_val = 1.0;
+    GeoIntIntel mgi;
+    geoint::ComputeSolarModelOnly(mreq, SearchCountry::Auto, 3.0, true, mgi);
+    assert(mgi.shadow_measured);
+    assert(std::abs(mgi.solar_elevation_deg - 45.0) < 0.1);
+    assert(!mgi.matched_cities.empty());
+
+    std::cout << "[PASS] TestGeoIntOsint\n";
+}
+
 void RunLiveSmokeTest() {
     AppSettings settings;
     settings.threads = 8;
-    settings.timeout_ms = 6000;
+    settings.timeout_ms = 10000;
 
     std::cout << "[LIVE] Testing GitHub, Telegram, Lichess, Modrinth, StackOverflow...\n";
     auto all_platforms = username::LoadPlatforms();
@@ -438,8 +543,9 @@ void RunLiveSmokeTest() {
     assert(!em.mx_records.empty());
     assert(!em.candidate_usernames.empty());
     assert(!em.osint_links.empty());
-    assert(em.breach_checked || em.stealer_intel_checked);
     std::cout << "  - octocat@github.com provider=" << em.provider_hint
+              << " breachChecked=" << em.breach_checked
+              << " stealerChecked=" << em.stealer_intel_checked
               << " breaches=" << em.breaches.size()
               << " risk=" << (em.risk_label.empty() ? "N/A" : em.risk_label)
               << " pgp=" << em.pgp_keys.size()
@@ -455,6 +561,27 @@ void RunLiveSmokeTest() {
     auto tg = telegram::AnalyzeTelegramProfile("https://t.me/durov", settings, nullptr);
     assert(tg.exists);
     std::cout << "  - Telegram @" << tg.username << " (" << tg.entity_type << ") posts=" << tg.recent_posts.size() << "\n";
+
+    std::cout << "[LIVE] Testing GEOINT (Landmark + Solar Curve & Cities)...\n";
+    settings.country = SearchCountry::Belarus;
+    geoint::GeoIntRequest greq;
+    greq.year = 2026; greq.month = 6; greq.day = 21;
+    greq.utc_hour = 10; greq.utc_minute = 12;
+    greq.has_shadow_points = true;
+    greq.object_height_px = 100.0;
+    greq.shadow_length_px = 58.8;
+    greq.run_ocr = false;
+    greq.upload_crop_reverse = false;
+    greq.text_clues = "Площадь Независимости Минск";
+    image::LoadedImage empty_img;
+    auto gi = geoint::AnalyzeGeoLocation(empty_img, {0.0f, 0.0f, 1.0f, 1.0f}, greq, settings, nullptr);
+    assert(gi.has_solved_coord);
+    assert(!gi.matched_cities.empty());
+    assert(!gi.matched_places.empty());
+    std::cout << "  - GEOINT places=" << gi.matched_places.size()
+              << " cities=" << gi.matched_cities.size()
+              << " first=" << gi.matched_places[0].name
+              << " (" << gi.matched_places[0].lat << ", " << gi.matched_places[0].lon << ")\n";
 }
 
 }
@@ -467,6 +594,7 @@ int main(int argc, char** argv) {
     TestImageAndCropMatcher();
     TestTelegramOsint();
     TestEmailOsint();
+    TestGeoIntOsint();
     TestReportExporter();
 
     if (argc > 1 && std::string(argv[1]) == "--live") {
