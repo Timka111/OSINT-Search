@@ -5,6 +5,7 @@
 #include "modules/email_osint.hpp"
 #include "modules/geoint_osint.hpp"
 #include "modules/image_osint.hpp"
+#include "modules/name_osint.hpp"
 #include "modules/phone_osint.hpp"
 #include "modules/telegram_osint.hpp"
 #include "modules/username_osint.hpp"
@@ -40,6 +41,8 @@ void TestCryptoAndUtils() {
     assert(utils::DetectTargetKind("https://t.me/durov") == TargetKind::Telegram);
     assert(utils::DetectTargetKind("C:\\photos\\test.png") == TargetKind::Image);
     assert(utils::DetectTargetKind("\"C:\\photos\\test.webp\"") == TargetKind::Image);
+    assert(utils::DetectTargetKind("Иванов Иван") == TargetKind::FullName);
+    assert(utils::DetectTargetKind("Pavel Durov") == TargetKind::FullName);
 
     const std::string html =
         "<html><head><title>Test &amp; Title</title>"
@@ -364,8 +367,47 @@ void TestImageAndCropMatcher() {
     assert(cx > 0.35f && cx < 0.65f);
     assert(cy > 0.30f && cy < 0.70f);
 
+    const std::string face_file = utils::WideToUtf8((tmp_dir / L"portrait_target.png").wstring());
+    assert(image::SaveCroppedPngToFile(face_scene, {0.0f, 0.0f, 1.0f, 1.0f}, face_file));
+    auto face_hits = image::SearchFaceInFolder(face_scene, {faces[0].x0, faces[0].y0, faces[0].x1, faces[0].y1},
+                                               utils::WideToUtf8(tmp_dir.wstring()));
+    assert(!face_hits.empty());
+    assert(face_hits[0].file_name == "portrait_target.png");
+    assert(face_hits[0].similarity_pct > 85.0);
+
     std::filesystem::remove_all(tmp_dir);
     std::cout << "[PASS] TestImageAndCropMatcher\n";
+}
+
+void TestNameOsint() {
+    assert(names::TransliterateCyrillicToLatin("Иван Петров") == "Ivan Petrov");
+
+    NameCandidate ok_ru;
+    assert(names::ValidateHumanName("Павел Дуров", ok_ru));
+    assert(ok_ru.validated);
+
+    NameCandidate ok_en;
+    assert(names::ValidateHumanName("Pavel Durov", ok_en));
+    assert(ok_en.first_name == "Pavel");
+
+    NameCandidate bad_noise;
+    assert(!names::ValidateHumanName("Telegram Channel", bad_noise));
+    assert(!names::ValidateHumanName("ООО Ромашка", bad_noise));
+    assert(!names::ValidateHumanName("Support Bot", bad_noise));
+
+    auto ext = names::ExtractValidNamesFromText("Связь: Алексей Смирнов (Минск) или info@example.com", "TG", "tg:demo");
+    assert(!ext.empty());
+    assert(ext[0].full_name.find("Алексей") != std::string::npos);
+
+    NameCandidate inf_ok;
+    assert(names::InferValidNameFromEmailLocalPart("ivan.petrov", inf_ok));
+    assert(inf_ok.first_name == "ivan" || inf_ok.first_name == "Ivan");
+
+    NameCandidate inf_bad;
+    assert(!names::InferValidNameFromEmailLocalPart("admin_support", inf_bad));
+    assert(!names::InferValidNameFromEmailLocalPart("x99zz", inf_bad));
+
+    std::cout << "[PASS] TestNameOsint\n";
 }
 
 void TestReportExporter() {
@@ -377,13 +419,21 @@ void TestReportExporter() {
     s.duration_ms = 12;
     s.has_phone = true;
     s.phone = phone::AnalyzePhoneNumber(s.target);
+    s.has_fullname = true;
+    s.fullname.query = "Pavel Durov";
+    s.fullname.normalized_en = "Pavel Durov";
+    s.candidate_names.push_back({"Pavel Durov", "Pavel", "Durov", "", "Telegram Profile", "tg:durov", 90, true});
 
     const std::string json_str = report::RenderJson(s);
     const std::string md_str = report::RenderMarkdown(s);
     const std::string html_str = report::RenderHtml(s);
     assert(json_str.find("+79165550199") != std::string::npos);
+    assert(json_str.find("fullname_intel") != std::string::npos);
+    assert(json_str.find("candidate_names") != std::string::npos);
     assert(md_str.find("Phone Intelligence") != std::string::npos);
+    assert(md_str.find("Validated Candidate Names") != std::string::npos);
     assert(html_str.find("<!DOCTYPE html>") != std::string::npos);
+    assert(html_str.find("VALIDATED CANDIDATE NAMES") != std::string::npos);
 
     auto tmp = std::filesystem::temp_directory_path() / L"osint_test_report.html";
     assert(report::WriteReportToFile(tmp, s, report::ExportFormat::Html));
@@ -444,6 +494,14 @@ void TestTelegramOsint() {
     assert(tg_has_yandex_by);
     assert(tg_has_375_dork);
     assert(tg_has_broad);
+
+    const std::string pers_html =
+        "<html><body><div class=\"tgme_page_title\">Александр Волков</div>"
+        "<div class=\"tgme_page_description\">Разработчик</div>"
+        "<a class=\"tgme_action_button_new\">Send Message</a></body></html>";
+    auto tg_p = telegram::ParseTelegramHtml("alex_v", pers_html, "");
+    assert(tg_p.exists);
+    assert(!tg_p.extracted_names.empty());
 
     std::cout << "[PASS] TestTelegramOsint\n";
 }
@@ -758,12 +816,23 @@ void RunLiveSmokeTest() {
                   << " [" << em.breaches[0].date << "] -> " << em.breaches[0].details.substr(0, 80) << "\n";
     }
 
-    std::cout << "[LIVE] Testing Phone Breach Enrichment (+79165550199)...\n";
+    std::cout << "[LIVE] Testing Phone Breach Enrichment & htmlweb (+79165550199)...\n";
     auto ph_live = phone::AnalyzePhoneNumber("+79165550199", SearchCountry::Russia);
     phone::EnrichPhoneBreachesOnline(ph_live, settings, nullptr);
-    std::cout << "  - Phone breachChecked=" << ph_live.breach_checked
+    std::cout << "  - Phone onlineGeo=" << ph_live.online_geo_checked
+              << " op=" << ph_live.online_operator
+              << " reg=" << ph_live.online_region
+              << " breachChecked=" << ph_live.breach_checked
               << " leakcheckCount=" << ph_live.leakcheck_count
               << " breaches=" << ph_live.breaches.size() << "\n";
+
+    std::cout << "[LIVE] Testing Full Name / FIO OSINT (Pavel Durov)...\n";
+    auto fn_live = names::AnalyzeFullName("Pavel Durov", settings, nullptr);
+    std::cout << "  - FIO gh=" << fn_live.github_matches.size()
+              << " soc=" << fn_live.social_matches.size()
+              << " reg=" << fn_live.registry_public_hits.size()
+              << " emails=" << fn_live.extracted_emails.size() << "\n";
+    assert(!fn_live.github_matches.empty() || !fn_live.social_matches.empty() || !fn_live.registry_public_hits.empty());
 
     std::cout << "[LIVE] Testing Domain/IP OSINT (8.8.8.8)...\n";
     auto net_ip = network::AnalyzeDomainOrIp("8.8.8.8", settings, nullptr);
@@ -816,6 +885,7 @@ int main(int argc, char** argv) {
     TestPhoneOsint();
     TestUsernameEvaluation();
     TestImageAndCropMatcher();
+    TestNameOsint();
     TestTelegramOsint();
     TestEmailOsint();
     TestGeoIntOsint();

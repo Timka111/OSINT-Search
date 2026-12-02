@@ -15,7 +15,8 @@ enum class TargetKind {
     DomainOrIp,
     Image,
     Telegram,
-    GeoInt
+    GeoInt,
+    FullName
 };
 
 enum class SearchCountry {
@@ -85,6 +86,14 @@ struct PhoneIntel {
     int leakcheck_count = 0;
     std::vector<std::string> exposed_fields;
     std::vector<EmailBreachRecord> breaches;
+
+    bool online_geo_checked = false;
+    std::string online_operator;
+    std::string online_region;
+    std::string city;
+    double lat = 0.0;
+    double lon = 0.0;
+    bool has_coord = false;
 
     std::vector<std::pair<std::string, std::string>> osint_links;
 };
@@ -192,7 +201,9 @@ struct EmailIntel {
     std::vector<std::pair<std::string, std::string>> webfinger_links;
     std::vector<std::string> github_accounts;
     std::vector<std::string> github_commit_handles;
+    std::vector<std::string> github_event_emails;
     std::vector<std::string> github_gists;
+    std::vector<std::string> hn_mentions;
     std::string reputation_summary;
     std::vector<std::string> reputation_profiles;
     std::vector<std::pair<std::string, std::string>> osint_links;
@@ -252,6 +263,7 @@ struct NetworkIntel {
     std::string ripe_prefix;
     std::string ripe_abuse_email;
     std::vector<std::string> urlscan_hits;
+    int certspotter_count = 0;
     bool domain_stealer_checked = false;
     int domain_stealer_total = 0;
     int domain_stealer_employees = 0;
@@ -313,7 +325,13 @@ struct ImageIntel {
     std::vector<std::pair<std::string, std::string>> extra_metadata;
 
     std::string uploaded_url;
+    std::string face_search_url;
     std::string upload_error;
+    bool has_face_crop = false;
+    float face_crop_x0 = 0.0f;
+    float face_crop_y0 = 0.0f;
+    float face_crop_x1 = 0.0f;
+    float face_crop_y1 = 0.0f;
     std::vector<FaceCandidate> face_candidates;
     std::vector<std::pair<std::string, std::string>> reverse_links;
     std::vector<FragmentMatch> local_matches;
@@ -433,10 +451,39 @@ struct TelegramIntel {
     std::vector<std::string> hashtags;
     std::vector<std::string> crypto_addresses;
     std::vector<std::string> extracted_locations;
+    std::vector<std::string> extracted_names;
     std::vector<std::string> media_photo_urls;
     std::vector<std::string> external_domains;
     std::vector<std::string> extracted_urls;
     std::vector<std::string> recent_posts;
+    std::vector<std::pair<std::string, std::string>> osint_links;
+};
+
+struct NameCandidate {
+    std::string full_name;
+    std::string first_name;
+    std::string last_name;
+    std::string middle_name;
+    std::string source_label;
+    std::string parent_key;
+    int confidence_pct = 0;
+    bool validated = false;
+};
+
+struct FullNameIntel {
+    std::string query;
+    std::string first_name;
+    std::string last_name;
+    std::string middle_name;
+    std::string normalized_ru;
+    std::string normalized_en;
+    std::vector<std::string> handle_variants;
+    std::vector<std::string> email_variants;
+    std::vector<std::string> github_matches;
+    std::vector<std::string> social_matches;
+    std::vector<std::string> registry_public_hits;
+    std::vector<std::string> extracted_emails;
+    std::vector<std::string> extracted_locations;
     std::vector<std::pair<std::string, std::string>> osint_links;
 };
 
@@ -527,6 +574,9 @@ struct ScanSession {
     GeoIntIntel geoint;
 
     std::vector<GeoLocationClue> geo_clues;
+    std::vector<NameCandidate> candidate_names;
+    bool has_fullname = false;
+    FullNameIntel fullname;
     bool has_city_social = false;
     CitySocialResult city_social;
     std::vector<CustomGraphNode> custom_nodes;

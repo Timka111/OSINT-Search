@@ -2,6 +2,7 @@
 #include "core/crypto_utils.hpp"
 #include "core/http_client.hpp"
 #include "modules/geoint_osint.hpp"
+#include "modules/name_osint.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -510,6 +511,26 @@ TelegramIntel ParseTelegramHtml(
     scan_blob(out.bio);
     for (const auto& post : out.recent_posts) {
         scan_blob(post);
+    }
+
+    auto push_valid_names = [&](std::string_view text) {
+        if (text.empty() || out.extracted_names.size() >= 8) return;
+        for (const auto& c : names::ExtractValidNamesFromText(text, "Telegram", "tg:" + out.username, 70)) {
+            if (!c.full_name.empty()) {
+                PushUniqCap(out.extracted_names, c.full_name, 8);
+            }
+        }
+    };
+    if (out.entity_type == "Личный аккаунт") {
+        NameCandidate dn_cand;
+        if (names::ValidateHumanName(out.display_name, dn_cand)) {
+            PushUniqCap(out.extracted_names, dn_cand.full_name, 8);
+        }
+        push_valid_names(out.display_name);
+    }
+    push_valid_names(out.bio);
+    for (const auto& post : out.recent_posts) {
+        push_valid_names(post);
     }
 
     ExtractTmeRefsAndForwards(profile_html, out.username, out);

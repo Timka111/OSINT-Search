@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace osint::image {
@@ -537,6 +538,96 @@ bool LoadImageRgba(std::string_view utf8_path, LoadedImage& out, std::string* er
     return true;
 }
 
+bool DownloadImageFromUrl(
+    std::string_view url,
+    std::string_view dest_folder_utf8,
+    LoadedImage& out_img,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag,
+    std::string* err_out) {
+    const std::string clean_url = utils::Trim(url);
+    if (clean_url.size() < 10 ||
+        (!utils::ToLowerAscii(clean_url.substr(0, 7)).starts_with("http://") &&
+         !utils::ToLowerAscii(clean_url.substr(0, 8)).starts_with("https://"))) {
+        if (err_out) *err_out = "Ожидается HTTP/HTTPS URL изображения";
+        return false;
+    }
+
+    HttpRequestOptions opts;
+    opts.timeout_ms = std::max(settings.timeout_ms, 8000);
+    opts.user_agent = settings.user_agent;
+    opts.cancel_flag = cancel_flag;
+    opts.max_body_bytes = 8 * 1024 * 1024;
+    opts.accept = "image/*,*/*;q=0.8";
+
+    HttpResponse resp = HttpGet(clean_url, opts);
+    if (!resp.ok || resp.status_code < 200 || resp.status_code >= 400 || resp.body.empty()) {
+        if (err_out) *err_out = resp.error_message.empty() ? ("HTTP " + std::to_string(resp.status_code)) : resp.error_message;
+        return false;
+    }
+
+    std::string ext = ".jpg";
+    if (resp.body.size() >= 8 &&
+        static_cast<uint8_t>(resp.body[0]) == 0x89 && resp.body[1] == 'P' && resp.body[2] == 'N' && resp.body[3] == 'G') {
+        ext = ".png";
+    } else if (resp.body.size() >= 12 &&
+               resp.body.compare(0, 4, "RIFF") == 0 && resp.body.compare(8, 4, "WEBP") == 0) {
+        ext = ".webp";
+    } else if (resp.body.size() >= 6 && resp.body.compare(0, 3, "GIF") == 0) {
+        ext = ".gif";
+    } else if (resp.body.size() >= 2 && resp.body[0] == 'B' && resp.body[1] == 'M') {
+        ext = ".bmp";
+    } else if (auto it = resp.headers.find("content-type"); it != resp.headers.end()) {
+        const std::string ct = utils::ToLowerAscii(it->second);
+        if (ct.find("png") != std::string::npos) ext = ".png";
+        else if (ct.find("webp") != std::string::npos) ext = ".webp";
+        else if (ct.find("gif") != std::string::npos) ext = ".gif";
+        else if (ct.find("bmp") != std::string::npos) ext = ".bmp";
+    }
+
+    std::filesystem::path dir;
+    const std::string clean_dir = CleanPathString(dest_folder_utf8);
+    if (!clean_dir.empty()) {
+        dir = std::filesystem::path(utils::Utf8ToWide(clean_dir));
+    } else {
+        wchar_t tmp_buf[MAX_PATH]{};
+        DWORD len = GetTempPathW(MAX_PATH, tmp_buf);
+        if (len > 0) {
+            dir = std::filesystem::path(std::wstring(tmp_buf, len)) / L"osint_avatars";
+        } else {
+            dir = std::filesystem::temp_directory_path() / L"osint_avatars";
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    const std::string digest = utils::ComputeMd5Hex(clean_url);
+    const std::string fname = "img_" + (digest.size() >= 12 ? digest.substr(0, 12) : "dl") + ext;
+    const std::filesystem::path file_p = dir / utils::Utf8ToWide(fname);
+    const std::string utf8_path = utils::WideToUtf8(file_p.wstring());
+
+    {
+        std::ofstream ofs(file_p, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            if (err_out) *err_out = "Не удалось сохранить временный файл изображения";
+            return false;
+        }
+        ofs.write(resp.body.data(), static_cast<std::streamsize>(resp.body.size()));
+        if (!ofs.good()) {
+            std::filesystem::remove(file_p, ec);
+            if (err_out) *err_out = "Ошибка записи скачанного изображения";
+            return false;
+        }
+    }
+
+    if (!LoadImageRgba(utf8_path, out_img, err_out)) {
+        std::filesystem::remove(file_p, ec);
+        return false;
+    }
+    return true;
+}
+
 bool LoadImageFromClipboard(HWND owner, LoadedImage& out, std::string* err_out) {
     EnsureGdiPlus();
     if (!OpenClipboard(owner)) {
@@ -799,7 +890,7 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
     const size_t expected = static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4;
     if (img.rgba.size() < expected) return out;
 
-    const int max_side = 200;
+    const int max_side = 240;
     const float scale = std::min(1.0f, static_cast<float>(max_side) / static_cast<float>(std::max(img.width, img.height)));
     const int gw = std::max(24, static_cast<int>(std::lround(img.width * scale)));
     const int gh = std::max(24, static_cast<int>(std::lround(img.height * scale)));
@@ -824,12 +915,12 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
             const float mx = std::max(r, std::max(g, b));
             const float mn = std::min(r, std::min(g, b));
 
-            const bool rgb_ok = (r > 85.0f && g > 35.0f && b > 18.0f &&
-                                 (mx - mn) > 12.0f && std::abs(r - g) > 10.0f &&
+            const bool rgb_ok = (r > 65.0f && g > 30.0f && b > 16.0f &&
+                                 (mx - mn) > 10.0f && std::abs(r - g) > 8.0f &&
                                  r > g && r > b);
-            const bool ycc_ok = (cb >= 76.0f && cb <= 129.0f &&
-                                 cr >= 132.0f && cr <= 178.0f &&
-                                 r > g && r > 70.0f && g > 30.0f);
+            const bool ycc_ok = (cb >= 74.0f && cb <= 130.0f &&
+                                 cr >= 131.0f && cr <= 180.0f &&
+                                 r > g && r > 55.0f && g > 25.0f);
             raw_skin[gi] = (rgb_ok || ycc_ok) ? 1 : 0;
         }
     }
@@ -915,24 +1006,51 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
             const int box_area = bw * head_bh;
             int detail_hits = 0;
             const int detail_y_end = std::min(gh - 2, min_y + (head_bh * 4) / 5);
+            double luma_sum = 0.0;
+            double luma_sq = 0.0;
+            int luma_cnt = 0;
+            double sym_diff_sum = 0.0;
+            int sym_cnt = 0;
+
+            const int eye_y0 = min_y + head_bh / 5;
+            const int eye_y1 = std::min(head_max_y, min_y + (head_bh * 3) / 5);
+
             for (int y = min_y; y <= detail_y_end; ++y) {
                 for (int x = min_x; x < std::min(gw - 1, max_x); ++x) {
                     const size_t gi = static_cast<size_t>(y * gw + x);
-                    const float gx_diff = std::abs(luma[gi] - luma[gi + 1]);
-                    const float gy_diff = std::abs(luma[gi] - luma[gi + static_cast<size_t>(gw)]);
-                    if (gx_diff + gy_diff > 18.0f) ++detail_hits;
+                    const float lval = luma[gi];
+                    luma_sum += lval;
+                    luma_sq += lval * lval;
+                    ++luma_cnt;
+                    const float gx_diff = std::abs(lval - luma[gi + 1]);
+                    const float gy_diff = std::abs(lval - luma[gi + static_cast<size_t>(gw)]);
+                    if (gx_diff + gy_diff > 16.0f) ++detail_hits;
+
+                    if (y >= eye_y0 && y <= eye_y1) {
+                        const int mx = max_x - (x - min_x);
+                        if (mx > x && mx <= max_x) {
+                            const size_t gi_m = static_cast<size_t>(y * gw + mx);
+                            sym_diff_sum += std::abs(lval - luma[gi_m]);
+                            ++sym_cnt;
+                        }
+                    }
                 }
             }
             const float detail_ratio = static_cast<float>(detail_hits) / static_cast<float>(std::max(1, box_area));
             const float area_frac = static_cast<float>(box_area) / static_cast<float>(total);
+            const double luma_mean = luma_cnt > 0 ? (luma_sum / luma_cnt) : 0.0;
+            const double luma_var = luma_cnt > 0 ? std::max(0.0, (luma_sq / luma_cnt) - luma_mean * luma_mean) : 0.0;
             if (area_frac > 0.70f && detail_ratio < 0.015f) continue;
+            if (luma_var < 36.0 && detail_ratio < 0.012f) continue;
 
+            const float avg_sym_diff = sym_cnt > 0 ? static_cast<float>(sym_diff_sum / sym_cnt) : 45.0f;
+            const float sym_score = std::clamp(1.0f - (avg_sym_diff / 65.0f), 0.1f, 1.0f);
             const float aspect_score = 1.0f - std::min(1.0f, std::abs(aspect - 1.25f) / 1.10f);
             const float density_score = 1.0f - std::min(1.0f, std::abs(raw_fill - 0.65f) / 0.55f);
             const float scale_score = std::min(1.0f, std::sqrt(area_frac) * 2.5f);
             const float detail_score = std::min(1.0f, detail_ratio * 8.0f);
             const float conf = std::clamp(
-                0.32f * aspect_score + 0.28f * density_score + 0.22f * scale_score + 0.18f * detail_score,
+                0.28f * aspect_score + 0.24f * density_score + 0.18f * scale_score + 0.16f * detail_score + 0.14f * sym_score,
                 0.35f,
                 0.96f);
 
@@ -1158,6 +1276,161 @@ std::vector<FragmentMatch> SearchFragmentInFolder(
     return matches;
 }
 
+namespace {
+
+struct FaceDescriptor {
+    std::vector<float> luma_norm;
+    std::vector<float> edge_norm;
+};
+
+void NormalizeVecZmuvL2(std::vector<float>& v) {
+    if (v.empty()) return;
+    double mean = 0.0;
+    for (float x : v) mean += x;
+    mean /= static_cast<double>(v.size());
+    double sq = 0.0;
+    for (float& x : v) {
+        x = static_cast<float>(x - mean);
+        sq += static_cast<double>(x) * static_cast<double>(x);
+    }
+    const float inv = (sq > 1e-8) ? static_cast<float>(1.0 / std::sqrt(sq)) : 0.0f;
+    for (float& x : v) x *= inv;
+}
+
+FaceDescriptor BuildFaceDescriptor(const LoadedImage& img, const CropRectNorm& crop, bool flip_x) {
+    FaceDescriptor fd;
+    int rx = 0, ry = 0, rw = 0, rh = 0;
+    ComputeCropPixels(img, crop, rx, ry, rw, rh);
+    if (rw <= 2 || rh <= 2 || img.rgba.empty()) return fd;
+
+    constexpr int kS = 26;
+    constexpr int kOut = 24;
+    std::vector<float> g = BuildGrayDownscaled(img.rgba.data(), img.width, img.height, rx, ry, rw, rh, kS, kS);
+    if (flip_x) {
+        for (int y = 0; y < kS; ++y) {
+            for (int x = 0; x < kS / 2; ++x) {
+                std::swap(g[static_cast<size_t>(y * kS + x)], g[static_cast<size_t>(y * kS + (kS - 1 - x))]);
+            }
+        }
+    }
+
+    fd.luma_norm.resize(kOut * kOut, 0.0f);
+    fd.edge_norm.resize(kOut * kOut, 0.0f);
+    for (int y = 0; y < kOut; ++y) {
+        for (int x = 0; x < kOut; ++x) {
+            const int iy = y + 1;
+            const int ix = x + 1;
+            const size_t di = static_cast<size_t>(y * kOut + x);
+            const size_t si = static_cast<size_t>(iy * kS + ix);
+            fd.luma_norm[di] = g[si];
+            const float gx = g[si + 1] - g[si - 1];
+            const float gy = g[si + kS] - g[si - kS];
+            fd.edge_norm[di] = std::sqrt(gx * gx + gy * gy);
+        }
+    }
+    NormalizeVecZmuvL2(fd.luma_norm);
+    NormalizeVecZmuvL2(fd.edge_norm);
+    return fd;
+}
+
+double ScoreFaceDescriptors(const FaceDescriptor& a, const FaceDescriptor& b) {
+    if (a.luma_norm.size() != b.luma_norm.size() || a.luma_norm.empty()) return -1.0;
+    double dl = 0.0;
+    double de = 0.0;
+    for (size_t i = 0; i < a.luma_norm.size(); ++i) {
+        dl += static_cast<double>(a.luma_norm[i]) * static_cast<double>(b.luma_norm[i]);
+        de += static_cast<double>(a.edge_norm[i]) * static_cast<double>(b.edge_norm[i]);
+    }
+    return 0.65 * dl + 0.35 * de;
+}
+
+}
+
+std::vector<FragmentMatch> SearchFaceInFolder(
+    const LoadedImage& query_img,
+    const CropRectNorm& crop,
+    std::string_view folder_utf8,
+    const std::atomic<bool>* cancel_flag) {
+    std::vector<FragmentMatch> matches;
+    std::string clean_folder = CleanPathString(folder_utf8);
+    if (clean_folder.empty() || query_img.rgba.empty()) return matches;
+
+    std::filesystem::path dir(utils::Utf8ToWide(clean_folder));
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) return matches;
+
+    CropRectNorm qcrop = crop;
+    if ((std::abs(crop.x1 - crop.x0) > 0.96f && std::abs(crop.y1 - crop.y0) > 0.96f) ||
+        std::abs(crop.x1 - crop.x0) < 0.02f) {
+        auto faces = DetectFaceCandidates(query_img);
+        if (!faces.empty()) {
+            qcrop.x0 = faces.front().x0;
+            qcrop.y0 = faces.front().y0;
+            qcrop.x1 = faces.front().x1;
+            qcrop.y1 = faces.front().y1;
+        }
+    }
+
+    const FaceDescriptor q_desc = BuildFaceDescriptor(query_img, qcrop, false);
+    const FaceDescriptor q_flip = BuildFaceDescriptor(query_img, qcrop, true);
+    if (q_desc.luma_norm.empty()) return matches;
+
+    int inspected = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (cancel_flag && cancel_flag->load()) break;
+        if (inspected >= 400) break;
+        if (!entry.is_regular_file(ec)) continue;
+        std::string ext = utils::ToLowerAscii(utils::WideToUtf8(entry.path().extension().wstring()));
+        if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".webp" && ext != ".bmp" && ext != ".gif") continue;
+        ++inspected;
+
+        LoadedImage cand;
+        if (!LoadImageRgba(utils::WideToUtf8(entry.path().wstring()), cand)) continue;
+
+        std::vector<CropRectNorm> probe_boxes;
+        auto cand_faces = DetectFaceCandidates(cand);
+        for (const auto& fc : cand_faces) {
+            probe_boxes.push_back(CropRectNorm{fc.x0, fc.y0, fc.x1, fc.y1});
+            const float dx = (fc.x1 - fc.x0) * 0.08f;
+            const float dy = (fc.y1 - fc.y0) * 0.08f;
+            probe_boxes.push_back(CropRectNorm{fc.x0 + dx, fc.y0 + dy, fc.x1 - dx, fc.y1 - dy});
+        }
+        const float aspect = static_cast<float>(cand.width) / static_cast<float>(std::max(1, cand.height));
+        if (probe_boxes.empty() || (aspect >= 0.6f && aspect <= 1.5f)) {
+            probe_boxes.push_back(CropRectNorm{0.12f, 0.06f, 0.88f, 0.86f});
+            probe_boxes.push_back(CropRectNorm{0.0f, 0.0f, 1.0f, 1.0f});
+        }
+
+        double best_score = -1.0;
+        CropRectNorm best_box{0.0f, 0.0f, 1.0f, 1.0f};
+        for (const auto& box : probe_boxes) {
+            const FaceDescriptor c_desc = BuildFaceDescriptor(cand, box, false);
+            const double s1 = ScoreFaceDescriptors(q_desc, c_desc);
+            const double s2 = ScoreFaceDescriptors(q_flip, c_desc);
+            const double sc = std::max(s1, s2);
+            if (sc > best_score) {
+                best_score = sc;
+                best_box = box;
+            }
+        }
+
+        if (best_score >= 0.50) {
+            FragmentMatch fm;
+            fm.file_path = cand.file_path;
+            fm.file_name = cand.file_name;
+            ComputeCropPixels(cand, best_box, fm.match_x, fm.match_y, fm.match_w, fm.match_h);
+            fm.similarity_pct = std::clamp(best_score * 100.0, 0.0, 100.0);
+            matches.push_back(std::move(fm));
+        }
+    }
+
+    std::sort(matches.begin(), matches.end(), [](const FragmentMatch& a, const FragmentMatch& b) {
+        return a.similarity_pct > b.similarity_pct;
+    });
+    if (matches.size() > 20) matches.resize(20);
+    return matches;
+}
+
 bool ExtractFileMetadataOnly(std::string_view utf8_path, ImageIntel& out) {
     EnsureGdiPlus();
     std::string cleaned = CleanPathString(utf8_path);
@@ -1227,6 +1500,13 @@ ImageIntel AnalyzeAndReverseSearchImage(
     out.crop_w = rw;
     out.crop_h = rh;
     out.face_candidates = DetectFaceCandidates(img);
+    if (!out.face_candidates.empty()) {
+        out.has_face_crop = true;
+        out.face_crop_x0 = out.face_candidates.front().x0;
+        out.face_crop_y0 = out.face_candidates.front().y0;
+        out.face_crop_x1 = out.face_candidates.front().x1;
+        out.face_crop_y1 = out.face_candidates.front().y1;
+    }
 
     if (!png_bytes.empty()) {
         std::string_view sv(reinterpret_cast<const char*>(png_bytes.data()), png_bytes.size());
@@ -1250,13 +1530,30 @@ ImageIntel AnalyzeAndReverseSearchImage(
     if (cancel_flag && cancel_flag->load()) return out;
 
     if (do_upload_reverse_search && !png_bytes.empty()) {
+        const float primary_face_area = out.has_face_crop
+            ? ((out.face_crop_x1 - out.face_crop_x0) * (out.face_crop_y1 - out.face_crop_y0))
+            : 1.0f;
+        const bool upload_separate_face = out.has_face_crop && !out.is_cropped_region && primary_face_area < 0.62f;
+
         std::string up_err;
+        std::string face_up_url;
+        std::thread t_face;
+        if (upload_separate_face) {
+            CropRectNorm fc{out.face_crop_x0, out.face_crop_y0, out.face_crop_x1, out.face_crop_y1};
+            t_face = std::thread([&]() {
+                std::string ferr;
+                face_up_url = UploadCropForSearch(img, fc, settings, cancel_flag, &ferr);
+            });
+        }
+
         std::vector<uint8_t> upload_bytes = EncodeRgbaRegionForUploadJpeg(img, crop, 1280);
         if (!upload_bytes.empty()) {
             out.uploaded_url = UploadTempImageForReverseSearch(upload_bytes, "osint_fragment.jpg", "image/jpeg", settings, cancel_flag, up_err);
         } else {
             out.uploaded_url = UploadTempImageForReverseSearch(png_bytes, "osint_fragment.png", "image/png", settings, cancel_flag, up_err);
         }
+        if (t_face.joinable()) t_face.join();
+
         if (!out.uploaded_url.empty()) {
             const std::string enc = utils::UrlEncode(out.uploaded_url);
             out.reverse_links.emplace_back("Yandex Images (Reverse)", "https://yandex.ru/images/search?rpt=imageview&url=" + enc);
@@ -1265,8 +1562,17 @@ ImageIntel AnalyzeAndReverseSearchImage(
             out.reverse_links.emplace_back("Bing Visual Search", "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:" + enc);
             out.reverse_links.emplace_back("TinEye Search", "https://tineye.com/search?url=" + enc);
             out.reverse_links.emplace_back("SauceNAO Search", "https://saucenao.com/search.php?url=" + enc);
+            if (out.has_face_crop && face_up_url.empty()) {
+                out.face_search_url = out.uploaded_url;
+            }
         } else {
             out.upload_error = up_err;
+        }
+        if (!face_up_url.empty()) {
+            out.face_search_url = face_up_url;
+            const std::string fenc = utils::UrlEncode(face_up_url);
+            out.reverse_links.emplace_back("Yandex Faces (Кроп лица)", "https://yandex.ru/images/search?rpt=imagelike&url=" + fenc);
+            out.reverse_links.emplace_back("Google Lens (Кроп лица)", "https://lens.google.com/uploadbyurl?url=" + fenc);
         }
     }
 

@@ -75,6 +75,13 @@ std::string RenderJson(const ScanSession& session) {
         jp["line_type"] = p.line_type;
         jp["timezone"] = p.timezone;
         jp["notes"] = p.notes;
+        jp["online_geo_checked"] = p.online_geo_checked;
+        jp["online_region"] = p.online_region;
+        jp["online_operator"] = p.online_operator;
+        jp["city"] = p.city;
+        jp["has_coord"] = p.has_coord;
+        jp["lat"] = p.lat;
+        jp["lon"] = p.lon;
         jp["leakcheck_count"] = p.leakcheck_count;
         jp["exposed_fields"] = p.exposed_fields;
         jp["breaches"] = breaches_to_json(p.breaches);
@@ -170,6 +177,8 @@ std::string RenderJson(const ScanSession& session) {
             {"github_accounts", e.github_accounts},
             {"github_commit_handles", e.github_commit_handles},
             {"github_gists", e.github_gists},
+            {"github_event_emails", e.github_event_emails},
+            {"hn_mentions", e.hn_mentions},
             {"domain_stealer_total", e.domain_stealer_total},
             {"domain_stealer_summary", e.domain_stealer_summary},
             {"reputation_summary", e.reputation_summary},
@@ -199,6 +208,7 @@ std::string RenderJson(const ScanSession& session) {
             {"ns", n.ns_records},
             {"txt", n.txt_records},
             {"subdomains", n.subdomains},
+            {"certspotter_count", n.certspotter_count},
             {"geo", {
                 {"ok", n.geo_ok},
                 {"ip", n.geo_ip},
@@ -330,6 +340,8 @@ std::string RenderJson(const ScanSession& session) {
             {"gps_lat", im.gps_lat},
             {"gps_lon", im.gps_lon},
             {"uploaded_url", im.uploaded_url},
+            {"has_face_crop", im.has_face_crop},
+            {"face_search_url", im.face_search_url},
             {"local_matches", jmatches}
         };
     }
@@ -357,9 +369,43 @@ std::string RenderJson(const ScanSession& session) {
             {"hashtags", tg.hashtags},
             {"crypto_addresses", tg.crypto_addresses},
             {"extracted_locations", tg.extracted_locations},
+            {"extracted_names", tg.extracted_names},
             {"external_domains", tg.external_domains},
             {"extracted_urls", tg.extracted_urls}
         };
+    }
+
+    if (session.has_fullname) {
+        const auto& fn = session.fullname;
+        root["fullname_intel"] = {
+            {"query", fn.query},
+            {"first_name", fn.first_name},
+            {"last_name", fn.last_name},
+            {"middle_name", fn.middle_name},
+            {"normalized_ru", fn.normalized_ru},
+            {"normalized_en", fn.normalized_en},
+            {"handle_variants", fn.handle_variants},
+            {"email_variants", fn.email_variants},
+            {"github_matches", fn.github_matches},
+            {"social_matches", fn.social_matches},
+            {"registry_public_hits", fn.registry_public_hits},
+            {"extracted_emails", fn.extracted_emails},
+            {"extracted_locations", fn.extracted_locations}
+        };
+    }
+
+    if (!session.candidate_names.empty()) {
+        nlohmann::json jcn = nlohmann::json::array();
+        for (const auto& nc : session.candidate_names) {
+            jcn.push_back({
+                {"full_name", nc.full_name},
+                {"source", nc.source_label},
+                {"parent_key", nc.parent_key},
+                {"confidence_pct", nc.confidence_pct},
+                {"validated", nc.validated}
+            });
+        }
+        root["candidate_names"] = jcn;
     }
 
     if (session.has_geoint) {
@@ -579,6 +625,9 @@ std::string RenderMarkdown(const ScanSession& session) {
         if (!im.uploaded_url.empty()) {
             os << "- **Reverse Search Source:** " << im.uploaded_url << "\n";
         }
+        if (!im.face_search_url.empty()) {
+            os << "- **Face Crop Reverse URL:** " << im.face_search_url << "\n";
+        }
         for (const auto& [lbl, url] : im.reverse_links) {
             os << "- [" << lbl << "](" << url << ")\n";
         }
@@ -590,6 +639,14 @@ std::string RenderMarkdown(const ScanSession& session) {
         os << "- **Handle:** `@" << tg.username << "` (" << tg.entity_type << ")\n";
         os << "- **Title:** " << tg.display_name << "\n";
         if (!tg.bio.empty()) os << "- **Bio:** " << tg.bio << "\n";
+        if (!tg.extracted_names.empty()) {
+            os << "- **Validated Names:** ";
+            for (size_t i = 0; i < tg.extracted_names.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << tg.extracted_names[i];
+            }
+            os << "\n";
+        }
         if (!tg.extracted_phones.empty()) {
             os << "- **Phones in Bio/Posts:** ";
             for (size_t i = 0; i < tg.extracted_phones.size(); ++i) {
@@ -666,6 +723,23 @@ std::string RenderMarkdown(const ScanSession& session) {
         }
         for (const auto& [lbl, url] : g.osint_links) {
             os << "- [" << lbl << "](" << url << ")\n";
+        }
+    }
+
+    if (session.has_fullname) {
+        const auto& fn = session.fullname;
+        os << "\n## Full Name / FIO Recon\n\n";
+        os << "- **Query:** " << fn.query << " (`" << fn.normalized_en << "`)\n";
+        for (const auto& gm : fn.github_matches) os << "- **GitHub:** " << gm << "\n";
+        for (const auto& sm : fn.social_matches) os << "- **Social:** " << sm << "\n";
+        for (const auto& rm : fn.registry_public_hits) os << "- **Registry/Wiki:** " << rm << "\n";
+        for (const auto& em : fn.extracted_emails) os << "- **Email:** `" << em << "`\n";
+    }
+
+    if (!session.candidate_names.empty()) {
+        os << "\n## Validated Candidate Names\n\n";
+        for (const auto& nc : session.candidate_names) {
+            os << "- **" << nc.full_name << "** (" << nc.confidence_pct << "% — " << nc.source_label << ")\n";
         }
     }
 
@@ -901,6 +975,35 @@ std::string RenderHtml(const ScanSession& session) {
             os << "</p>";
         }
         os << "</div>\n";
+    }
+
+    if (session.has_fullname) {
+        const auto& fn = session.fullname;
+        os << "<div class=\"card\"><h2>FULL NAME / FIO RECON</h2><table>";
+        os << "<tr><th>Query</th><td>" << HtmlEscape(fn.query) << " (" << HtmlEscape(fn.normalized_en) << ")</td></tr>";
+        if (!fn.extracted_emails.empty()) {
+            os << "<tr><th>Extracted Emails</th><td>";
+            for (size_t i = 0; i < fn.extracted_emails.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << HtmlEscape(fn.extracted_emails[i]);
+            }
+            os << "</td></tr>";
+        }
+        os << "</table><ul>";
+        for (const auto& gm : fn.github_matches) os << "<li>" << HtmlEscape(gm) << "</li>";
+        for (const auto& sm : fn.social_matches) os << "<li>" << HtmlEscape(sm) << "</li>";
+        for (const auto& rm : fn.registry_public_hits) os << "<li>" << HtmlEscape(rm) << "</li>";
+        os << "</ul></div>\n";
+    }
+
+    if (!session.candidate_names.empty()) {
+        os << "<div class=\"card\"><h2>VALIDATED CANDIDATE NAMES</h2><table>"
+           << "<tr><th>Name</th><th>Confidence</th><th>Source</th></tr>";
+        for (const auto& nc : session.candidate_names) {
+            os << "<tr><td>" << HtmlEscape(nc.full_name) << "</td><td>" << nc.confidence_pct
+               << "%</td><td>" << HtmlEscape(nc.source_label) << "</td></tr>";
+        }
+        os << "</table></div>\n";
     }
 
     os << "</div></body></html>\n";

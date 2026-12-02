@@ -1,11 +1,18 @@
 #include "modules/phone_osint.hpp"
 #include "modules/email_osint.hpp"
 #include "core/crypto_utils.hpp"
+#include "core/http_client.hpp"
+#include "core/json_utils.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace osint::phone {
@@ -1098,6 +1105,10 @@ PhoneIntel AnalyzePhoneNumber(std::string_view raw_input, SearchCountry region_h
                                      utils::UrlEncode(ru_pair + " отзывы кто звонил"));
     }
 
+    out.osint_links.emplace_back("Google: Владелец / Имя / Отзывы",
+                                 "https://www.google.com/search?q=" +
+                                 utils::UrlEncode(g_query_raw + " (имя OR владелец OR резюме OR telegram)") + gl_param);
+
     return out;
 }
 
@@ -1107,6 +1118,19 @@ void EnrichPhoneBreachesOnline(
     const std::atomic<bool>* cancel_flag) {
     const std::string digits = utils::DigitsOnly(out.normalized_e164);
     if (digits.size() < 7 || (cancel_flag && cancel_flag->load())) return;
+
+    std::string htmlweb_body;
+    std::thread t_hw([&]() {
+        if (!settings.enable_online_geo || (cancel_flag && cancel_flag->load())) return;
+        HttpRequestOptions hw_opts;
+        hw_opts.timeout_ms = std::min(settings.timeout_ms, 4500);
+        hw_opts.user_agent = settings.user_agent;
+        hw_opts.cancel_flag = cancel_flag;
+        HttpResponse hr = HttpGet("https://htmlweb.ru/geo/api.php?telcod=" + utils::UrlEncode(digits) + "&json", hw_opts);
+        if (hr.ok && hr.status_code == 200) {
+            htmlweb_body = std::move(hr.body);
+        }
+    });
 
     email::QueryLeakCheckSubject(
         digits,
@@ -1127,6 +1151,67 @@ void EnrichPhoneBreachesOnline(
             out.leakcheck_count,
             out.exposed_fields,
             out.breaches);
+    }
+
+    if (t_hw.joinable()) t_hw.join();
+
+    if (!htmlweb_body.empty()) {
+        auto j = nlohmann::json::parse(htmlweb_body, nullptr, false);
+        if (j.is_object() && !j.contains("error")) {
+            out.online_geo_checked = true;
+            if (j.contains("region") && j["region"].is_object()) {
+                out.online_region = jutil::GetStr(j["region"], "name", 120);
+            } else if (j.contains("region") && j["region"].is_string()) {
+                out.online_region = jutil::GetStr(j, "region", 120);
+            }
+
+            if (j.contains("city") && j["city"].is_string()) {
+                out.city = jutil::GetStr(j, "city", 100);
+            } else if (j.contains("city") && j["city"].is_object()) {
+                out.city = jutil::GetStr(j["city"], "name", 100);
+            }
+
+            if (j.contains("0") && j["0"].is_object()) {
+                const auto& z = j["0"];
+                std::string ob = jutil::GetStr(z, "oper_brand", 100);
+                if (ob.empty()) ob = jutil::GetStr(z, "oper", 100);
+                if (!ob.empty()) out.online_operator = ob;
+                if (out.city.empty()) {
+                    const std::string zn = jutil::GetStr(z, "name", 100);
+                    if (!zn.empty()) out.city = zn;
+                }
+                const double zlat = jutil::GetDouble(z, "latitude", 0.0);
+                const double zlon = jutil::GetDouble(z, "longitude", 0.0);
+                if (std::abs(zlat) > 0.01 || std::abs(zlon) > 0.01) {
+                    out.lat = zlat;
+                    out.lon = zlon;
+                    out.has_coord = true;
+                }
+            }
+            if (out.online_operator.empty()) {
+                out.online_operator = jutil::GetStr(j, "oper", 100);
+            }
+            if (!out.has_coord) {
+                const double jlat = jutil::GetDouble(j, "latitude", 0.0);
+                const double jlon = jutil::GetDouble(j, "longitude", 0.0);
+                if (std::abs(jlat) > 0.01 || std::abs(jlon) > 0.01) {
+                    out.lat = jlat;
+                    out.lon = jlon;
+                    out.has_coord = true;
+                }
+            }
+            if (!out.online_region.empty()) {
+                if (out.region.empty() || out.region.find("определя") != std::string::npos) {
+                    out.region = out.online_region;
+                }
+            }
+            if (!out.online_operator.empty()) {
+                if (out.operator_name.empty() || out.operator_name.find("определ") != std::string::npos ||
+                    out.operator_name.find("Зарубеж") != std::string::npos) {
+                    out.operator_name = out.online_operator;
+                }
+            }
+        }
     }
 }
 

@@ -245,6 +245,7 @@ void QueryHackerTargetSubdomains(const std::string& domain, const HttpRequestOpt
 void QueryCrtShSubdomains(const std::string& domain, const HttpRequestOptions& req_opts, NetworkIntel& out) {
     std::set<std::string> uniq(out.subdomains.begin(), out.subdomains.end());
     std::string crt_body;
+    std::string cs_body;
     std::thread t_crt([&]() {
         HttpRequestOptions crt_opts = req_opts;
         crt_opts.timeout_ms = std::max(req_opts.timeout_ms, 7000);
@@ -253,11 +254,43 @@ void QueryCrtShSubdomains(const std::string& domain, const HttpRequestOptions& r
         HttpResponse r = HttpGet(url, crt_opts);
         if (r.ok && r.status_code == 200) crt_body = std::move(r.body);
     });
+    std::thread t_cs([&]() {
+        HttpRequestOptions cs_opts = req_opts;
+        cs_opts.timeout_ms = std::min(req_opts.timeout_ms, 5500);
+        cs_opts.max_body_bytes = 512 * 1024;
+        const std::string url =
+            "https://api.certspotter.com/v1/issuances?domain=" +
+            utils::UrlEncode(domain) + "&include_subdomains=true&expand=dns_names";
+        HttpResponse r = HttpGet(url, cs_opts);
+        if (r.ok && r.status_code == 200) cs_body = std::move(r.body);
+    });
     std::thread t_ht([&]() {
         QueryHackerTargetSubdomains(domain, req_opts, uniq);
     });
     if (t_ht.joinable()) t_ht.join();
     if (t_crt.joinable()) t_crt.join();
+    if (t_cs.joinable()) t_cs.join();
+
+    if (!cs_body.empty()) {
+        std::set<std::string> cs_seen;
+        auto jcs = nlohmann::json::parse(cs_body, nullptr, false);
+        if (jcs.is_array()) {
+            const std::string low_dom = utils::ToLowerAscii(domain);
+            for (const auto& iss : jcs) {
+                if (!iss.is_object() || !iss.contains("dns_names") || !iss["dns_names"].is_array()) continue;
+                for (const auto& dn : iss["dns_names"]) {
+                    if (!dn.is_string()) continue;
+                    std::string low = utils::ToLowerAscii(utils::Trim(dn.get<std::string>()));
+                    if (low.empty() || low.find('*') != std::string::npos) continue;
+                    if (low == low_dom || low.ends_with("." + low_dom)) {
+                        cs_seen.insert(low);
+                        if (uniq.size() < 90) uniq.insert(low);
+                    }
+                }
+            }
+        }
+        out.certspotter_count = static_cast<int>(cs_seen.size());
+    }
 
     if (!crt_body.empty()) {
         auto j = nlohmann::json::parse(crt_body, nullptr, false);
@@ -273,9 +306,9 @@ void QueryCrtShSubdomains(const std::string& domain, const HttpRequestOptions& r
                     if (low.find('.') != std::string::npos) {
                         uniq.insert(low);
                     }
-                    if (uniq.size() >= 80) break;
+                    if (uniq.size() >= 90) break;
                 }
-                if (uniq.size() >= 80) break;
+                if (uniq.size() >= 90) break;
             }
         }
     }

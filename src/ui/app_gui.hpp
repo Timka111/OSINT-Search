@@ -32,6 +32,7 @@ enum class NavTab {
     TelegramRecon,
     GeoInt,
     LinkGraph,
+    FullNameSearch,
     HistoryConfig
 };
 
@@ -104,9 +105,9 @@ private:
         const std::string& raw_target,
         const std::string& from_key,
         const std::string& relation);
-    void StartImageScan(bool upload_reverse_search, const std::string& local_folder);
+    void StartImageScan(bool upload_reverse_search, const std::string& local_folder, bool face_mode = false);
     void StartGeoIntScan(const geoint::GeoIntRequest& req);
-    void AttachPhotoToGraph(const std::string& file_path, const std::string& from_key, const std::string& relation);
+    void AttachPhotoToGraph(const std::string& file_path_or_url, const std::string& from_key, const std::string& relation);
     void AttachLoadedImageToGraph(image::LoadedImage img, const std::string& from_key, const std::string& relation);
     void AttachCustomNodeToGraph(
         const std::string& label,
@@ -150,9 +151,12 @@ private:
     void RenderTabGeoInt(const ScanSession& s, bool scanning);
     void RenderGeoMiniMap(const GeoIntIntel& gi, float width, float height);
     void RenderTabLinkGraph(const ScanSession& s, float time_sec);
+    void RenderTabFullName(const ScanSession& s, bool scanning);
     void RenderTabHistoryConfig();
 
     void RenderPhoneCard(const PhoneIntel& p);
+    void RenderCandidateNamesCard(const ScanSession& s);
+    void RenderPhoneTgCorrelationCard(const ScanSession& s);
     void RenderPivotLinks(const std::vector<std::pair<std::string, std::string>>& links);
 
     HWND hwnd_ = nullptr;

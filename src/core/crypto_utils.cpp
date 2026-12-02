@@ -345,6 +345,36 @@ TargetKind DetectTargetKind(std::string_view input) {
         }
     }
 
+    if (s.find(' ') != std::string::npos && s.find('@') == std::string::npos &&
+        s.find('/') == std::string::npos && s.find('\\') == std::string::npos &&
+        s.find(':') == std::string::npos) {
+        int words = 0;
+        bool valid_fio_shape = true;
+        size_t pos = 0;
+        while (pos < s.size()) {
+            while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+            if (pos >= s.size()) break;
+            size_t end = pos;
+            while (end < s.size() && !std::isspace(static_cast<unsigned char>(s[end]))) {
+                unsigned char ch = static_cast<unsigned char>(s[end]);
+                if (ch < 0x80 && !std::isalpha(ch) && ch != '-') {
+                    valid_fio_shape = false;
+                    break;
+                }
+                ++end;
+            }
+            if (!valid_fio_shape || (end - pos) < 2) {
+                valid_fio_shape = false;
+                break;
+            }
+            ++words;
+            pos = end;
+        }
+        if (valid_fio_shape && words >= 2 && words <= 4) {
+            return TargetKind::FullName;
+        }
+    }
+
     return TargetKind::Username;
 }
 
@@ -358,6 +388,7 @@ std::string TargetKindLabel(TargetKind kind) {
         case TargetKind::Image: return "PHOTO/IMG";
         case TargetKind::Telegram: return "TELEGRAM";
         case TargetKind::GeoInt: return "GEOINT";
+        case TargetKind::FullName: return "FIO / NAME";
     }
     return "UNKNOWN";
 }

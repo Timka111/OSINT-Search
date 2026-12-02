@@ -30,6 +30,13 @@ struct CropRectNorm {
 };
 
 bool LoadImageRgba(std::string_view utf8_path, LoadedImage& out, std::string* err_out = nullptr);
+bool DownloadImageFromUrl(
+    std::string_view url,
+    std::string_view dest_folder_utf8,
+    LoadedImage& out_img,
+    const AppSettings& settings,
+    const std::atomic<bool>* cancel_flag = nullptr,
+    std::string* err_out = nullptr);
 bool LoadImageFromClipboard(HWND owner, LoadedImage& out, std::string* err_out = nullptr);
 void BuildPreviewRgba(const LoadedImage& img, int max_dim, int& out_w, int& out_h, std::vector<uint8_t>& out_rgba);
 
@@ -82,6 +89,12 @@ ImageIntel AnalyzeAndReverseSearchImage(
 
 std::vector<FragmentMatch> SearchFragmentInFolder(
     const LoadedImage& template_img,
+    const CropRectNorm& crop,
+    std::string_view folder_utf8,
+    const std::atomic<bool>* cancel_flag = nullptr);
+
+std::vector<FragmentMatch> SearchFaceInFolder(
+    const LoadedImage& query_img,
     const CropRectNorm& crop,
     std::string_view folder_utf8,
     const std::atomic<bool>* cancel_flag = nullptr);

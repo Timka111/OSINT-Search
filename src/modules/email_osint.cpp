@@ -1155,6 +1155,7 @@ EmailIntel AnalyzeEmail(
     std::string ubuntu_hkp_body;
     std::string proton_hkp_body;
     std::string webfinger_body;
+    std::string hn_body;
 
     bool mx_has_proton = false;
     for (const auto& mx : out.mx_records) {
@@ -1275,6 +1276,13 @@ EmailIntel AnalyzeEmail(
             if (r.ok && r.status_code == 200) webfinger_body = std::move(r.body);
         });
     }
+    workers.emplace_back([&]() {
+        HttpResponse r = HttpGet(
+            "https://hn.algolia.com/api/v1/search?query=" +
+            utils::UrlEncode("\"" + out.email + "\"") + "&hitsPerPage=5",
+            fast_opts);
+        if (r.ok && r.status_code == 200) hn_body = std::move(r.body);
+    });
 
     for (auto& w : workers) {
         if (w.joinable()) w.join();
@@ -1376,6 +1384,59 @@ EmailIntel AnalyzeEmail(
                             AddUniqueString(out.github_gists, desc.empty() ? hurl : (desc + " | " + hurl), 6);
                         }
                     }
+                }
+            }
+            if (!(cancel_flag && cancel_flag->load())) {
+                HttpResponse rr = HttpGet(
+                    "https://api.github.com/users/" + utils::UrlEncode(gh_login) +
+                    "/repos?type=owner&sort=pushed&per_page=2", fast_opts);
+                if (rr.ok && rr.status_code == 200) {
+                    auto jr = nlohmann::json::parse(rr.body, nullptr, false);
+                    if (jr.is_array()) {
+                        for (const auto& repo : jr) {
+                            if (!repo.is_object() || jutil::GetBool(repo, "fork", false)) continue;
+                            const std::string full_name = jutil::GetStr(repo, "full_name", 120);
+                            if (full_name.empty()) continue;
+                            HttpResponse rc = HttpGet(
+                                "https://api.github.com/repos/" + full_name +
+                                "/commits?author=" + utils::UrlEncode(gh_login) + "&per_page=4", fast_opts);
+                            if (rc.ok && rc.status_code == 200) {
+                                auto jcm = nlohmann::json::parse(rc.body, nullptr, false);
+                                if (jcm.is_array()) {
+                                    for (const auto& cm : jcm) {
+                                        if (!cm.is_object() || !cm.contains("commit") || !cm["commit"].is_object()) continue;
+                                        const auto& cobj = cm["commit"];
+                                        if (!cobj.contains("author") || !cobj["author"].is_object()) continue;
+                                        const std::string aem = utils::ToLowerAscii(jutil::GetStr(cobj["author"], "email", 120));
+                                        const std::string anm = jutil::GetStr(cobj["author"], "name", 80);
+                                        if (!aem.empty() && aem.find('@') != std::string::npos &&
+                                            !utils::ContainsInsensitive(aem, "noreply")) {
+                                            AddUniqueString(out.github_event_emails, anm.empty() ? aem : (aem + " | " + anm), 8);
+                                        }
+                                    }
+                                }
+                            }
+                            if (out.github_event_emails.size() >= 6) break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!hn_body.empty()) {
+        auto jhn = nlohmann::json::parse(hn_body, nullptr, false);
+        if (jhn.is_object() && jhn.contains("hits") && jhn["hits"].is_array()) {
+            for (const auto& h : jhn["hits"]) {
+                if (!h.is_object()) continue;
+                std::string title = jutil::GetStr(h, "title", 100);
+                if (title.empty()) title = jutil::GetStr(h, "story_title", 100);
+                const std::string oid = jutil::GetStr(h, "objectID", 32);
+                const std::string author = jutil::GetStr(h, "author", 48);
+                if (!oid.empty()) {
+                    std::string line = title.empty() ? ("HN @" + author) : (title + " [@" + author + "]");
+                    line += " | https://news.ycombinator.com/item?id=" + oid;
+                    AddUniqueString(out.hn_mentions, line, 6);
                 }
             }
         }
