@@ -221,7 +221,81 @@ std::vector<PlatformSpec> BuiltinPlatforms() {
          {}, {}, true},
         {"NameMC", "Gaming", "https://namemc.com/profile/{u}", "", "",
          {"Profile not found", "404"}, {}, true},
+        {"Keybase", "Identity", "https://keybase.io/{u}",
+         "https://keybase.io/_/api/1.0/user/lookup.json?usernames={u}", "keybase",
+         {}, {}, true},
+        {"Gravatar", "Identity", "https://gravatar.com/{u}",
+         "https://en.gravatar.com/{u}.json", "gravatar",
+         {}, {}, true},
+        {"PyPI", "Tech", "https://pypi.org/user/{u}/", "", "",
+         {"404", "Not Found"}, {}, true},
+        {"Medium", "Media", "https://medium.com/@{u}", "", "",
+         {"404", "Page not found"}, {}, true},
+        {"HackerOne", "Tech", "https://hackerone.com/{u}", "", "",
+         {"404", "Page not found"}, {}, true},
     };
+}
+
+void ExtractCrossSignalsFromText(std::string_view text, UsernameHit& hit) {
+    if (text.empty()) return;
+    auto push_uniq = [](std::vector<std::string>& dst, std::string val, size_t cap) {
+        val = utils::Trim(val);
+        while (!val.empty() && (val.back() == '.' || val.back() == ',' || val.back() == ')' || val.back() == ';' || val.back() == '"')) {
+            val.pop_back();
+        }
+        if (val.size() < 3) return;
+        const std::string low = utils::ToLowerAscii(val);
+        for (const auto& ex : dst) {
+            if (utils::ToLowerAscii(ex) == low) return;
+        }
+        if (dst.size() < cap) dst.push_back(std::move(val));
+    };
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t hp = text.find("http://", pos);
+        size_t hsp = text.find("https://", pos);
+        size_t u0 = std::min(hp, hsp);
+        if (u0 == std::string_view::npos) break;
+        size_t u1 = u0;
+        while (u1 < text.size() && !std::isspace(static_cast<unsigned char>(text[u1])) &&
+               text[u1] != '"' && text[u1] != '\'' && text[u1] != '<' && text[u1] != '>') {
+            ++u1;
+        }
+        std::string url(text.substr(u0, u1 - u0));
+        push_uniq(hit.extracted_links, url, 10);
+        if (hit.website_url.empty()) hit.website_url = url;
+        pos = u1;
+    }
+
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '@' && i > 0 && i + 3 < text.size()) {
+            size_t l = i;
+            while (l > 0 && (std::isalnum(static_cast<unsigned char>(text[l - 1])) ||
+                             text[l - 1] == '.' || text[l - 1] == '_' || text[l - 1] == '-' || text[l - 1] == '+')) {
+                --l;
+            }
+            size_t r = i + 1;
+            bool has_dot = false;
+            while (r < text.size() && (std::isalnum(static_cast<unsigned char>(text[r])) || text[r] == '.' || text[r] == '-')) {
+                if (text[r] == '.') has_dot = true;
+                ++r;
+            }
+            if (i - l >= 2 && r - (i + 1) >= 4 && has_dot) {
+                push_uniq(hit.extracted_emails, std::string(text.substr(l, r - l)), 6);
+                i = r;
+                continue;
+            }
+        }
+        if (text[i] == '@' && (i == 0 || std::isspace(static_cast<unsigned char>(text[i - 1])) || text[i - 1] == '(')) {
+            size_t r = i + 1;
+            while (r < text.size() && (std::isalnum(static_cast<unsigned char>(text[r])) || text[r] == '_')) ++r;
+            if (r - (i + 1) >= 3 && r - (i + 1) <= 32) {
+                push_uniq(hit.extracted_handles, std::string(text.substr(i + 1, r - i - 1)), 8);
+                i = r;
+            }
+        }
+    }
 }
 
 std::string FormatUnixTime(long long epoch) {
@@ -290,16 +364,102 @@ void ParseJsonProfile(const PlatformSpec& spec, std::string_view username, std::
         hit.bio = jutil::GetStr(j, "bio");
         hit.location = jutil::GetStr(j, "location");
         hit.avatar_url = jutil::GetStr(j, "avatar_url");
+        hit.organization = jutil::GetStr(j, "company");
+        if (!hit.organization.empty() && hit.organization.front() == '@') hit.organization.erase(hit.organization.begin());
+        hit.website_url = jutil::GetStr(j, "blog");
+        if (!hit.website_url.empty() && hit.website_url.find("://") == std::string::npos && hit.website_url.find('.') != std::string::npos) {
+            hit.website_url = "https://" + hit.website_url;
+        }
+        if (!hit.website_url.empty()) hit.extracted_links.push_back(hit.website_url);
+        const std::string tw = jutil::GetStr(j, "twitter_username");
+        if (!tw.empty()) {
+            hit.extracted_handles.push_back(tw);
+            hit.extracted_links.push_back("https://x.com/" + tw);
+        }
+        const std::string em = jutil::GetStr(j, "email");
+        if (!em.empty() && em.find('@') != std::string::npos) {
+            hit.extracted_emails.push_back(em);
+        }
+        hit.updated_at = jutil::GetStr(j, "updated_at").substr(0, 10);
         hit.extra_info = "Repos: " + jutil::GetStr(j, "public_repos") +
                          " | Followers: " + jutil::GetStr(j, "followers") +
                          " | Created: " + jutil::GetStr(j, "created_at").substr(0, 10);
+        if (!hit.organization.empty()) hit.extra_info += " | Org: " + hit.organization;
+        if (!tw.empty()) hit.extra_info += " | X/Twitter: @" + tw;
     } else if (kind == "gitlab") {
         if (!j.is_array() || j.empty() || !j[0].is_object()) { hit.status = MatchStatus::NotFound; return; }
         const auto& u = j[0];
         hit.status = MatchStatus::Confirmed;
         hit.display_name = jutil::GetStr(u, "name");
         hit.avatar_url = jutil::GetStr(u, "avatar_url");
+        hit.website_url = jutil::GetStr(u, "website_url");
+        hit.organization = jutil::GetStr(u, "organization");
         hit.extra_info = "State: " + jutil::GetStr(u, "state") + " | ID: " + jutil::GetStr(u, "id");
+    } else if (kind == "keybase") {
+        if (!j.is_object() || !j.contains("them") || !j["them"].is_array() || j["them"].empty() || !j["them"][0].is_object()) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        const auto& u = j["them"][0];
+        if (!u.contains("basics") || !u["basics"].is_object()) { hit.status = MatchStatus::NotFound; return; }
+        hit.status = MatchStatus::Confirmed;
+        if (u.contains("profile") && u["profile"].is_object()) {
+            hit.display_name = jutil::GetStr(u["profile"], "full_name");
+            hit.bio = jutil::GetStr(u["profile"], "bio");
+            hit.location = jutil::GetStr(u["profile"], "location");
+        }
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(u["basics"], "username");
+        std::string proofs_txt;
+        if (u.contains("proofs_summary") && u["proofs_summary"].is_object() &&
+            u["proofs_summary"].contains("all") && u["proofs_summary"]["all"].is_array()) {
+            for (const auto& pr : u["proofs_summary"]["all"]) {
+                if (!pr.is_object()) continue;
+                const std::string ptype = jutil::GetStr(pr, "proof_type");
+                const std::string nametag = jutil::GetStr(pr, "nametag");
+                const std::string surl = jutil::GetStr(pr, "service_url");
+                if (!surl.empty()) hit.extracted_links.push_back(surl);
+                if (!nametag.empty() && ptype != "dns" && ptype != "generic_web_site") {
+                    hit.extracted_handles.push_back(nametag);
+                }
+                if (!ptype.empty() && !nametag.empty()) {
+                    if (!proofs_txt.empty()) proofs_txt += ", ";
+                    proofs_txt += ptype + ":" + nametag;
+                }
+            }
+        }
+        hit.extra_info = proofs_txt.empty() ? "Keybase verified profile" : ("Keybase Proofs: " + proofs_txt);
+    } else if (kind == "gravatar") {
+        if (!j.is_object() || !j.contains("entry") || !j["entry"].is_array() || j["entry"].empty() || !j["entry"][0].is_object()) {
+            hit.status = MatchStatus::NotFound;
+            return;
+        }
+        const auto& e = j["entry"][0];
+        hit.status = MatchStatus::Confirmed;
+        hit.display_name = jutil::GetStr(e, "displayName");
+        if (hit.display_name.empty()) hit.display_name = jutil::GetStr(e, "preferredUsername");
+        hit.bio = jutil::GetStr(e, "aboutMe");
+        hit.location = jutil::GetStr(e, "currentLocation");
+        hit.avatar_url = jutil::GetStr(e, "thumbnailUrl");
+        if (e.contains("accounts") && e["accounts"].is_array()) {
+            for (const auto& acc : e["accounts"]) {
+                if (!acc.is_object()) continue;
+                std::string au = jutil::GetStr(acc, "url");
+                std::string un = jutil::GetStr(acc, "username");
+                if (!au.empty()) hit.extracted_links.push_back(au);
+                if (!un.empty()) hit.extracted_handles.push_back(un);
+            }
+        }
+        if (e.contains("urls") && e["urls"].is_array()) {
+            for (const auto& uo : e["urls"]) {
+                if (!uo.is_object()) continue;
+                std::string uv = jutil::GetStr(uo, "value");
+                if (!uv.empty()) {
+                    hit.extracted_links.push_back(uv);
+                    if (hit.website_url.empty()) hit.website_url = uv;
+                }
+            }
+        }
+        hit.extra_info = "Gravatar linked accounts: " + std::to_string(hit.extracted_links.size());
     } else if (kind == "codeberg") {
         if (!j.is_object() || !j.contains("username")) { hit.status = MatchStatus::NotFound; return; }
         hit.status = MatchStatus::Confirmed;
@@ -377,7 +537,10 @@ void ParseJsonProfile(const PlatformSpec& spec, std::string_view username, std::
         }
         hit.extra_info = "npm packages: " + std::to_string(j["objects"].size());
         if (!pkg_name.empty()) hit.extra_info += " | pkg: " + pkg_name;
-        if (!pub_email.empty()) hit.extra_info += " | email: " + pub_email;
+        if (!pub_email.empty()) {
+            hit.extra_info += " | email: " + pub_email;
+            hit.extracted_emails.push_back(pub_email);
+        }
     } else if (kind == "stackexchange") {
         if (!j.is_object() || !j.contains("items") || !j["items"].is_array() || j["items"].empty()) {
             hit.status = MatchStatus::NotFound;
@@ -711,6 +874,11 @@ void ParseJsonProfile(const PlatformSpec& spec, std::string_view username, std::
         hit.display_name = jutil::GetStr(u, "name");
         hit.extra_info = "Edits: " + std::to_string(jutil::GetInt(u, "editcount")) +
                          " | Reg: " + jutil::GetStr(u, "registration").substr(0, 10);
+    }
+
+    if (hit.status == MatchStatus::Confirmed || hit.status == MatchStatus::Probable) {
+        ExtractCrossSignalsFromText(hit.bio, hit);
+        ExtractCrossSignalsFromText(hit.extra_info, hit);
     }
 }
 

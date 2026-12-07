@@ -65,6 +65,15 @@ struct EmailBreachRecord {
     std::string details;
 };
 
+struct PhoneMessengerProbe {
+    std::string messenger;
+    std::string status;
+    std::string public_title;
+    std::string public_handle;
+    std::string url;
+    std::string details;
+};
+
 struct PhoneIntel {
     std::string raw_input;
     std::string normalized_e164;
@@ -95,6 +104,12 @@ struct PhoneIntel {
     double lon = 0.0;
     bool has_coord = false;
 
+    std::vector<PhoneMessengerProbe> messenger_probes;
+    std::vector<std::string> public_mentions;
+    std::vector<std::string> public_orgs;
+    std::vector<std::string> extracted_handles;
+    std::vector<std::string> extracted_emails;
+
     std::vector<std::pair<std::string, std::string>> osint_links;
 };
 
@@ -123,6 +138,12 @@ struct UsernameHit {
     std::string avatar_url;
     std::string extra_info;
     std::string error_detail;
+    std::string website_url;
+    std::string organization;
+    std::string updated_at;
+    std::vector<std::string> extracted_links;
+    std::vector<std::string> extracted_emails;
+    std::vector<std::string> extracted_handles;
 };
 
 struct EmailPgpKeyInfo {
@@ -455,6 +476,8 @@ struct TelegramIntel {
     std::vector<std::string> media_photo_urls;
     std::vector<std::string> external_domains;
     std::vector<std::string> extracted_urls;
+    std::vector<std::string> extracted_orgs;
+    std::vector<std::pair<std::string, std::string>> channel_relations;
     std::vector<std::string> recent_posts;
     std::vector<std::pair<std::string, std::string>> osint_links;
 };
@@ -657,6 +680,61 @@ struct GraphPivotLink {
     int confidence_pct = 80;
 };
 
+struct ConfirmedIdentifier {
+    std::string key;
+    std::string kind;
+    std::string value;
+    std::string source;
+    std::string url;
+    std::string merge_reason;
+    int confidence_pct = 85;
+    bool bidirectional_proof = false;
+};
+
+struct HypotheticalMatch {
+    std::string key;
+    std::string kind;
+    std::string value;
+    std::string source;
+    std::string url;
+    std::string reason;
+    int confidence_pct = 50;
+};
+
+struct CrossLinkProof {
+    std::string from_label;
+    std::string to_label;
+    std::string from_url;
+    std::string to_url;
+    std::string proof_type;
+    int confidence_pct = 92;
+};
+
+struct EntityMergeEvent {
+    std::string timestamp;
+    std::string identifier_key;
+    std::string identifier_label;
+    std::string action;
+    std::string reason;
+    int confidence_pct = 85;
+    bool undone = false;
+};
+
+struct ResolvedEntity {
+    std::string entity_id;
+    std::string primary_label;
+    std::string entity_kind;
+    int overall_confidence_pct = 80;
+    int total_sources_checked = 0;
+    std::vector<ConfirmedIdentifier> confirmed_ids;
+    std::vector<HypotheticalMatch> hypotheses;
+    std::vector<CrossLinkProof> cross_proofs;
+    std::vector<std::string> organizations;
+    std::vector<std::string> locations;
+    std::vector<std::string> websites;
+    std::vector<EntityMergeEvent> merge_history;
+};
+
 struct ScanSession {
     int id = 0;
     std::string timestamp;
@@ -707,6 +785,8 @@ struct ScanSession {
     std::vector<TimelineEvent> timeline;
     std::vector<SourceContradiction> contradictions;
     std::vector<std::pair<std::string, std::string>> entity_notes;
+    ResolvedEntity resolved_entity;
+    std::vector<std::string> unmerged_keys;
 };
 
 struct AppSettings {

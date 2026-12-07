@@ -76,6 +76,7 @@ struct GraphEdge {
     std::string obtained_at;
     std::string basis;
     int confidence_pct = 80;
+    bool is_unverified = false;
 };
 
 struct ScanTask {
@@ -133,6 +134,7 @@ private:
         const std::string& relation);
     void RemoveCustomNodeFromGraph(const std::string& node_key);
     void SaveEntityNote(const std::string& node_key, const std::string& note);
+    void ToggleEntityMerge(const std::string& identifier_key, bool undo_merge);
     void ExportGraphToJsonFile(const std::string& utf8_path);
     const GraphThumb* GetOrCreateGraphThumb(const std::string& file_path);
     void ReleaseGraphThumbs();
@@ -174,6 +176,7 @@ private:
     void RenderTabHistoryConfig();
 
     void RenderPhoneCard(const PhoneIntel& p);
+    void RenderUnifiedEntityCard(const ScanSession& s);
     void RenderCandidateNamesCard(const ScanSession& s);
     void RenderPhoneTgCorrelationCard(const ScanSession& s);
     void RenderDatasetHitsCard(const ScanSession& s);
@@ -249,6 +252,8 @@ private:
     char graph_filter_source_buf_[96]{};
     char graph_search_buf_[128]{};
     int graph_max_depth_ = 5;
+    int graph_min_confidence_ = 0;
+    bool graph_unified_mode_ = true;
     bool graph_hide_secondary_ = false;
     bool graph_show_arrows_ = true;
     std::unordered_set<std::string> graph_collapsed_keys_;

@@ -508,6 +508,45 @@ std::string RenderJson(const ScanSession& session) {
         root["entity_notes"] = jen;
     }
 
+    if (!session.resolved_entity.confirmed_ids.empty() || !session.resolved_entity.hypotheses.empty()) {
+        const auto& re = session.resolved_entity;
+        nlohmann::json jconf = nlohmann::json::array();
+        for (const auto& c : re.confirmed_ids) {
+            jconf.push_back({
+                {"key", c.key}, {"kind", c.kind}, {"value", c.value}, {"source", c.source},
+                {"url", c.url}, {"merge_reason", c.merge_reason}, {"confidence_pct", c.confidence_pct},
+                {"bidirectional_proof", c.bidirectional_proof}
+            });
+        }
+        nlohmann::json jhyp = nlohmann::json::array();
+        for (const auto& h : re.hypotheses) {
+            jhyp.push_back({
+                {"key", h.key}, {"kind", h.kind}, {"value", h.value}, {"source", h.source},
+                {"url", h.url}, {"reason", h.reason}, {"confidence_pct", h.confidence_pct}
+            });
+        }
+        nlohmann::json jpr = nlohmann::json::array();
+        for (const auto& p : re.cross_proofs) {
+            jpr.push_back({
+                {"from", p.from_label}, {"to", p.to_label}, {"proof_type", p.proof_type},
+                {"confidence_pct", p.confidence_pct}
+            });
+        }
+        root["resolved_entity"] = {
+            {"entity_id", re.entity_id},
+            {"primary_label", re.primary_label},
+            {"entity_kind", re.entity_kind},
+            {"overall_confidence_pct", re.overall_confidence_pct},
+            {"total_sources_checked", re.total_sources_checked},
+            {"confirmed_ids", jconf},
+            {"hypotheses", jhyp},
+            {"cross_proofs", jpr},
+            {"organizations", re.organizations},
+            {"locations", re.locations},
+            {"websites", re.websites}
+        };
+    }
+
     if (session.has_geoint) {
         const auto& g = session.geoint;
         nlohmann::json jplaces = nlohmann::json::array();

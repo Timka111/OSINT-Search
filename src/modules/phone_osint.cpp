@@ -1,4 +1,5 @@
 #include "modules/phone_osint.hpp"
+#include "modules/dataset_intel.hpp"
 #include "modules/email_osint.hpp"
 #include "core/crypto_utils.hpp"
 #include "core/http_client.hpp"
@@ -1132,6 +1133,43 @@ void EnrichPhoneBreachesOnline(
         }
     });
 
+    PhoneMessengerProbe tg_probe;
+    tg_probe.messenger = "Telegram";
+    tg_probe.url = "https://t.me/+" + digits;
+    tg_probe.status = "Ссылка сформирована";
+    std::thread t_tg([&]() {
+        if (cancel_flag && cancel_flag->load()) return;
+        HttpRequestOptions tg_opts;
+        tg_opts.timeout_ms = std::min(settings.timeout_ms, 4000);
+        tg_opts.user_agent = settings.user_agent;
+        tg_opts.cancel_flag = cancel_flag;
+        HttpResponse tr = HttpGet(tg_probe.url, tg_opts);
+        if (tr.ok && tr.status_code == 200) {
+            const std::string title = utils::ExtractMetaContent(tr.body, "og:title");
+            const std::string desc = utils::ExtractMetaContent(tr.body, "og:description");
+            const bool is_generic = title.empty() ||
+                utils::ContainsInsensitive(title, "Telegram: Contact") ||
+                utils::ContainsInsensitive(title, "Telegram Messenger") ||
+                utils::ContainsInsensitive(title, "+" + digits);
+            if (!is_generic) {
+                tg_probe.status = "Публичный профиль доступен";
+                tg_probe.public_title = utils::SanitizeSingleLine(title, 100);
+                tg_probe.details = utils::SanitizeSingleLine(desc, 180);
+            } else {
+                tg_probe.status = "Публичный предпросмотр скрыт настройками приватности";
+                tg_probe.details = "Прямой переход доступен через t.me/+" + digits;
+            }
+            const size_t at_pos = desc.find('@');
+            if (at_pos != std::string::npos) {
+                size_t end = at_pos + 1;
+                while (end < desc.size() && (std::isalnum(static_cast<unsigned char>(desc[end])) || desc[end] == '_')) ++end;
+                if (end - (at_pos + 1) >= 4) {
+                    tg_probe.public_handle = desc.substr(at_pos + 1, end - at_pos - 1);
+                }
+            }
+        }
+    });
+
     email::QueryLeakCheckSubject(
         digits,
         settings,
@@ -1154,6 +1192,52 @@ void EnrichPhoneBreachesOnline(
     }
 
     if (t_hw.joinable()) t_hw.join();
+    if (t_tg.joinable()) t_tg.join();
+
+    out.messenger_probes.clear();
+    out.messenger_probes.push_back(tg_probe);
+    if (!tg_probe.public_handle.empty()) {
+        out.extracted_handles.push_back(tg_probe.public_handle);
+    }
+
+    PhoneMessengerProbe wa_probe;
+    wa_probe.messenger = "WhatsApp";
+    wa_probe.url = "https://wa.me/" + digits;
+    wa_probe.status = "Прямой контакт wa.me";
+    wa_probe.details = "Открытая ссылка WhatsApp API для номера +" + digits;
+    out.messenger_probes.push_back(std::move(wa_probe));
+
+    PhoneMessengerProbe vb_probe;
+    vb_probe.messenger = "Viber";
+    vb_probe.url = "viber://chat?number=%2B" + digits;
+    vb_probe.status = "Прямой контакт Viber";
+    vb_probe.details = "Публичный протокол вызова для +" + digits;
+    out.messenger_probes.push_back(std::move(vb_probe));
+
+    if (settings.enable_local_datasets) {
+        auto push_uniq = [](std::vector<std::string>& dst, const std::string& val) {
+            if (val.empty()) return;
+            for (const auto& ex : dst) {
+                if (utils::ToLowerAscii(ex) == utils::ToLowerAscii(val)) return;
+            }
+            if (dst.size() < 12) dst.push_back(val);
+        };
+        auto ds_hits = datasets::SearchDatasetsByIdentifier(out.normalized_e164, TargetKind::Phone);
+        for (const auto& r : ds_hits) {
+            if (!r.organization.empty()) push_uniq(out.public_orgs, r.organization);
+            if (!r.email.empty()) push_uniq(out.extracted_emails, r.email);
+            if (!r.telegram.empty()) {
+                std::string th = r.telegram;
+                if (!th.empty() && th.front() == '@') th.erase(th.begin());
+                push_uniq(out.extracted_handles, th);
+            }
+            if (!r.username.empty()) push_uniq(out.extracted_handles, r.username);
+            std::string mention = "[" + r.dataset_name + "] " + r.full_name;
+            if (!r.organization.empty()) mention += " (" + r.organization + ")";
+            if (!r.city.empty()) mention += " — " + r.city;
+            push_uniq(out.public_mentions, mention);
+        }
+    }
 
     if (!htmlweb_body.empty()) {
         auto j = nlohmann::json::parse(htmlweb_body, nullptr, false);

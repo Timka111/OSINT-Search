@@ -547,10 +547,42 @@ TelegramIntel ParseTelegramHtml(
         std::string mlow = utils::ToLowerAscii(m);
         if (mlow.ends_with("bot")) {
             PushUniqCap(out.mentioned_bots, m, 12);
+            out.channel_relations.emplace_back("Бот", m);
         } else {
             PushUniqCap(out.linked_chats, m, 16);
+            out.channel_relations.emplace_back("Связанный канал/аккаунт", m);
         }
     }
+    for (const auto& fwd : out.forwarded_from) {
+        out.channel_relations.emplace_back("Пересылка из", fwd);
+    }
+
+    auto extract_orgs = [&](std::string_view blob) {
+        static const char* kOrgPrefixes[] = {"ООО ", "ОАО ", "ЗАО ", "АО ", "ПАО ", "ИП ", "Фонд "};
+        for (const char* pref : kOrgPrefixes) {
+            size_t p = 0;
+            const std::string_view pv(pref);
+            while ((p = blob.find(pv, p)) != std::string_view::npos) {
+                size_t e = p + pv.size();
+                int words = 0;
+                while (e < blob.size() && e - p < 56) {
+                    char c = blob[e];
+                    if (c == '\n' || c == '\r' || c == ',' || c == ';' || c == '.' || c == '(' || c == ')') break;
+                    if (c == ' ') {
+                        ++words;
+                        if (words >= 3) break;
+                    }
+                    ++e;
+                }
+                std::string org = utils::SanitizeSingleLine(blob.substr(p, e - p), 60);
+                if (org.size() > pv.size() + 2) PushUniqCap(out.extracted_orgs, std::move(org), 8);
+                p = e;
+            }
+        }
+    };
+    extract_orgs(out.display_name);
+    extract_orgs(out.bio);
+    for (const auto& post : out.recent_posts) extract_orgs(post);
     for (const auto& u : out.extracted_urls) {
         std::string ulow = utils::ToLowerAscii(u);
         if (ulow.find("t.me/+") != std::string::npos || ulow.find("t.me/joinchat/") != std::string::npos) {

@@ -4,6 +4,7 @@
 #include "modules/dataset_intel.hpp"
 #include "modules/domain_ip_osint.hpp"
 #include "modules/email_osint.hpp"
+#include "modules/entity_resolution.hpp"
 #include "modules/geoint_osint.hpp"
 #include "modules/graph_analytics.hpp"
 #include "modules/image_osint.hpp"
@@ -1062,6 +1063,99 @@ void TestGraphAnalyticsTimelineContradictions() {
     std::cout << "[PASS] TestGraphAnalyticsTimelineContradictions\n";
 }
 
+void TestEntityResolutionAndCrossCorrelation() {
+    ScanSession s;
+    s.id = 42;
+    s.timestamp = "2026-12-07 23:00:00";
+    s.target = "+79165550111";
+    s.kind = TargetKind::Phone;
+    s.has_phone = true;
+    s.phone = phone::AnalyzePhoneNumber("+79165550111", SearchCountry::Russia);
+    s.has_telegram = true;
+    s.telegram.exists = true;
+    s.telegram.username = "alex_demo";
+    s.telegram.profile_url = "https://t.me/alex_demo";
+    s.telegram.extracted_phones.push_back("+79165550111");
+    s.telegram.extracted_emails.push_back("alex@demo.org");
+
+    UsernameHit gh;
+    gh.platform = "GitHub";
+    gh.status = MatchStatus::Confirmed;
+    gh.display_name = "Alex Demo";
+    gh.profile_url = "https://github.com/alex_demo";
+    gh.extracted_links.push_back("https://keybase.io/alex_demo");
+    gh.extracted_emails.push_back("alex@demo.org");
+    gh.organization = "DemoLabs";
+    s.username_hits.push_back(gh);
+
+    UsernameHit kb;
+    kb.platform = "Keybase";
+    kb.status = MatchStatus::Confirmed;
+    kb.display_name = "Alex Demo";
+    kb.profile_url = "https://keybase.io/alex_demo";
+    kb.extracted_links.push_back("https://github.com/alex_demo");
+    s.username_hits.push_back(kb);
+
+    UsernameHit weak_hit;
+    weak_hit.platform = "SomeForum";
+    weak_hit.status = MatchStatus::Probable;
+    weak_hit.profile_url = "https://forum.example/alex_demo";
+    s.username_hits.push_back(weak_hit);
+
+    NameCandidate c1;
+    c1.full_name = "Алексей Иванов";
+    c1.first_name = "Алексей";
+    c1.last_name = "Иванов";
+    c1.source_label = "Dataset A";
+    c1.confidence_pct = 88;
+    c1.validated = true;
+    NameCandidate c2;
+    c2.full_name = "Алексей Петров";
+    c2.first_name = "Алексей";
+    c2.last_name = "Петров";
+    c2.source_label = "Dataset B";
+    c2.confidence_pct = 86;
+    c2.validated = true;
+    s.candidate_names.push_back(c1);
+    s.candidate_names.push_back(c2);
+
+    AppSettings cfg;
+    entity::ResolveSessionEntity(s, cfg, false, nullptr);
+
+    assert(s.resolved_entity.confirmed_ids.size() >= 4);
+    assert(!s.resolved_entity.cross_proofs.empty());
+    bool has_bidir = false;
+    for (const auto& pr : s.resolved_entity.cross_proofs) {
+        if (pr.proof_type.find("Взаимная") != std::string::npos || pr.proof_type.find("Keybase") != std::string::npos) {
+            has_bidir = true;
+        }
+    }
+    assert(has_bidir);
+
+    bool weak_in_hypo = false;
+    bool conflicting_name_in_hypo = false;
+    for (const auto& hp : s.resolved_entity.hypotheses) {
+        if (hp.key == "soc:someforum") weak_in_hypo = true;
+        if (hp.kind == "Person") conflicting_name_in_hypo = true;
+    }
+    assert(weak_in_hypo);
+    assert(conflicting_name_in_hypo);
+
+    assert(entity::UndoEntityMerge(s, "soc:github"));
+    bool gh_now_hypo = false;
+    for (const auto& hp : s.resolved_entity.hypotheses) {
+        if (hp.key == "soc:github") gh_now_hypo = true;
+    }
+    assert(gh_now_hypo);
+    assert(entity::RestoreEntityMerge(s, "soc:github"));
+
+    std::string rep_json = report::RenderJson(s);
+    assert(rep_json.find("resolved_entity") != std::string::npos);
+    assert(rep_json.find("cross_proofs") != std::string::npos);
+
+    std::cout << "[PASS] TestEntityResolutionAndCrossCorrelation\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1074,6 +1168,7 @@ int main(int argc, char** argv) {
     TestFuzzyFioAndReverseIdentity();
     TestDatasetsBreachesAndPerformance();
     TestGraphAnalyticsTimelineContradictions();
+    TestEntityResolutionAndCrossCorrelation();
     TestTelegramOsint();
     TestEmailOsint();
     TestGeoIntOsint();
