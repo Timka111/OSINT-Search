@@ -357,13 +357,13 @@ TargetKind DetectTargetKind(std::string_view input) {
             size_t end = pos;
             while (end < s.size() && !std::isspace(static_cast<unsigned char>(s[end]))) {
                 unsigned char ch = static_cast<unsigned char>(s[end]);
-                if (ch < 0x80 && !std::isalpha(ch) && ch != '-') {
+                if (ch < 0x80 && !std::isalpha(ch) && ch != '-' && ch != '.') {
                     valid_fio_shape = false;
                     break;
                 }
                 ++end;
             }
-            if (!valid_fio_shape || (end - pos) < 2) {
+            if (!valid_fio_shape || (end - pos) < 1) {
                 valid_fio_shape = false;
                 break;
             }
@@ -371,6 +371,25 @@ TargetKind DetectTargetKind(std::string_view input) {
             pos = end;
         }
         if (valid_fio_shape && words >= 2 && words <= 4) {
+            return TargetKind::FullName;
+        }
+    }
+
+    if (s.find(' ') == std::string::npos && s.find('@') == std::string::npos &&
+        s.find('/') == std::string::npos && s.find('.') == std::string::npos &&
+        s.size() >= 6) {
+        bool pure_cyr = true;
+        for (size_t i = 0; i < s.size(); ++i) {
+            unsigned char b = static_cast<unsigned char>(s[i]);
+            if (b == '-') continue;
+            if ((b == 0xD0 || b == 0xD1) && i + 1 < s.size()) {
+                ++i;
+                continue;
+            }
+            pure_cyr = false;
+            break;
+        }
+        if (pure_cyr) {
             return TargetKind::FullName;
         }
     }

@@ -31,6 +31,8 @@ add_library(osint_core STATIC
     src/modules/telegram_osint.cpp
     src/modules/geoint_osint.cpp
     src/modules/name_osint.cpp
+    src/modules/dataset_intel.cpp
+    src/modules/graph_analytics.cpp
 )
 target_include_directories(osint_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

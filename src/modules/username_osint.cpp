@@ -364,7 +364,20 @@ void ParseJsonProfile(const PlatformSpec& spec, std::string_view username, std::
         }
         hit.status = MatchStatus::Confirmed;
         hit.display_name = std::string(username);
-        hit.extra_info = "Maintainer packages found on npm registry";
+        std::string pub_email;
+        std::string pkg_name;
+        if (j["objects"][0].is_object() && j["objects"][0].contains("package") && j["objects"][0]["package"].is_object()) {
+            const auto& pkg = j["objects"][0]["package"];
+            pkg_name = jutil::GetStr(pkg, "name");
+            if (pkg.contains("publisher") && pkg["publisher"].is_object()) {
+                std::string pub_user = jutil::GetStr(pkg["publisher"], "username");
+                if (!pub_user.empty()) hit.display_name = pub_user;
+                pub_email = jutil::GetStr(pkg["publisher"], "email");
+            }
+        }
+        hit.extra_info = "npm packages: " + std::to_string(j["objects"].size());
+        if (!pkg_name.empty()) hit.extra_info += " | pkg: " + pkg_name;
+        if (!pub_email.empty()) hit.extra_info += " | email: " + pub_email;
     } else if (kind == "stackexchange") {
         if (!j.is_object() || !j.contains("items") || !j["items"].is_array() || j["items"].empty()) {
             hit.status = MatchStatus::NotFound;

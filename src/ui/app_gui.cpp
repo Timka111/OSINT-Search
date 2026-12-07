@@ -1,9 +1,11 @@
 #include "ui/app_gui.hpp"
 #include "core/crypto_utils.hpp"
 #include "core/report_exporter.hpp"
+#include "modules/dataset_intel.hpp"
 #include "modules/domain_ip_osint.hpp"
 #include "modules/email_osint.hpp"
 #include "modules/geoint_osint.hpp"
+#include "modules/graph_analytics.hpp"
 #include "modules/name_osint.hpp"
 #include "modules/phone_osint.hpp"
 #include "modules/telegram_osint.hpp"
@@ -11,6 +13,8 @@
 #include "ui/cyber_theme.hpp"
 
 #include <d3d11.h>
+#include <commdlg.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -81,8 +85,10 @@ size_t ComputeSessionGraphSig(const ScanSession& s) {
     mix(static_cast<size_t>(s.has_city_social));
     mix(s.city_social.github_users.size() + s.city_social.bluesky_users.size() + s.city_social.mastodon_users.size());
     mix(static_cast<size_t>(s.has_fullname));
-    mix(s.fullname.github_matches.size() + s.fullname.social_matches.size() + s.fullname.extracted_emails.size());
+    mix(s.fullname.github_matches.size() + s.fullname.social_matches.size() + s.fullname.extracted_emails.size() + s.fullname.ranked_matches.size());
     mix(s.candidate_names.size());
+    mix(s.dataset_hits.size());
+    mix(s.extracted_orgs.size());
     mix(s.custom_nodes.size());
     mix(s.pivot_links.size());
     mix(static_cast<size_t>(s.duration_ms != 0));
@@ -400,11 +406,132 @@ void PopulateSessionNames(ScanSession& s) {
         push_from_blob(joined, "Photo OCR", "photo:main", 66);
     }
 
+    if (s.has_telegram && !s.telegram.username.empty()) {
+        for (auto& inf_tg : names::InferValidNamesFromHandle(s.telegram.username, "Telegram @handle", "tg:" + utils::ToLowerAscii(s.telegram.username))) {
+            inf_tg.obtained_at = s.timestamp;
+            names::MergeCandidateName(s.candidate_names, std::move(inf_tg));
+        }
+    }
+    if ((s.kind == TargetKind::Username || !s.username_hits.empty()) && !s.target.empty()) {
+        std::string raw_u = s.target;
+        if (!raw_u.empty() && raw_u.front() == '@') raw_u.erase(raw_u.begin());
+        for (auto& inf_u : names::InferValidNamesFromHandle(raw_u, "Username Handle", "user:" + utils::ToLowerAscii(raw_u))) {
+            inf_u.obtained_at = s.timestamp;
+            names::MergeCandidateName(s.candidate_names, std::move(inf_u));
+        }
+    }
+
+    for (auto& nc : s.candidate_names) {
+        if (nc.obtained_at.empty()) nc.obtained_at = s.timestamp;
+        if (nc.match_basis.empty()) nc.match_basis = "Профиль / метаданные источника";
+        if (nc.entity_card_key.empty()) nc.entity_card_key = "name:" + utils::ToLowerAscii(nc.full_name);
+    }
+
     std::sort(s.candidate_names.begin(), s.candidate_names.end(), [](const NameCandidate& a, const NameCandidate& b) {
         if (a.confidence_pct != b.confidence_pct) return a.confidence_pct > b.confidence_pct;
         return a.full_name < b.full_name;
     });
-    if (s.candidate_names.size() > 16) s.candidate_names.resize(16);
+    if (s.candidate_names.size() > 24) s.candidate_names.resize(24);
+}
+
+void PopulateSessionEnrichment(ScanSession& s, const AppSettings& cfg, size_t platform_count) {
+    PopulateSessionNames(s);
+
+    s.dataset_hits.clear();
+    auto append_ds_hits = [&](const std::vector<DatasetRecord>& recs, const std::string& pkey) {
+        for (const auto& r : recs) {
+            bool dup = false;
+            for (const auto& ex : s.dataset_hits) {
+                if (ex.dataset_name == r.dataset_name && ex.record_id == r.record_id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && s.dataset_hits.size() < 48) {
+                s.dataset_hits.push_back(r);
+            }
+            if (!r.full_name.empty()) {
+                NameCandidate cand;
+                if (names::ValidateHumanName(r.full_name, cand)) {
+                    cand.source_label = "Dataset: " + r.dataset_name;
+                    cand.parent_key = pkey;
+                    cand.obtained_at = r.observed_date.empty() ? s.timestamp : r.observed_date;
+                    cand.match_basis = "Совпадение по идентификатору в наборе данных";
+                    cand.confidence_pct = 84;
+                    cand.entity_card_key = "name:" + utils::ToLowerAscii(cand.full_name);
+                    names::MergeCandidateName(s.candidate_names, std::move(cand));
+                }
+            }
+        }
+    };
+
+    if (cfg.enable_local_datasets) {
+        if (s.has_phone && !s.phone.normalized_e164.empty()) {
+            const std::string pkey = "phone:" + s.phone.normalized_e164;
+            append_ds_hits(datasets::SearchDatasetsByIdentifier(s.phone.normalized_e164), pkey);
+        }
+        if (s.has_email && !s.email.email.empty()) {
+            const std::string ekey = "email:" + utils::ToLowerAscii(s.email.email);
+            append_ds_hits(datasets::SearchDatasetsByIdentifier(s.email.email), ekey);
+        }
+        if (s.has_telegram && !s.telegram.username.empty()) {
+            const std::string tkey = "tg:" + utils::ToLowerAscii(s.telegram.username);
+            append_ds_hits(datasets::SearchDatasetsByIdentifier(s.telegram.username), tkey);
+        }
+        if (s.kind == TargetKind::Username && !s.target.empty()) {
+            std::string u = s.target;
+            if (!u.empty() && u.front() == '@') u.erase(u.begin());
+            append_ds_hits(datasets::SearchDatasetsByIdentifier(u), "user:" + utils::ToLowerAscii(u));
+        }
+        if (s.has_network && !s.network.target.empty()) {
+            append_ds_hits(datasets::SearchDatasetsByIdentifier(s.network.target), "domain:" + utils::ToLowerAscii(s.network.target));
+        }
+        if (s.has_fullname && !s.fullname.query.empty()) {
+            const std::string fkey = "fio:" + utils::ToLowerAscii(utils::Trim(s.fullname.query));
+            auto fio_hits = datasets::SearchDatasetsByFio(s.fullname.query, 50);
+            for (const auto& m : fio_hits) {
+                NameCandidate cand;
+                if (names::ValidateHumanName(m.full_name, cand)) {
+                    cand.source_label = m.source_name;
+                    cand.parent_key = fkey;
+                    cand.obtained_at = m.obtained_at.empty() ? s.timestamp : m.obtained_at;
+                    cand.match_basis = m.match_basis;
+                    cand.confidence_pct = m.confidence_pct;
+                    cand.entity_card_key = "name:" + utils::ToLowerAscii(cand.full_name);
+                    names::MergeCandidateName(s.candidate_names, std::move(cand));
+                }
+            }
+        }
+    }
+
+    s.extracted_orgs.clear();
+    auto push_org = [&](std::string_view raw) {
+        std::string clean = utils::Trim(raw);
+        if (clean.size() < 2) return;
+        for (const auto& ex : s.extracted_orgs) {
+            if (utils::ToLowerAscii(ex) == utils::ToLowerAscii(clean)) return;
+        }
+        if (s.extracted_orgs.size() < 20) s.extracted_orgs.push_back(std::move(clean));
+    };
+    if (s.has_fullname) {
+        for (const auto& org : s.fullname.extracted_orgs) push_org(org);
+    }
+    for (const auto& r : s.dataset_hits) {
+        if (!r.organization.empty()) push_org(r.organization);
+    }
+    if (s.has_network && !s.network.isp.empty()) {
+        push_org(s.network.isp);
+    }
+
+    std::sort(s.candidate_names.begin(), s.candidate_names.end(), [](const NameCandidate& a, const NameCandidate& b) {
+        if (a.confidence_pct != b.confidence_pct) return a.confidence_pct > b.confidence_pct;
+        return a.full_name < b.full_name;
+    });
+    if (s.candidate_names.size() > 24) s.candidate_names.resize(24);
+
+    s.source_telemetry = datasets::BuildModularSourceRegistry(s, platform_count);
+    s.timeline = graph::BuildSessionTimeline(s);
+    s.contradictions = graph::DetectSessionContradictions(s);
 }
 
 bool TryAttachRemoteAvatarToSession(
@@ -452,7 +579,13 @@ bool TryAttachRemoteAvatarToSession(
                 break;
             }
         }
-        if (!exists) task->session.pivot_links.push_back({from_key, pkey, relation});
+        if (!exists) {
+            GraphPivotLink pl;
+            pl.from_key = from_key;
+            pl.to_key = pkey;
+            pl.relation = relation;
+            task->session.pivot_links.push_back(std::move(pl));
+        }
     }
     return true;
 }
@@ -493,7 +626,11 @@ void AppendUniquePivotLink(
     for (const auto& ex : links) {
         if (ex.from_key == from_key && ex.to_key == to_key) return;
     }
-    links.push_back({std::move(from_key), std::move(to_key), std::move(relation)});
+    GraphPivotLink pl;
+    pl.from_key = std::move(from_key);
+    pl.to_key = std::move(to_key);
+    pl.relation = std::move(relation);
+    links.push_back(std::move(pl));
 }
 
 std::string ExtractPrimaryHandleFromEmail(const EmailIntel& em) {
@@ -747,6 +884,7 @@ AppGui::AppGui(HWND hwnd, ID3D11Device* d3d_device, float ui_scale, ImFont* ui_f
       mono_font_(mono_font),
       mono_big_font_(mono_big_font) {
     platforms_ = username::LoadPlatforms();
+    datasets::EnsureSyntheticDemoDatasetLoaded();
     std::snprintf(input_buf_, sizeof(input_buf_), "torvalds");
     PushLog(LogLevel::Sys, "CORE", "OSINT-Search v2.0 initialized. Loaded " + std::to_string(platforms_.size()) + " recon signatures.");
 }
@@ -1115,6 +1253,35 @@ void AppGui::ProcessPendingActions() {
                 PushLog(LogLevel::Err, "EXPORT", err);
             }
         }
+    } else if (dlg == PendingDialog::ImportDataset) {
+        std::string path = datasets::PromptOpenDatasetFile(hwnd_);
+        if (!path.empty()) {
+            std::string err;
+            if (datasets::ImportDatasetFromFile(path, dataset_mark_incident_, &err)) {
+                PushLog(LogLevel::Hit, "DATA", "Imported dataset -> " + path);
+                status_toast_ = "Набор данных импортирован";
+                toast_timer_ = 3.0f;
+                active_tab_ = NavTab::BreachDatasets;
+            } else {
+                PushLog(LogLevel::Err, "DATA", err.empty() ? "Import failed" : err);
+                status_toast_ = err.empty() ? "Ошибка импорта файла" : err;
+                toast_timer_ = 3.0f;
+            }
+        }
+    } else if (dlg == PendingDialog::ExportGraphJson) {
+        wchar_t file_buf[MAX_PATH] = L"osint_graph.json";
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"Graph JSON (*.json)\0*.json\0All Files\0*.*\0";
+        ofn.lpstrFile = file_buf;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrDefExt = L"json";
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+        if (GetSaveFileNameW(&ofn)) {
+            std::string path = utils::WideToUtf8(file_buf);
+            ExportGraphToJsonFile(path);
+        }
     }
 }
 
@@ -1209,6 +1376,36 @@ void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
             StartImageScan(reverse_upload_enabled_, local_folder_buf_);
         }
         return;
+    }
+
+    if (settings_.enable_query_cache) {
+        ScanSession cached;
+        if (datasets::TryGetCachedSession(kind, target, cached)) {
+            auto task = std::make_shared<ScanTask>();
+            task->id = next_session_id_++;
+            task->target = target;
+            task->kind = kind;
+            task->phase = "CACHE HIT // 0 ms";
+            cached.id = task->id;
+            task->session = std::move(cached);
+            task->running.store(false);
+            task->recorded_in_history.store(true);
+            tasks_.push_back(task);
+            displayed_task_id_ = task->id;
+            viewing_history_override_ = false;
+            if (active_tab_ != NavTab::FullRecon) {
+                if (kind == TargetKind::Phone) active_tab_ = NavTab::PhoneIntel;
+                else if (kind == TargetKind::Username) active_tab_ = NavTab::UserHunter;
+                else if (kind == TargetKind::Email) active_tab_ = NavTab::EmailIntel;
+                else if (kind == TargetKind::DomainOrIp) active_tab_ = NavTab::NetWhois;
+                else if (kind == TargetKind::Telegram) active_tab_ = NavTab::TelegramRecon;
+                else if (kind == TargetKind::FullName) active_tab_ = NavTab::FullNameSearch;
+            }
+            status_toast_ = "Загружено из кэша (TTL 10 мин)";
+            toast_timer_ = 2.0f;
+            PushLog(LogLevel::Sys, "CACHE", "Instant cache hit for [" + target + "]");
+            return;
+        }
     }
 
     auto task = std::make_shared<ScanTask>();
@@ -1556,10 +1753,18 @@ void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
                 snap_geo = task->session;
             }
             PopulateSessionGeoClues(snap_geo, cfg, true, &task->cancel);
-            PopulateSessionNames(snap_geo);
+            PopulateSessionEnrichment(snap_geo, cfg, platforms_snapshot.size());
             std::lock_guard<std::mutex> lock(task->mtx);
             task->session.geo_clues = std::move(snap_geo.geo_clues);
             task->session.candidate_names = std::move(snap_geo.candidate_names);
+            task->session.dataset_hits = std::move(snap_geo.dataset_hits);
+            task->session.extracted_orgs = std::move(snap_geo.extracted_orgs);
+            task->session.source_telemetry = std::move(snap_geo.source_telemetry);
+            task->session.timeline = std::move(snap_geo.timeline);
+            task->session.contradictions = std::move(snap_geo.contradictions);
+            if (cfg.enable_query_cache) {
+                datasets::StoreCachedSession(task->session);
+            }
         }
 
         const auto t1 = std::chrono::steady_clock::now();
@@ -1858,10 +2063,15 @@ void AppGui::StartChainPivot(
                 snap_geo = task->session;
             }
             PopulateSessionGeoClues(snap_geo, cfg, true, &task->cancel);
-            PopulateSessionNames(snap_geo);
+            PopulateSessionEnrichment(snap_geo, cfg, platforms_snapshot.size());
             std::lock_guard<std::mutex> lock(task->mtx);
             task->session.geo_clues = std::move(snap_geo.geo_clues);
             task->session.candidate_names = std::move(snap_geo.candidate_names);
+            task->session.dataset_hits = std::move(snap_geo.dataset_hits);
+            task->session.extracted_orgs = std::move(snap_geo.extracted_orgs);
+            task->session.source_telemetry = std::move(snap_geo.source_telemetry);
+            task->session.timeline = std::move(snap_geo.timeline);
+            task->session.contradictions = std::move(snap_geo.contradictions);
         }
 
         const auto t1 = std::chrono::steady_clock::now();
@@ -2289,6 +2499,80 @@ void AppGui::RemoveCustomNodeFromGraph(const std::string& node_key) {
     if (selected_graph_node_key_ == node_key) selected_graph_node_key_.clear();
 }
 
+void AppGui::SaveEntityNote(const std::string& node_key, const std::string& note) {
+    if (node_key.empty() || viewing_history_override_) return;
+    auto t = FindActiveTask();
+    if (!t || t->running.load()) return;
+    std::lock_guard<std::mutex> lock(t->mtx);
+    bool updated = false;
+    for (auto& kv : t->session.entity_notes) {
+        if (kv.first == node_key) {
+            kv.second = note;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        t->session.entity_notes.emplace_back(node_key, note);
+    }
+    status_toast_ = "Заметка сохранена";
+    toast_timer_ = 2.0f;
+}
+
+void AppGui::ExportGraphToJsonFile(const std::string& utf8_path) {
+    nlohmann::json root;
+    root["nodes"] = nlohmann::json::array();
+    for (size_t i = 0; i < graph_nodes_.size(); ++i) {
+        const auto& n = graph_nodes_[i];
+        root["nodes"].push_back({
+            {"index", i},
+            {"key", n.key},
+            {"label", n.label},
+            {"sublabel", n.sublabel},
+            {"entity_type", n.entity_type},
+            {"source", n.source_label},
+            {"obtained_at", n.obtained_at},
+            {"confidence_pct", n.confidence_pct},
+            {"cluster_id", n.cluster_id},
+            {"importance_score", n.importance_score},
+            {"depth", n.depth},
+            {"url", n.url},
+            {"details", n.details}
+        });
+    }
+    root["edges"] = nlohmann::json::array();
+    for (const auto& e : graph_edges_) {
+        if (e.from >= graph_nodes_.size() || e.to >= graph_nodes_.size()) continue;
+        root["edges"].push_back({
+            {"from_key", graph_nodes_[e.from].key},
+            {"to_key", graph_nodes_[e.to].key},
+            {"relation", e.relation},
+            {"relation_type", e.relation_type},
+            {"source", e.source_label},
+            {"obtained_at", e.obtained_at},
+            {"basis", e.basis},
+            {"confidence_pct", e.confidence_pct}
+        });
+    }
+    root["analytics"] = {
+        {"total_nodes", graph_analytics_.total_nodes},
+        {"total_edges", graph_analytics_.total_edges},
+        {"cluster_count", graph_analytics_.cluster_count},
+        {"multi_hop_insights", graph_analytics_.multi_hop_insights},
+        {"potential_intersections", graph_analytics_.potential_intersections}
+    };
+    std::ofstream ofs(std::filesystem::path(utils::Utf8ToWide(utf8_path)), std::ios::binary);
+    if (ofs) {
+        ofs << root.dump(2);
+        status_toast_ = "Граф экспортирован в JSON";
+        toast_timer_ = 2.5f;
+        PushLog(LogLevel::Sys, "GRAPH", "Exported graph JSON -> " + utf8_path);
+    } else {
+        status_toast_ = "Ошибка записи JSON графа";
+        toast_timer_ = 2.5f;
+    }
+}
+
 void AppGui::RebuildLinkGraph(const ScanSession& s) {
     graph_nodes_.clear();
     graph_edges_.clear();
@@ -2306,13 +2590,58 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         return false;
     };
 
-    auto add_edge_col = [&](size_t from, size_t to, const ImVec4& col, const std::string& rel) {
+    auto infer_entity_type = [](const std::string& key, const GraphNode& n) -> std::string {
+        if (!n.entity_type.empty() && n.entity_type != "Identifier") return n.entity_type;
+        if (key.rfind("fio:", 0) == 0 || key.rfind("name:", 0) == 0 || n.kind_tag == "fio") return "Person";
+        if (key.rfind("org:", 0) == 0 || key.rfind("p_op:", 0) == 0 || key.rfind("reg:", 0) == 0 || key.rfind("asn:", 0) == 0) return "Organization";
+        if (key.rfind("phone:", 0) == 0) return "Phone";
+        if (key.rfind("email:", 0) == 0) return "Email";
+        if (key.rfind("domain:", 0) == 0 || key.rfind("sub:", 0) == 0 || key.rfind("ip:", 0) == 0 || n.kind_tag == "domain") return "Domain";
+        if (key.rfind("tg:", 0) == 0 || key.rfind("user:", 0) == 0 || key.rfind("soc:", 0) == 0 ||
+            key.rfind("grav:", 0) == 0 || key.rfind("gh:", 0) == 0 || key.rfind("fio_gh:", 0) == 0 ||
+            key.rfind("fio_soc:", 0) == 0 || key.rfind("tg_", 0) == 0 || n.kind_tag == "tg") return "PublicAccount";
+        if (key.rfind("city:", 0) == 0 || key.rfind("geo_", 0) == 0 || key.rfind("p_reg:", 0) == 0 || n.kind_tag == "city") return "Location";
+        if (key.rfind("photo:", 0) == 0 || n.kind_tag == "photo") return "Photo";
+        if (key.rfind("breach:", 0) == 0 || key.rfind("p_br:", 0) == 0 || key.rfind("u_br:", 0) == 0 ||
+            key.rfind("e_br:", 0) == 0 || key.rfind("net_stealer", 0) == 0 || key.rfind("e_stealer", 0) == 0 ||
+            key.rfind("u_stealer", 0) == 0 || key.rfind("net_otx", 0) == 0) return "SecurityIncident";
+        if (key.rfind("p_lnk:", 0) == 0 || key.rfind("cs_lnk:", 0) == 0 || key.rfind("wf:", 0) == 0 ||
+            key.rfind("gist:", 0) == 0 || key.rfind("ds:", 0) == 0) return "WebResource";
+        return "Identifier";
+    };
+
+    auto infer_relation_type = [](const std::string& rel) -> std::string {
+        const std::string low = utils::ToLowerAscii(rel);
+        if (low.find("утечк") != std::string::npos || low.find("стиллер") != std::string::npos || low.find("breach") != std::string::npos) return "incident_mention";
+        if (low.find("имя") != std::string::npos || low.find("фио") != std::string::npos || low.find("name") != std::string::npos) return "possible_identity";
+        if (low.find("город") != std::string::npos || low.find("регион") != std::string::npos || low.find("локац") != std::string::npos || low.find("gps") != std::string::npos) return "location_ref";
+        if (low.find("организ") != std::string::npos || low.find("компан") != std::string::npos || low.find("оператор") != std::string::npos) return "org_affiliation";
+        if (low.find("пересыл") != std::string::npos || low.find("упомин") != std::string::npos || low.find("сообщ") != std::string::npos) return "social_link";
+        if (low.find("набор") != std::string::npos || low.find("dataset") != std::string::npos) return "dataset_cooccurrence";
+        return "direct_attribute";
+    };
+
+    auto add_edge_col = [&](size_t from, size_t to, const ImVec4& col, const std::string& rel,
+                            const std::string& src = "", int conf = 82) {
         if (from >= graph_nodes_.size() || to >= graph_nodes_.size() || from == to) return;
         if (has_edge(from, to)) return;
-        graph_edges_.push_back({from, to, ImVec4(col.x, col.y, col.z, 0.55f), rel});
+        GraphEdge ge;
+        ge.from = from;
+        ge.to = to;
+        ge.color = ImVec4(col.x, col.y, col.z, 0.58f);
+        ge.relation = rel;
+        ge.relation_type = infer_relation_type(rel);
+        ge.source_label = src.empty() ? "OSINT Recon" : src;
+        ge.obtained_at = s.timestamp;
+        ge.basis = rel.empty() ? "Прямой атрибут сессии" : rel;
+        ge.confidence_pct = conf;
+        graph_edges_.push_back(std::move(ge));
     };
 
     auto ensure_node = [&](const std::string& key, GraphNode node, size_t parent_idx, const std::string& rel) -> size_t {
+        node.entity_type = infer_entity_type(key, node);
+        if (node.source_label.empty()) node.source_label = node.sublabel.empty() ? "OSINT Recon" : node.sublabel;
+        if (node.obtained_at.empty()) node.obtained_at = s.timestamp;
         if (!key.empty()) {
             auto it = key_to_idx.find(key);
             if (it != key_to_idx.end()) {
@@ -2323,7 +2652,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                     graph_nodes_[it->second].url = node.url;
                 }
                 if (parent_idx < graph_nodes_.size()) {
-                    add_edge_col(parent_idx, it->second, node.color, rel);
+                    add_edge_col(parent_idx, it->second, node.color, rel, node.source_label, node.confidence_pct);
                 }
                 return it->second;
             }
@@ -2333,7 +2662,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         graph_nodes_.push_back(std::move(node));
         if (!key.empty()) key_to_idx[key] = idx;
         if (parent_idx < graph_nodes_.size()) {
-            add_edge_col(parent_idx, idx, graph_nodes_[idx].color, rel);
+            add_edge_col(parent_idx, idx, graph_nodes_[idx].color, rel, graph_nodes_[idx].source_label, graph_nodes_[idx].confidence_pct);
         }
         return idx;
     };
@@ -2394,6 +2723,10 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         root.sublabel = "FIO / FULL NAME";
         root.kind_tag = "fio";
     }
+    root.entity_type = infer_entity_type(root_key, root);
+    root.source_label = "Целевой запрос";
+    root.obtained_at = s.timestamp;
+    root.confidence_pct = 100;
     graph_nodes_.push_back(root);
     key_to_idx[root_key] = 0;
 
@@ -2525,9 +2858,17 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         }
         for (size_t i = 0; i < std::min<size_t>(p.breaches.size(), 8); ++i) {
             const auto& br = p.breaches[i];
-            ensure_node("p_br:" + br.source,
-                        {"", br.source, "PHONE BREACH (" + (br.date.empty() ? "?" : br.date) + ")", "", make_breach_details(br), {}, colors::NeonRed, 15.0f, false, 0, "", ""},
-                        phone_hub, "Утечка");
+            GraphNode bn;
+            bn.label = br.source;
+            bn.sublabel = "INCIDENT (" + (br.date.empty() ? "?" : br.date) + ")";
+            bn.details = make_breach_details(br);
+            bn.color = colors::NeonRed;
+            bn.radius = 15.0f;
+            bn.entity_type = "SecurityIncident";
+            bn.source_label = "Breach Index";
+            bn.obtained_at = br.date;
+            bn.confidence_pct = 80;
+            ensure_node("breach:" + utils::ToLowerAscii(br.source), std::move(bn), phone_hub, "Утечка");
         }
         size_t added_links = 0;
         for (const auto& [lbl, url] : p.osint_links) {
@@ -2631,9 +2972,17 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         }
         for (size_t i = 0; i < std::min<size_t>(s.username_breaches.size(), 8); ++i) {
             const auto& br = s.username_breaches[i];
-            ensure_node("u_br:" + br.source,
-                        {"", br.source, "USER BREACH (" + (br.date.empty() ? "?" : br.date) + ")", "", make_breach_details(br), {}, colors::NeonRed, 14.0f, false, 0, "", ""},
-                        user_hub, "Утечка");
+            GraphNode bn;
+            bn.label = br.source;
+            bn.sublabel = "INCIDENT (" + (br.date.empty() ? "?" : br.date) + ")";
+            bn.details = make_breach_details(br);
+            bn.color = colors::NeonRed;
+            bn.radius = 15.0f;
+            bn.entity_type = "SecurityIncident";
+            bn.source_label = "Breach Index";
+            bn.obtained_at = br.date;
+            bn.confidence_pct = 78;
+            ensure_node("breach:" + utils::ToLowerAscii(br.source), std::move(bn), user_hub, "Утечка");
         }
         if (s.username_stealer_found) {
             ensure_node("u_stealer",
@@ -2691,9 +3040,17 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         }
         for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 12); ++i) {
             const auto& br = e.breaches[i];
-            ensure_node("e_br:" + br.source,
-                        {"", br.source, "BREACH (" + (br.date.empty() ? "?" : br.date) + ")", "", make_breach_details(br), {}, colors::NeonRed, 15.0f, false, 0, "", ""},
-                        email_hub, "Утечка");
+            GraphNode bn;
+            bn.label = br.source;
+            bn.sublabel = "INCIDENT (" + (br.date.empty() ? "?" : br.date) + ")";
+            bn.details = make_breach_details(br);
+            bn.color = colors::NeonRed;
+            bn.radius = 15.0f;
+            bn.entity_type = "SecurityIncident";
+            bn.source_label = "Breach Index";
+            bn.obtained_at = br.date;
+            bn.confidence_pct = 82;
+            ensure_node("breach:" + utils::ToLowerAscii(br.source), std::move(bn), email_hub, "Утечка");
         }
         if (e.stealer_intel_found) {
             ensure_node("e_stealer",
@@ -2977,8 +3334,119 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         }
     }
 
+    for (const auto& org : s.extracted_orgs) {
+        GraphNode on;
+        on.label = org;
+        on.sublabel = "ORGANIZATION";
+        on.details = "Организация, извлеченная из открытых источников / наборов данных";
+        on.color = colors::NeonPurple;
+        on.radius = 17.0f;
+        on.entity_type = "Organization";
+        on.source_label = "Open Org / Dataset";
+        on.confidence_pct = 80;
+        size_t op = (fio_hub != SIZE_MAX) ? fio_hub : ((email_hub != SIZE_MAX) ? email_hub : 0);
+        ensure_node("org:" + utils::ToLowerAscii(org), std::move(on), op, "Организация");
+    }
+
+    for (size_t di = 0; di < std::min<size_t>(s.dataset_hits.size(), 12); ++di) {
+        const auto& r = s.dataset_hits[di];
+        GraphNode dsn;
+        dsn.label = r.dataset_name + " #" + r.record_id;
+        dsn.sublabel = r.security_incident_flag ? "INCIDENT DATASET" : "DATASET RECORD";
+        dsn.details = "Источник: " + r.dataset_name + " | Дата: " + r.observed_date;
+        if (!r.full_name.empty()) dsn.details += "\nФИО: " + r.full_name;
+        if (!r.organization.empty()) dsn.details += "\nОрганизация: " + r.organization;
+        if (!r.city.empty()) dsn.details += "\nГород: " + r.city;
+        dsn.color = r.security_incident_flag ? colors::NeonRed : colors::NeonCyan;
+        dsn.radius = 15.0f;
+        dsn.entity_type = r.security_incident_flag ? "SecurityIncident" : "WebResource";
+        dsn.source_label = "Dataset: " + r.dataset_name;
+        dsn.obtained_at = r.observed_date;
+        dsn.confidence_pct = 86;
+        const size_t ds_idx = ensure_node("ds:" + r.dataset_name + "_" + r.record_id, std::move(dsn), 0, "Набор данных");
+
+        if (!r.full_name.empty()) {
+            GraphNode pn;
+            pn.label = r.full_name;
+            pn.sublabel = "PERSON (DATASET)";
+            pn.color = colors::NeonAmber;
+            pn.radius = 16.0f;
+            pn.kind_tag = "fio";
+            pn.entity_type = "Person";
+            pn.source_label = r.dataset_name;
+            pn.obtained_at = r.observed_date;
+            pn.confidence_pct = 84;
+            const size_t pidx = ensure_node("name:" + utils::ToLowerAscii(r.full_name), std::move(pn), ds_idx, "Упомянут в наборе");
+            if (!r.organization.empty()) {
+                GraphNode on;
+                on.label = r.organization;
+                on.sublabel = "ORGANIZATION";
+                on.color = colors::NeonPurple;
+                on.radius = 16.0f;
+                on.entity_type = "Organization";
+                on.source_label = r.dataset_name;
+                ensure_node("org:" + utils::ToLowerAscii(r.organization), std::move(on), pidx, "Организация");
+            }
+            if (!r.phone.empty()) {
+                GraphNode phn;
+                phn.label = r.phone;
+                phn.sublabel = "PHONE (DATASET)";
+                phn.color = colors::NeonCyan;
+                phn.radius = 14.0f;
+                phn.entity_type = "Phone";
+                phn.source_label = r.dataset_name;
+                ensure_node("phone:" + r.phone, std::move(phn), pidx, "Телефон в наборе");
+            }
+            if (!r.email.empty()) {
+                GraphNode emn;
+                emn.label = r.email;
+                emn.sublabel = "EMAIL (DATASET)";
+                emn.color = colors::NeonAmber;
+                emn.radius = 14.0f;
+                emn.entity_type = "Email";
+                emn.source_label = r.dataset_name;
+                ensure_node("email:" + utils::ToLowerAscii(r.email), std::move(emn), pidx, "Email в наборе");
+            }
+            if (!r.username.empty()) {
+                GraphNode un;
+                un.label = "@" + r.username;
+                un.sublabel = "ACCOUNT (DATASET)";
+                un.color = colors::NeonGreen;
+                un.radius = 14.0f;
+                un.kind_tag = "tg";
+                un.entity_type = "PublicAccount";
+                un.source_label = r.dataset_name;
+                ensure_node("user:" + utils::ToLowerAscii(r.username), std::move(un), pidx, "Аккаунт в наборе");
+            }
+            if (!r.domain.empty()) {
+                GraphNode dn;
+                dn.label = r.domain;
+                dn.sublabel = "DOMAIN (DATASET)";
+                dn.color = colors::NeonCyan;
+                dn.radius = 14.0f;
+                dn.kind_tag = "domain";
+                dn.entity_type = "Domain";
+                dn.source_label = r.dataset_name;
+                ensure_node("domain:" + utils::ToLowerAscii(r.domain), std::move(dn), pidx, "Домен в наборе");
+            }
+            if (!r.city.empty()) {
+                std::string cdisp;
+                const std::string ck = CanonicalCityKey(r.city, cdisp);
+                GraphNode cn;
+                cn.label = cdisp;
+                cn.sublabel = "CITY (DATASET)";
+                cn.color = colors::NeonCyan;
+                cn.radius = 15.0f;
+                cn.kind_tag = "city";
+                cn.entity_type = "Location";
+                cn.source_label = r.dataset_name;
+                ensure_node(ck, std::move(cn), pidx, "Город в наборе");
+            }
+        }
+    }
+
     if (phone_hub != SIZE_MAX && tg_hub != SIZE_MAX) {
-        add_edge_col(phone_hub, tg_hub, colors::NeonCyan, "Телефон <-> TG");
+        add_edge_col(phone_hub, tg_hub, colors::NeonCyan, "Телефон <-> TG", "Корреляция сессии", 78);
     }
 
     for (const auto& cn : s.custom_nodes) {
@@ -3078,6 +3546,37 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                     graph_nodes_[j].pos.y += ny * push;
                 }
             }
+        }
+    }
+
+    std::vector<graph::AnalyticsNodeRef> arefs;
+    arefs.reserve(graph_nodes_.size());
+    for (const auto& n : graph_nodes_) {
+        arefs.push_back({n.key, n.label, n.entity_type, n.source_label, n.depth});
+    }
+    std::vector<graph::AnalyticsEdgeRef> aedges;
+    aedges.reserve(graph_edges_.size());
+    for (const auto& e : graph_edges_) {
+        aedges.push_back({e.from, e.to, e.relation, e.relation_type, e.source_label, e.confidence_pct});
+    }
+    graph_analytics_ = graph::AnalyzeGraphStructure(arefs, aedges);
+    for (size_t i = 0; i < graph_nodes_.size() && i < graph_analytics_.node_clusters.size(); ++i) {
+        graph_nodes_[i].cluster_id = graph_analytics_.node_clusters[i];
+    }
+    for (const auto& tn : graph_analytics_.top_nodes) {
+        if (tn.node_idx < graph_nodes_.size()) {
+            graph_nodes_[tn.node_idx].importance_score = tn.importance_score;
+        }
+    }
+
+    graph_shortest_path_ = {};
+    graph_comparison_ = {};
+    if (!graph_path_start_key_.empty() && !graph_path_end_key_.empty()) {
+        auto ita = key_to_idx.find(graph_path_start_key_);
+        auto itb = key_to_idx.find(graph_path_end_key_);
+        if (ita != key_to_idx.end() && itb != key_to_idx.end()) {
+            graph_shortest_path_ = graph::FindShortestPath(graph_nodes_.size(), aedges, ita->second, itb->second);
+            graph_comparison_ = graph::CompareGraphEntities(arefs, aedges, ita->second, itb->second);
         }
     }
 }
@@ -3224,8 +3723,8 @@ void AppGui::RenderTopHud(float time_sec) {
     } else if (!status_toast_.empty()) {
         ImGui::TextColored(colors::NeonGreen, "[OK] %s", status_toast_.c_str());
     } else {
-        ImGui::TextColored(colors::TextMuted, "Active tasks: %zu | Concurrent Recon | %zu Sources | Photo & Crop Search",
-                           running_cnt, platforms_.size());
+        ImGui::TextColored(colors::TextMuted, "Active: %zu | Sources: %zu | Datasets: %zu | Cache: %zu",
+                           running_cnt, platforms_.size(), datasets::ListImportedDatasets().size(), datasets::GetCachedSessionCount());
     }
     ImGui::EndGroup();
 
@@ -3266,6 +3765,7 @@ void AppGui::RenderTaskStrip() {
             else if (t->kind == TargetKind::Image) active_tab_ = NavTab::PhotoIntel;
             else if (t->kind == TargetKind::Telegram) active_tab_ = NavTab::TelegramRecon;
             else if (t->kind == TargetKind::GeoInt) active_tab_ = NavTab::GeoInt;
+            else if (t->kind == TargetKind::FullName) active_tab_ = NavTab::FullNameSearch;
         }
         ImGui::PopStyleColor(2);
         if (is_run) {
@@ -3285,12 +3785,12 @@ void AppGui::RenderSidebar() {
     ImGui::BeginChild("##SIDEBAR", ImVec2(224.0f * ui_scale_, 0), ImGuiChildFlags_Borders);
 
     if (mono_font_) ImGui::PushFont(mono_font_);
-    ImGui::TextColored(colors::NeonCyan, "// MODULES");
+    ImGui::TextColored(colors::NeonCyan, "// RECON");
     if (mono_font_) ImGui::PopFont();
     ImGui::Separator();
 
     struct NavItem { NavTab tab; const char* code; const char* label; };
-    constexpr NavItem items[] = {
+    constexpr NavItem recon_items[] = {
         {NavTab::FullRecon,     "01", "FULL RECON"},
         {NavTab::PhoneIntel,    "02", "PHONE INTEL"},
         {NavTab::UserHunter,    "03", "USER HUNTER"},
@@ -3298,13 +3798,16 @@ void AppGui::RenderSidebar() {
         {NavTab::NetWhois,      "05", "NET / WHOIS"},
         {NavTab::PhotoIntel,    "06", "PHOTO / CROP"},
         {NavTab::TelegramRecon, "07", "TG RECON"},
-        {NavTab::GeoInt,         "08", "GEOINT / SUN"},
+        {NavTab::GeoInt,        "08", "GEOINT / SUN"},
+    };
+    constexpr NavItem analytics_items[] = {
         {NavTab::LinkGraph,      "09", "LINK GRAPH"},
         {NavTab::FullNameSearch, "10", "FIO / NAME"},
-        {NavTab::HistoryConfig,  "11", "HISTORY & CFG"},
+        {NavTab::BreachDatasets, "11", "BREACH & DATA"},
+        {NavTab::HistoryConfig,  "12", "HISTORY & CFG"},
     };
 
-    for (const auto& item : items) {
+    auto draw_nav_btn = [&](const NavItem& item) {
         const bool selected = (active_tab_ == item.tab);
         if (selected) {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 1.0f, 0.61f, 0.18f));
@@ -3316,11 +3819,19 @@ void AppGui::RenderSidebar() {
             ImGui::PushStyleColor(ImGuiCol_Text, colors::TextPrimary);
         }
         std::string btn_label = std::string("[") + item.code + "] " + item.label;
-        if (ImGui::Button(btn_label.c_str(), ImVec2(-1.0f, 34.0f * ui_scale_))) {
+        if (ImGui::Button(btn_label.c_str(), ImVec2(-1.0f, 26.0f * ui_scale_))) {
             active_tab_ = item.tab;
         }
         ImGui::PopStyleColor(3);
-    }
+    };
+
+    for (const auto& item : recon_items) draw_nav_btn(item);
+    ImGui::Spacing();
+    if (mono_font_) ImGui::PushFont(mono_font_);
+    ImGui::TextColored(colors::NeonCyan, "// ANALYTICS");
+    if (mono_font_) ImGui::PopFont();
+    ImGui::Separator();
+    for (const auto& item : analytics_items) draw_nav_btn(item);
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -3366,6 +3877,7 @@ void AppGui::RenderActiveWorkspace(float time_sec) {
         case NavTab::GeoInt: RenderTabGeoInt(snap, cur_running); break;
         case NavTab::LinkGraph: RenderTabLinkGraph(snap, time_sec); break;
         case NavTab::FullNameSearch: RenderTabFullName(snap, cur_running); break;
+        case NavTab::BreachDatasets: RenderTabBreachDatasets(snap); break;
         case NavTab::HistoryConfig: RenderTabHistoryConfig(); break;
     }
     ImGui::EndChild();
@@ -3460,6 +3972,9 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
     }
     if (!s.candidate_names.empty()) {
         RenderCandidateNamesCard(s);
+    }
+    if (!s.dataset_hits.empty()) {
+        RenderDatasetHitsCard(s);
     }
     if (s.has_fullname) {
         RenderTabFullName(s, scanning);
@@ -3614,31 +4129,114 @@ void AppGui::RenderCandidateNamesCard(const ScanSession& s) {
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
     ImGui::BeginChild("##CAND_NAMES_CARD", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
-    ImGui::TextColored(colors::NeonGreen, "ВОЗМОЖНЫЕ ИМЕНА / ФИО (ВАЛИДИРОВАННЫЕ, %zu):", s.candidate_names.size());
+    ImGui::TextColored(colors::NeonGreen, "ВОЗМОЖНЫЕ ИМЕНА / ФИО ПО ИДЕНТИФИКАТОРУ (ВАЛИДИРОВАННЫЕ, %zu):", s.candidate_names.size());
+    if (s.candidate_names.size() > 1) {
+        ImGui::SameLine();
+        ImGui::TextColored(colors::NeonAmber, "(Кандидаты не объединяются автоматически по 1 признаку)");
+    }
     ImGui::Separator();
 
-    for (size_t i = 0; i < s.candidate_names.size(); ++i) {
-        const auto& nc = s.candidate_names[i];
-        ImGui::PushID(static_cast<int>(15000 + i));
-        ImGui::TextColored(nc.confidence_pct >= 80 ? colors::NeonGreen : colors::NeonAmber,
-                           "[%d%%] %s", nc.confidence_pct, nc.full_name.c_str());
-        ImGui::SameLine();
-        ImGui::TextColored(colors::TextMuted, "(%s)", nc.source_label.c_str());
-        ImGui::SameLine();
-        if (ImGui::SmallButton("FIO Скан ->")) {
-            std::snprintf(input_buf_, sizeof(input_buf_), "%s", nc.full_name.c_str());
-            active_tab_ = NavTab::FullNameSearch;
-            StartScan(TargetKind::FullName, nc.full_name);
+    const float tbl_h = std::min(200.0f, 36.0f + static_cast<float>(s.candidate_names.size()) * 28.0f) * ui_scale_;
+    if (ImGui::BeginTable("##CAND_NAMES_TBL", 6,
+            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+            ImVec2(0.0f, tbl_h))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Увер.", ImGuiTableColumnFlags_WidthFixed, 52.0f * ui_scale_);
+        ImGui::TableSetupColumn("ФИО / Имя", ImGuiTableColumnFlags_WidthFixed, 175.0f * ui_scale_);
+        ImGui::TableSetupColumn("Источник", ImGuiTableColumnFlags_WidthFixed, 150.0f * ui_scale_);
+        ImGui::TableSetupColumn("Дата", ImGuiTableColumnFlags_WidthFixed, 110.0f * ui_scale_);
+        ImGui::TableSetupColumn("Основание", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Действия", ImGuiTableColumnFlags_WidthFixed, 215.0f * ui_scale_);
+        ImGui::TableHeadersRow();
+
+        for (size_t i = 0; i < s.candidate_names.size(); ++i) {
+            const auto& nc = s.candidate_names[i];
+            ImGui::TableNextRow();
+            ImGui::PushID(static_cast<int>(15000 + i));
+
+            ImGui::TableNextColumn();
+            ImGui::TextColored(nc.confidence_pct >= 80 ? colors::NeonGreen : colors::NeonAmber, "%d%%", nc.confidence_pct);
+
+            ImGui::TableNextColumn();
+            ImGui::TextColored(colors::TextPrimary, "%s", nc.full_name.c_str());
+
+            ImGui::TableNextColumn();
+            ImGui::TextColored(colors::NeonCyan, "%s", nc.source_label.c_str());
+
+            ImGui::TableNextColumn();
+            ImGui::TextColored(colors::TextMuted, "%s", nc.obtained_at.empty() ? "—" : nc.obtained_at.c_str());
+
+            ImGui::TableNextColumn();
+            ImGui::TextWrapped("%s", nc.match_basis.empty() ? "Профиль источника" : nc.match_basis.c_str());
+
+            ImGui::TableNextColumn();
+            if (ImGui::SmallButton("Карточка")) {
+                selected_graph_node_key_ = nc.entity_card_key.empty() ? ("name:" + utils::ToLowerAscii(nc.full_name)) : nc.entity_card_key;
+                active_tab_ = NavTab::LinkGraph;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("FIO")) {
+                std::snprintf(input_buf_, sizeof(input_buf_), "%s", nc.full_name.c_str());
+                active_tab_ = NavTab::FullNameSearch;
+                StartScan(TargetKind::FullName, nc.full_name);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+Граф")) {
+                StartChainPivot(TargetKind::FullName, nc.full_name, nc.parent_key, "ФИО / Имя");
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Copy")) {
+                CopyToClipboard(nc.full_name, status_toast_, toast_timer_);
+            }
+            ImGui::PopID();
         }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("+ В граф")) {
-            StartChainPivot(TargetKind::FullName, nc.full_name, nc.parent_key, "ФИО / Имя");
+        ImGui::EndTable();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
+void AppGui::RenderDatasetHitsCard(const ScanSession& s) {
+    if (s.dataset_hits.empty()) return;
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+    ImGui::BeginChild("##DS_HITS_CARD", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::TextColored(colors::NeonCyan, "СОВПАДЕНИЯ В ПОДКЛЮЧЕННЫХ НАБОРАХ ДАННЫХ (%zu):", s.dataset_hits.size());
+    ImGui::Separator();
+
+    const float tbl_h = std::min(190.0f, 36.0f + static_cast<float>(s.dataset_hits.size()) * 26.0f) * ui_scale_;
+    if (ImGui::BeginTable("##DS_HITS_TBL", 7,
+            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+            ImVec2(0.0f, tbl_h))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Набор данных", ImGuiTableColumnFlags_WidthFixed, 140.0f * ui_scale_);
+        ImGui::TableSetupColumn("ФИО", ImGuiTableColumnFlags_WidthFixed, 155.0f * ui_scale_);
+        ImGui::TableSetupColumn("Телефон", ImGuiTableColumnFlags_WidthFixed, 115.0f * ui_scale_);
+        ImGui::TableSetupColumn("Email", ImGuiTableColumnFlags_WidthFixed, 155.0f * ui_scale_);
+        ImGui::TableSetupColumn("Аккаунт", ImGuiTableColumnFlags_WidthFixed, 100.0f * ui_scale_);
+        ImGui::TableSetupColumn("Организация", ImGuiTableColumnFlags_WidthFixed, 130.0f * ui_scale_);
+        ImGui::TableSetupColumn("Город / Дата", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+
+        for (size_t i = 0; i < s.dataset_hits.size(); ++i) {
+            const auto& r = s.dataset_hits[i];
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextColored(r.security_incident_flag ? colors::NeonRed : colors::NeonCyan, "%s", r.dataset_name.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.full_name.empty() ? "—" : r.full_name.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.phone.empty() ? "—" : r.phone.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.email.empty() ? "—" : r.email.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.username.empty() ? "—" : r.username.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.organization.empty() ? "—" : r.organization.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextColored(colors::TextMuted, "%s %s", r.city.c_str(), r.observed_date.c_str());
         }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Copy")) {
-            CopyToClipboard(nc.full_name, status_toast_, toast_timer_);
-        }
-        ImGui::PopID();
+        ImGui::EndTable();
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -3738,6 +4336,9 @@ void AppGui::RenderTabPhone(const ScanSession& s) {
         }
         if (!s.candidate_names.empty()) {
             RenderCandidateNamesCard(s);
+        }
+        if (!s.dataset_hits.empty()) {
+            RenderDatasetHitsCard(s);
         }
     } else {
         ImGui::TextColored(colors::TextMuted, "Введите номер телефона выше и нажмите Analyze Phone.");
@@ -3953,6 +4554,12 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
                 ImGui::TextWrapped("  %s", br.details.c_str());
             }
         }
+    }
+    if (!s.candidate_names.empty()) {
+        RenderCandidateNamesCard(s);
+    }
+    if (!s.dataset_hits.empty()) {
+        RenderDatasetHitsCard(s);
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -4269,6 +4876,11 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
     RenderPivotLinks(e.osint_links);
     ImGui::EndChild();
     ImGui::PopStyleColor();
+
+    if (active_tab_ == NavTab::EmailIntel) {
+        if (!s.candidate_names.empty()) RenderCandidateNamesCard(s);
+        if (!s.dataset_hits.empty()) RenderDatasetHitsCard(s);
+    }
 }
 
 void AppGui::RenderTabNetWhois(const ScanSession& s) {
@@ -5077,6 +5689,11 @@ void AppGui::RenderTabTelegram(const ScanSession& s, bool scanning) {
     RenderPivotLinks(tg.osint_links);
     ImGui::EndChild();
     ImGui::PopStyleColor();
+
+    if (active_tab_ == NavTab::TelegramRecon) {
+        if (!s.candidate_names.empty()) RenderCandidateNamesCard(s);
+        if (!s.dataset_hits.empty()) RenderDatasetHitsCard(s);
+    }
 }
 
 void AppGui::RenderGeoMiniMap(const GeoIntIntel& gi, float width, float height) {
@@ -5735,11 +6352,111 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
         RebuildLinkGraph(s);
     }
     ImGui::SameLine();
-    ImGui::TextColored(colors::TextMuted, "[%.0f%%] Клик — инспектор, 2xКлик — URL", graph_zoom_ * 100.0f);
+    if (ImGui::SmallButton("Экспорт JSON")) {
+        pending_dialog_ = PendingDialog::ExportGraphJson;
+    }
+    ImGui::SameLine();
+    ImGui::TextColored(colors::TextMuted, "[%.0f%%] Узлов:%zu Связей:%zu Кластеров:%d",
+                       graph_zoom_ * 100.0f, graph_nodes_.size(), graph_edges_.size(), graph_analytics_.cluster_count);
+
+    const char* entity_filters[] = {
+        "Все типы", "Person", "Organization", "PublicAccount", "Phone", "Email",
+        "Domain", "WebResource", "Location", "Photo", "SecurityIncident", "Identifier"
+    };
+    const char* rel_filters[] = {
+        "Все связи", "direct_attribute", "possible_identity", "incident_mention",
+        "org_affiliation", "location_ref", "social_link", "dataset_cooccurrence"
+    };
+    ImGui::SetNextItemWidth(120.0f * ui_scale_);
+    ImGui::Combo("##GF_ENT", &graph_filter_entity_idx_, entity_filters, 12);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(135.0f * ui_scale_);
+    ImGui::Combo("##GF_REL", &graph_filter_rel_idx_, rel_filters, 8);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(120.0f * ui_scale_);
+    ImGui::InputTextWithHint("##GF_SRC", "Источник...", graph_filter_source_buf_, sizeof(graph_filter_source_buf_));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(135.0f * ui_scale_);
+    bool search_jump = ImGui::InputTextWithHint("##GF_SEARCH", "Поиск узла...", graph_search_buf_, sizeof(graph_search_buf_), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(78.0f * ui_scale_);
+    ImGui::SliderInt("Глуб.", &graph_max_depth_, 1, 5);
+    ImGui::SameLine();
+    ImGui::Checkbox("Скрыть листья", &graph_hide_secondary_);
+    ImGui::SameLine();
+    ImGui::Checkbox("Стрелки", &graph_show_arrows_);
+
+    const std::string search_q = utils::ToLowerAscii(utils::Trim(graph_search_buf_));
+    const std::string src_q = utils::ToLowerAscii(utils::Trim(graph_filter_source_buf_));
+    if (search_jump && !search_q.empty()) {
+        for (const auto& n : graph_nodes_) {
+            if (utils::ContainsInsensitive(n.label, search_q) || utils::ContainsInsensitive(n.sublabel, search_q)) {
+                selected_graph_node_key_ = n.key;
+                graph_pan_ = ImVec2(-n.pos.x * graph_zoom_, -n.pos.y * graph_zoom_);
+                break;
+            }
+        }
+    }
+
+    std::vector<int> node_deg(graph_nodes_.size(), 0);
+    for (const auto& e : graph_edges_) {
+        if (e.from < node_deg.size() && e.to < node_deg.size()) {
+            ++node_deg[e.from];
+            ++node_deg[e.to];
+        }
+    }
+
+    std::vector<uint8_t> collapsed_hidden(graph_nodes_.size(), 0);
+    if (!graph_collapsed_keys_.empty()) {
+        std::vector<size_t> q;
+        for (size_t i = 0; i < graph_nodes_.size(); ++i) {
+            if (graph_collapsed_keys_.count(graph_nodes_[i].key)) {
+                for (const auto& e : graph_edges_) {
+                    if (e.from == i && e.to < graph_nodes_.size() && graph_nodes_[e.to].depth > graph_nodes_[i].depth) {
+                        if (!collapsed_hidden[e.to]) {
+                            collapsed_hidden[e.to] = 1;
+                            q.push_back(e.to);
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t qi = 0; qi < q.size(); ++qi) {
+            size_t u = q[qi];
+            for (const auto& e : graph_edges_) {
+                if (e.from == u && e.to < graph_nodes_.size() && graph_nodes_[e.to].depth > graph_nodes_[u].depth) {
+                    if (!collapsed_hidden[e.to]) {
+                        collapsed_hidden[e.to] = 1;
+                        q.push_back(e.to);
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<uint8_t> node_visible(graph_nodes_.size(), 1);
+    for (size_t i = 0; i < graph_nodes_.size(); ++i) {
+        const auto& n = graph_nodes_[i];
+        if (i == 0) continue;
+        if (collapsed_hidden[i]) { node_visible[i] = 0; continue; }
+        if (n.depth > graph_max_depth_) { node_visible[i] = 0; continue; }
+        if (graph_hide_secondary_ && node_deg[i] <= 1 && n.depth >= 2) { node_visible[i] = 0; continue; }
+        if (graph_filter_entity_idx_ > 0 && n.entity_type != entity_filters[graph_filter_entity_idx_]) {
+            node_visible[i] = 0;
+            continue;
+        }
+        if (!src_q.empty() && !utils::ContainsInsensitive(n.source_label, src_q) && !utils::ContainsInsensitive(n.sublabel, src_q)) {
+            node_visible[i] = 0;
+            continue;
+        }
+    }
+
+    std::unordered_set<size_t> path_nodes(graph_shortest_path_.node_indices.begin(), graph_shortest_path_.node_indices.end());
+    std::unordered_set<size_t> path_edges(graph_shortest_path_.edge_indices.begin(), graph_shortest_path_.edge_indices.end());
 
     const ImVec2 avail_sz = ImGui::GetContentRegionAvail();
     if (avail_sz.x < 100.0f || avail_sz.y < 80.0f) return;
-    const float canvas_w = std::max(120.0f, avail_sz.x * 0.72f);
+    const float canvas_w = std::max(120.0f, avail_sz.x * 0.68f);
 
     const ImVec2 canvas_p0 = ImGui::GetCursorScreenPos();
     const ImVec2 canvas_sz(canvas_w, avail_sz.y);
@@ -5769,12 +6486,21 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
         canvas_p0.y + canvas_sz.y * 0.5f + graph_pan_.y);
 
     size_t hovered_idx = SIZE_MAX;
+    size_t sel_idx = SIZE_MAX;
+    for (size_t i = 0; i < graph_nodes_.size(); ++i) {
+        if (!selected_graph_node_key_.empty() && graph_nodes_[i].key == selected_graph_node_key_) {
+            sel_idx = i;
+            break;
+        }
+    }
+
     if (graph_nodes_.empty()) {
         dl->AddText(ImVec2(origin.x - 160.0f, origin.y - 10.0f), IM_COL32(120, 150, 180, 220),
                     "Запустите поиск или добавьте фото / город / заметку сверху");
     } else {
         const ImVec2 mouse = ImGui::GetIO().MousePos;
         for (size_t i = 0; i < graph_nodes_.size(); ++i) {
+            if (!node_visible[i]) continue;
             const auto& n = graph_nodes_[i];
             const ImVec2 p(origin.x + n.pos.x * graph_zoom_, origin.y + n.pos.y * graph_zoom_);
             const float r = n.radius * graph_zoom_;
@@ -5785,36 +6511,85 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
             }
         }
 
-        for (const auto& edge : graph_edges_) {
+        const bool clicked_no_drag = hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                                     ImGui::GetIO().MouseDragMaxDistanceSqr[0] < 25.0f;
+        int clicked_edge = -1;
+
+        for (size_t ei = 0; ei < graph_edges_.size(); ++ei) {
+            const auto& edge = graph_edges_[ei];
+            if (edge.from >= graph_nodes_.size() || edge.to >= graph_nodes_.size()) continue;
+            if (!node_visible[edge.from] || !node_visible[edge.to]) continue;
+            if (graph_filter_rel_idx_ > 0 && edge.relation_type != rel_filters[graph_filter_rel_idx_]) continue;
+
             const auto& a = graph_nodes_[edge.from];
             const auto& b = graph_nodes_[edge.to];
             const ImVec2 pa(origin.x + a.pos.x * graph_zoom_, origin.y + a.pos.y * graph_zoom_);
             const ImVec2 pb(origin.x + b.pos.x * graph_zoom_, origin.y + b.pos.y * graph_zoom_);
-            const bool highlight = (hovered_idx != SIZE_MAX) && (edge.from == hovered_idx || edge.to == hovered_idx);
-            const ImU32 col = highlight
-                ? IM_COL32(0, 240, 255, 225)
-                : ImGui::ColorConvertFloat4ToU32(edge.color);
-            dl->AddLine(pa, pb, col, highlight ? 2.2f : 1.4f);
+
+            const bool on_path = path_edges.count(ei) > 0;
+            const bool is_sel_edge = (static_cast<int>(ei) == graph_selected_edge_idx_);
+            const bool highlight = on_path || is_sel_edge ||
+                                   (hovered_idx != SIZE_MAX && (edge.from == hovered_idx || edge.to == hovered_idx)) ||
+                                   (sel_idx != SIZE_MAX && (edge.from == sel_idx || edge.to == sel_idx));
+            const ImU32 col = on_path
+                ? IM_COL32(255, 220, 40, 255)
+                : (highlight ? IM_COL32(0, 240, 255, 225) : ImGui::ColorConvertFloat4ToU32(edge.color));
+            dl->AddLine(pa, pb, col, on_path ? 3.2f : (highlight ? 2.2f : 1.3f));
+
+            if (graph_show_arrows_) {
+                const float dx = pb.x - pa.x;
+                const float dy = pb.y - pa.y;
+                const float len = std::sqrt(dx * dx + dy * dy);
+                if (len > 24.0f) {
+                    const float ux = dx / len;
+                    const float uy = dy / len;
+                    const float tip_off = (b.radius * graph_zoom_) + 4.0f;
+                    const ImVec2 tip(pb.x - ux * tip_off, pb.y - uy * tip_off);
+                    const float ah = 7.0f;
+                    const ImVec2 p1(tip.x - ux * ah - uy * 3.5f, tip.y - uy * ah + ux * 3.5f);
+                    const ImVec2 p2(tip.x - ux * ah + uy * 3.5f, tip.y - uy * ah - ux * 3.5f);
+                    dl->AddTriangleFilled(tip, p1, p2, col);
+                }
+            }
+
+            if (clicked_no_drag && hovered_idx == SIZE_MAX) {
+                const float vx = pb.x - pa.x;
+                const float vy = pb.y - pa.y;
+                const float l2 = vx * vx + vy * vy;
+                if (l2 > 1.0f) {
+                    float t = std::clamp(((mouse.x - pa.x) * vx + (mouse.y - pa.y) * vy) / l2, 0.0f, 1.0f);
+                    float px = pa.x + t * vx;
+                    float py = pa.y + t * vy;
+                    float d2 = (mouse.x - px) * (mouse.x - px) + (mouse.y - py) * (mouse.y - py);
+                    if (d2 <= 49.0f) clicked_edge = static_cast<int>(ei);
+                }
+            }
+
             if (highlight && !edge.relation.empty()) {
                 const ImVec2 mid(0.5f * (pa.x + pb.x), 0.5f * (pa.y + pb.y));
                 const ImVec2 tsz = ImGui::CalcTextSize(edge.relation.c_str());
                 dl->AddRectFilled(ImVec2(mid.x - 4.0f, mid.y - 9.0f),
                                   ImVec2(mid.x + tsz.x + 6.0f, mid.y + 8.0f),
                                   IM_COL32(8, 14, 24, 220), 3.0f);
-                dl->AddText(ImVec2(mid.x, mid.y - 7.0f), IM_COL32(0, 240, 255, 255), edge.relation.c_str());
+                dl->AddText(ImVec2(mid.x, mid.y - 7.0f), on_path ? IM_COL32(255, 220, 40, 255) : IM_COL32(0, 240, 255, 255), edge.relation.c_str());
             }
         }
-
-        const bool clicked_no_drag = hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
-                                     ImGui::GetIO().MouseDragMaxDistanceSqr[0] < 25.0f;
+        if (clicked_edge >= 0) {
+            graph_selected_edge_idx_ = clicked_edge;
+        }
 
         for (size_t i = 0; i < graph_nodes_.size(); ++i) {
+            if (!node_visible[i]) continue;
             const auto& n = graph_nodes_[i];
             const ImVec2 p(origin.x + n.pos.x * graph_zoom_, origin.y + n.pos.y * graph_zoom_);
             const float r = n.radius * graph_zoom_;
             const ImU32 col = ImGui::ColorConvertFloat4ToU32(n.color);
             const ImU32 glow = ImGui::ColorConvertFloat4ToU32(ImVec4(n.color.x, n.color.y, n.color.z, 0.22f));
             const bool is_sel = (!selected_graph_node_key_.empty() && selected_graph_node_key_ == n.key);
+            const bool is_on_path = path_nodes.count(i) > 0;
+            const bool is_search_hit = !search_q.empty() &&
+                (utils::ContainsInsensitive(n.label, search_q) || utils::ContainsInsensitive(n.sublabel, search_q));
+            const bool is_collapsed = graph_collapsed_keys_.count(n.key) > 0;
 
             const GraphThumb* thumb = (!n.image_path.empty()) ? GetOrCreateGraphThumb(n.image_path) : nullptr;
             if (thumb && thumb->srv) {
@@ -5823,16 +6598,21 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
                 const ImVec2 tp1(p.x + half, p.y + half);
                 dl->AddRectFilled(ImVec2(tp0.x - 3.0f, tp0.y - 3.0f), ImVec2(tp1.x + 3.0f, tp1.y + 3.0f), glow, 5.0f);
                 dl->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(thumb->srv)), tp0, tp1);
-                dl->AddRect(tp0, tp1, is_sel ? IM_COL32(0, 255, 156, 255) : col, 4.0f, 0, (i == hovered_idx || is_sel) ? 2.6f : 1.8f);
+                dl->AddRect(tp0, tp1, is_on_path ? IM_COL32(255, 220, 40, 255) : (is_sel ? IM_COL32(0, 255, 156, 255) : col),
+                            4.0f, 0, (i == hovered_idx || is_sel || is_on_path) ? 2.8f : 1.8f);
             } else {
                 const float pulse = n.is_root ? (3.0f + std::sin(time_sec * 3.5f) * 2.5f) : (is_sel ? 3.0f : 2.0f);
                 dl->AddCircleFilled(p, r + pulse + 4.0f, glow, 28);
                 dl->AddCircleFilled(p, r, IM_COL32(10, 18, 30, 245), 28);
-                dl->AddCircle(p, r, is_sel ? IM_COL32(255, 255, 255, 245) : col, 28,
-                              (i == hovered_idx || n.is_root || is_sel) ? 2.5f : 1.6f);
+                ImU32 ring = is_on_path ? IM_COL32(255, 220, 40, 255) : (is_sel ? IM_COL32(255, 255, 255, 245) : col);
+                dl->AddCircle(p, r, ring, 28, (i == hovered_idx || n.is_root || is_sel || is_on_path) ? 2.6f : 1.6f);
+                if (is_search_hit) {
+                    dl->AddCircle(p, r + 6.0f, IM_COL32(0, 229, 255, 255), 28, 2.0f);
+                }
             }
 
-            dl->AddText(ImVec2(p.x + r + 8.0f, p.y - 8.0f), IM_COL32(230, 242, 252, 240), n.label.c_str());
+            std::string lbl_txt = n.label + (is_collapsed ? " [+]" : "");
+            dl->AddText(ImVec2(p.x + r + 8.0f, p.y - 8.0f), IM_COL32(230, 242, 252, 240), lbl_txt.c_str());
             if (!n.sublabel.empty()) {
                 dl->AddText(ImVec2(p.x + r + 8.0f, p.y + 7.0f), IM_COL32(130, 165, 195, 200), n.sublabel.c_str());
             }
@@ -5840,6 +6620,7 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
             if (i == hovered_idx) {
                 if (clicked_no_drag) {
                     selected_graph_node_key_ = n.key;
+                    graph_selected_edge_idx_ = -1;
                 }
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !n.url.empty()) {
                     utils::OpenUrlInBrowser(n.url);
@@ -5854,8 +6635,9 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
         const GraphNode& hn = graph_nodes_[hovered_idx];
         ImGui::BeginTooltip();
         ImGui::PushTextWrapPos(340.0f * ui_scale_);
-        ImGui::TextColored(hn.color, "%s", hn.label.c_str());
-        if (!hn.sublabel.empty()) ImGui::Text("%s", hn.sublabel.c_str());
+        ImGui::TextColored(hn.color, "%s [%s]", hn.label.c_str(), hn.entity_type.c_str());
+        if (!hn.sublabel.empty()) ImGui::Text("%s | Уверенность: %d%%", hn.sublabel.c_str(), hn.confidence_pct);
+        if (!hn.source_label.empty()) ImGui::TextColored(colors::TextMuted, "Источник: %s", hn.source_label.c_str());
         if (!hn.details.empty()) {
             ImGui::Separator();
             ImGui::TextWrapped("%s", hn.details.c_str());
@@ -5868,98 +6650,306 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
     ImGui::BeginChild("##GRAPH_INSPECTOR", ImVec2(0, avail_sz.y), ImGuiChildFlags_Borders);
-    ImGui::TextColored(colors::NeonCyan, "NODE INSPECTOR");
-    ImGui::Separator();
 
-    const GraphNode* sel_node = nullptr;
-    if (!selected_graph_node_key_.empty()) {
-        for (const auto& gn : graph_nodes_) {
-            if (gn.key == selected_graph_node_key_) {
-                sel_node = &gn;
-                break;
-            }
-        }
-    }
-    if (!sel_node && !graph_nodes_.empty()) sel_node = &graph_nodes_[0];
-
-    if (!sel_node) {
-        ImGui::TextColored(colors::TextMuted, "Кликните по любому узлу графа, чтобы просмотреть детали, фото или продолжить цепочку от него.");
-    } else {
-        if (mono_big_font_) ImGui::PushFont(mono_big_font_);
-        ImGui::TextColored(sel_node->color, "%s", sel_node->label.c_str());
-        if (mono_big_font_) ImGui::PopFont();
-        if (!sel_node->sublabel.empty()) {
-            DrawStatusPill(sel_node->sublabel.c_str(), sel_node->color);
-        }
-
-        if (!sel_node->image_path.empty()) {
-            if (const GraphThumb* thumb = GetOrCreateGraphThumb(sel_node->image_path)) {
-                ImGui::Spacing();
-                const float max_p = std::min(ImGui::GetContentRegionAvail().x - 10.0f, 190.0f * ui_scale_);
-                const float asp = static_cast<float>(thumb->width) / static_cast<float>(std::max(1, thumb->height));
-                float pw = max_p;
-                float ph = pw / std::max(0.2f, asp);
-                if (ph > 160.0f * ui_scale_) {
-                    ph = 160.0f * ui_scale_;
-                    pw = ph * asp;
+    if (ImGui::BeginTabBar("##GRAPH_RIGHT_TABS")) {
+        if (ImGui::BeginTabItem("Карточка")) {
+            if (graph_selected_edge_idx_ >= 0 && static_cast<size_t>(graph_selected_edge_idx_) < graph_edges_.size()) {
+                const auto& se = graph_edges_[static_cast<size_t>(graph_selected_edge_idx_)];
+                ImGui::TextColored(colors::NeonAmber, "ИНСПЕКТОР СВЯЗИ");
+                ImGui::Separator();
+                if (se.from < graph_nodes_.size() && se.to < graph_nodes_.size()) {
+                    ImGui::TextWrapped("%s  -->  %s", graph_nodes_[se.from].label.c_str(), graph_nodes_[se.to].label.c_str());
                 }
-                ImGui::Image(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(thumb->srv)), ImVec2(pw, ph));
+                ImGui::Text("Тип связи: %s", se.relation_type.c_str());
+                ImGui::TextWrapped("Описание: %s", se.relation.empty() ? "Прямая связь" : se.relation.c_str());
+                ImGui::TextColored(colors::NeonCyan, "Источник: %s", se.source_label.c_str());
+                ImGui::TextColored(colors::TextMuted, "Дата: %s | Достоверность: %d%%", se.obtained_at.c_str(), se.confidence_pct);
+                if (se.relation_type == "dataset_cooccurrence") {
+                    ImGui::TextColored(colors::NeonAmber, "Статистическое совпадение в наборе данных не доказывает личных или родственных связей.");
+                }
+                if (ImGui::SmallButton("Закрыть связь")) graph_selected_edge_idx_ = -1;
+                ImGui::Separator();
             }
+
+            const GraphNode* sel_node = nullptr;
+            size_t sel_node_i = SIZE_MAX;
+            if (!selected_graph_node_key_.empty()) {
+                for (size_t i = 0; i < graph_nodes_.size(); ++i) {
+                    if (graph_nodes_[i].key == selected_graph_node_key_) {
+                        sel_node = &graph_nodes_[i];
+                        sel_node_i = i;
+                        break;
+                    }
+                }
+            }
+            if (!sel_node && !graph_nodes_.empty()) {
+                sel_node = &graph_nodes_[0];
+                sel_node_i = 0;
+            }
+
+            if (!sel_node) {
+                ImGui::TextColored(colors::TextMuted, "Кликните по узлу графа, чтобы открыть карточку сущности.");
+            } else {
+                if (mono_big_font_) ImGui::PushFont(mono_big_font_);
+                ImGui::TextColored(sel_node->color, "%s", sel_node->label.c_str());
+                if (mono_big_font_) ImGui::PopFont();
+                DrawStatusPill(sel_node->entity_type.c_str(), sel_node->color);
+                ImGui::SameLine();
+                char c_pill[48];
+                std::snprintf(c_pill, sizeof(c_pill), "%d%% | CL#%d", sel_node->confidence_pct, sel_node->cluster_id);
+                DrawStatusPill(c_pill, colors::NeonCyan);
+
+                ImGui::TextColored(colors::TextMuted, "Источник: %s | Дата: %s",
+                                   sel_node->source_label.c_str(),
+                                   sel_node->obtained_at.empty() ? "—" : sel_node->obtained_at.c_str());
+
+                if (!sel_node->image_path.empty()) {
+                    if (const GraphThumb* thumb = GetOrCreateGraphThumb(sel_node->image_path)) {
+                        const float max_p = std::min(ImGui::GetContentRegionAvail().x - 10.0f, 175.0f * ui_scale_);
+                        const float asp = static_cast<float>(thumb->width) / static_cast<float>(std::max(1, thumb->height));
+                        float pw = max_p;
+                        float ph = pw / std::max(0.2f, asp);
+                        if (ph > 135.0f * ui_scale_) { ph = 135.0f * ui_scale_; pw = ph * asp; }
+                        ImGui::Image(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(thumb->srv)), ImVec2(pw, ph));
+                    }
+                }
+
+                if (!sel_node->details.empty()) {
+                    ImGui::Separator();
+                    ImGui::TextWrapped("%s", sel_node->details.c_str());
+                }
+
+                std::vector<size_t> direct_nb;
+                std::unordered_set<size_t> direct_set;
+                for (const auto& e : graph_edges_) {
+                    if (e.from == sel_node_i && e.to < graph_nodes_.size()) {
+                        direct_nb.push_back(e.to);
+                        direct_set.insert(e.to);
+                    } else if (e.to == sel_node_i && e.from < graph_nodes_.size()) {
+                        direct_nb.push_back(e.from);
+                        direct_set.insert(e.from);
+                    }
+                }
+                if (!direct_nb.empty()) {
+                    ImGui::Separator();
+                    ImGui::TextColored(colors::NeonGreen, "Прямые связи (%zu):", direct_nb.size());
+                    for (size_t k = 0; k < std::min<size_t>(direct_nb.size(), 8); ++k) {
+                        const auto& nb = graph_nodes_[direct_nb[k]];
+                        ImGui::PushID(static_cast<int>(19000 + k));
+                        if (ImGui::SmallButton(nb.label.c_str())) {
+                            selected_graph_node_key_ = nb.key;
+                            graph_pan_ = ImVec2(-nb.pos.x * graph_zoom_, -nb.pos.y * graph_zoom_);
+                        }
+                        ImGui::PopID();
+                    }
+                }
+
+                std::unordered_set<size_t> second_nb;
+                for (size_t d : direct_nb) {
+                    for (const auto& e : graph_edges_) {
+                        size_t v = (e.from == d) ? e.to : ((e.to == d) ? e.from : SIZE_MAX);
+                        if (v != SIZE_MAX && v != sel_node_i && !direct_set.count(v)) {
+                            second_nb.insert(v);
+                        }
+                    }
+                }
+                if (!second_nb.empty()) {
+                    ImGui::TextColored(colors::NeonCyan, "Связи 2-го уровня (%zu):", second_nb.size());
+                    int shown2 = 0;
+                    for (size_t v : second_nb) {
+                        if (shown2 >= 5) break;
+                        ImGui::BulletText("%s [%s]", graph_nodes_[v].label.c_str(), graph_nodes_[v].entity_type.c_str());
+                        ++shown2;
+                    }
+                }
+
+                ImGui::Separator();
+                ImGui::TextColored(colors::NeonAmber, "Заметка аналитика:");
+                if (graph_note_key_ != sel_node->key) {
+                    graph_note_key_ = sel_node->key;
+                    std::string found_note;
+                    for (const auto& kv : s.entity_notes) {
+                        if (kv.first == sel_node->key) {
+                            found_note = kv.second;
+                            break;
+                        }
+                    }
+                    std::snprintf(graph_note_buf_, sizeof(graph_note_buf_), "%s", found_note.c_str());
+                }
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputTextWithHint("##ENT_NOTE", "Комментарий к сущности...", graph_note_buf_, sizeof(graph_note_buf_));
+                if (ImGui::SmallButton("Сохранить заметку")) {
+                    SaveEntityNote(sel_node->key, graph_note_buf_);
+                }
+
+                ImGui::Separator();
+                if (ImGui::SmallButton("Путь: Старт A")) {
+                    graph_path_start_key_ = sel_node->key;
+                    RebuildLinkGraph(s);
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Путь: Цель B")) {
+                    graph_path_end_key_ = sel_node->key;
+                    RebuildLinkGraph(s);
+                }
+                ImGui::SameLine();
+                const bool is_col = graph_collapsed_keys_.count(sel_node->key) > 0;
+                if (ImGui::SmallButton(is_col ? "Развернуть" : "Свернуть")) {
+                    if (is_col) graph_collapsed_keys_.erase(sel_node->key);
+                    else graph_collapsed_keys_.insert(sel_node->key);
+                }
+
+                if (!sel_node->key.empty()) {
+                    if (ImGui::Button("Выбрать родителем (От узла)", ImVec2(-1.0f, 0.0f))) {
+                        graph_parent_key_ = sel_node->key;
+                        status_toast_ = "Родительский узел: " + sel_node->label;
+                        toast_timer_ = 2.0f;
+                    }
+                }
+                if (sel_node->kind_tag == "city") {
+                    if (ImGui::Button("Искать соцсети по этому городу ->", ImVec2(-1.0f, 0.0f))) {
+                        StartChainPivot(TargetKind::GeoInt, sel_node->label, sel_node->key, "Город GEOINT");
+                    }
+                } else if (sel_node->kind_tag == "tg") {
+                    if (ImGui::Button("Углубленный скан TG + Граф ->", ImVec2(-1.0f, 0.0f))) {
+                        StartChainPivot(TargetKind::Telegram, sel_node->label, sel_node->key, "TG Deep");
+                    }
+                } else if (sel_node->kind_tag == "domain") {
+                    if (ImGui::Button("Скан хоста / доменов ->", ImVec2(-1.0f, 0.0f))) {
+                        StartChainPivot(TargetKind::DomainOrIp, sel_node->label, sel_node->key, "Host Recon");
+                    }
+                } else if (sel_node->kind_tag == "fio") {
+                    if (ImGui::Button("Глубокий FIO скан + Граф ->", ImVec2(-1.0f, 0.0f))) {
+                        StartChainPivot(TargetKind::FullName, sel_node->label, sel_node->key, "ФИО Recon");
+                    }
+                } else if (sel_node->kind_tag == "photo" && !sel_node->image_path.empty()) {
+                    if (ImGui::Button("Поиск по лицу / фото [06] ->", ImVec2(-1.0f, 0.0f))) {
+                        if (LoadPreviewImage(sel_node->image_path)) {
+                            active_tab_ = NavTab::PhotoIntel;
+                        }
+                    }
+                }
+                if (!sel_node->url.empty()) {
+                    if (ImGui::Button("Открыть URL", ImVec2(-1.0f, 0.0f))) {
+                        utils::OpenUrlInBrowser(sel_node->url);
+                    }
+                }
+                if (ImGui::Button("Копировать инфо", ImVec2(-1.0f, 0.0f))) {
+                    std::string full = sel_node->label + "\n" + sel_node->sublabel + "\n" + sel_node->details +
+                                       (sel_node->url.empty() ? "" : ("\n" + sel_node->url));
+                    CopyToClipboard(full, status_toast_, toast_timer_);
+                }
+                if (sel_node->key.rfind("custom:", 0) == 0) {
+                    if (ImGui::Button("Удалить узел", ImVec2(-1.0f, 0.0f))) {
+                        RemoveCustomNodeFromGraph(sel_node->key);
+                    }
+                }
+            }
+            ImGui::EndTabItem();
         }
 
-        if (!sel_node->details.empty()) {
-            ImGui::Spacing();
+        if (ImGui::BeginTabItem("Аналитика")) {
+            ImGui::TextColored(colors::NeonCyan, "СТРУКТУРА: %d узлов | %d связей | %d класт.",
+                               graph_analytics_.total_nodes, graph_analytics_.total_edges, graph_analytics_.cluster_count);
             ImGui::Separator();
-            ImGui::TextWrapped("%s", sel_node->details.c_str());
-        }
 
-        ImGui::Spacing();
-        ImGui::Separator();
-        if (!sel_node->key.empty()) {
-            if (ImGui::Button("Выбрать родителем (От узла)", ImVec2(-1.0f, 0.0f))) {
-                graph_parent_key_ = sel_node->key;
-                status_toast_ = "Родительский узел: " + sel_node->label;
-                toast_timer_ = 2.0f;
-            }
-        }
-        if (sel_node->kind_tag == "city") {
-            if (ImGui::Button("Искать соцсети по этому городу ->", ImVec2(-1.0f, 0.0f))) {
-                StartChainPivot(TargetKind::GeoInt, sel_node->label, sel_node->key, "Город GEOINT");
-            }
-        } else if (sel_node->kind_tag == "tg") {
-            if (ImGui::Button("Углубленный скан TG + Граф ->", ImVec2(-1.0f, 0.0f))) {
-                StartChainPivot(TargetKind::Telegram, sel_node->label, sel_node->key, "TG Deep");
-            }
-        } else if (sel_node->kind_tag == "domain") {
-            if (ImGui::Button("Скан хоста / доменов ->", ImVec2(-1.0f, 0.0f))) {
-                StartChainPivot(TargetKind::DomainOrIp, sel_node->label, sel_node->key, "Host Recon");
-            }
-        } else if (sel_node->kind_tag == "fio") {
-            if (ImGui::Button("Глубокий FIO скан + Граф ->", ImVec2(-1.0f, 0.0f))) {
-                StartChainPivot(TargetKind::FullName, sel_node->label, sel_node->key, "ФИО Recon");
-            }
-        } else if (sel_node->kind_tag == "photo" && !sel_node->image_path.empty()) {
-            if (ImGui::Button("Поиск по лицу / фото [06] ->", ImVec2(-1.0f, 0.0f))) {
-                if (LoadPreviewImage(sel_node->image_path)) {
-                    active_tab_ = NavTab::PhotoIntel;
+            ImGui::TextColored(colors::NeonGreen, "Кратчайший путь и сравнение (A <-> B):");
+            ImGui::TextColored(colors::TextMuted, "A: %s", graph_path_start_key_.empty() ? "<не выбран>" : graph_path_start_key_.c_str());
+            ImGui::TextColored(colors::TextMuted, "B: %s", graph_path_end_key_.empty() ? "<не выбран>" : graph_path_end_key_.c_str());
+            if (!graph_path_start_key_.empty() || !graph_path_end_key_.empty()) {
+                if (ImGui::SmallButton("Сбросить A/B")) {
+                    graph_path_start_key_.clear();
+                    graph_path_end_key_.clear();
+                    graph_shortest_path_ = {};
+                    graph_comparison_ = {};
                 }
             }
-        }
-        if (!sel_node->url.empty()) {
-            if (ImGui::Button("Открыть URL", ImVec2(-1.0f, 0.0f))) {
-                utils::OpenUrlInBrowser(sel_node->url);
+            if (graph_shortest_path_.found) {
+                std::string chain;
+                for (size_t k = 0; k < graph_shortest_path_.node_indices.size(); ++k) {
+                    size_t ni = graph_shortest_path_.node_indices[k];
+                    if (ni < graph_nodes_.size()) {
+                        if (k > 0) chain += " -> ";
+                        chain += graph_nodes_[ni].label;
+                    }
+                }
+                ImGui::TextColored(colors::NeonAmber, "Путь (%zu шагов):", graph_shortest_path_.edge_indices.size());
+                ImGui::TextWrapped("%s", chain.c_str());
+                if (!graph_comparison_.common_neighbors.empty()) {
+                    ImGui::TextColored(colors::NeonCyan, "Общие соседи (%zu):", graph_comparison_.common_neighbors.size());
+                    for (const auto& cn : graph_comparison_.common_neighbors) ImGui::BulletText("%s", cn.c_str());
+                }
+            } else if (!graph_path_start_key_.empty() && !graph_path_end_key_.empty()) {
+                ImGui::TextColored(colors::NeonRed, "Связующий путь между A и B не найден.");
             }
-        }
-        if (ImGui::Button("Копировать инфо", ImVec2(-1.0f, 0.0f))) {
-            std::string full = sel_node->label + "\n" + sel_node->sublabel + "\n" + sel_node->details +
-                               (sel_node->url.empty() ? "" : ("\n" + sel_node->url));
-            CopyToClipboard(full, status_toast_, toast_timer_);
-        }
-        if (sel_node->key.rfind("custom:", 0) == 0) {
-            if (ImGui::Button("Удалить узел", ImVec2(-1.0f, 0.0f))) {
-                RemoveCustomNodeFromGraph(sel_node->key);
+
+            if (!graph_analytics_.top_nodes.empty()) {
+                ImGui::Separator();
+                ImGui::TextColored(colors::NeonCyan, "Наиболее значимые узлы:");
+                for (size_t i = 0; i < std::min<size_t>(graph_analytics_.top_nodes.size(), 6); ++i) {
+                    const auto& tn = graph_analytics_.top_nodes[i];
+                    ImGui::PushID(static_cast<int>(19500 + i));
+                    char tbuf[128];
+                    std::snprintf(tbuf, sizeof(tbuf), "%s (deg:%d, 2-hop:%d)", tn.label.c_str(), tn.degree, tn.second_level_reach);
+                    if (ImGui::SmallButton(tbuf)) {
+                        selected_graph_node_key_ = tn.key;
+                        if (tn.node_idx < graph_nodes_.size()) {
+                            graph_pan_ = ImVec2(-graph_nodes_[tn.node_idx].pos.x * graph_zoom_, -graph_nodes_[tn.node_idx].pos.y * graph_zoom_);
+                        }
+                    }
+                    ImGui::PopID();
+                }
             }
+
+            if (!graph_analytics_.multi_hop_insights.empty()) {
+                ImGui::Separator();
+                ImGui::TextColored(colors::NeonGreen, "Цепочки 2-3 уровня:");
+                for (const auto& ins : graph_analytics_.multi_hop_insights) {
+                    ImGui::BulletText("%s", ins.c_str());
+                }
+            }
+
+            if (!graph_analytics_.potential_intersections.empty()) {
+                ImGui::Separator();
+                ImGui::TextColored(colors::NeonAmber, "Статистические пересечения:");
+                for (const auto& pi : graph_analytics_.potential_intersections) {
+                    ImGui::BulletText("%s", pi.c_str());
+                }
+            }
+
+            if (!s.contradictions.empty()) {
+                ImGui::Separator();
+                ImGui::TextColored(colors::NeonRed, "Противоречия источников (%zu):", s.contradictions.size());
+                for (const auto& c : s.contradictions) {
+                    ImGui::TextWrapped("* %s: %s (%s) vs %s (%s)",
+                                       c.topic.c_str(), c.value_a.c_str(), c.source_a.c_str(),
+                                       c.value_b.c_str(), c.source_b.c_str());
+                }
+            }
+
+            auto dups = graph::DetectDuplicateProfiles(s);
+            if (!dups.empty()) {
+                ImGui::Separator();
+                ImGui::TextColored(colors::NeonPurple, "Похожие / дубл. профили (%zu):", dups.size());
+                for (const auto& d : dups) ImGui::BulletText("%s", d.c_str());
+            }
+            ImGui::EndTabItem();
         }
+
+        if (ImGui::BeginTabItem("Хронология")) {
+            if (s.timeline.empty()) {
+                ImGui::TextColored(colors::TextMuted, "Хронологические события пока отсутствуют.");
+            } else {
+                for (const auto& ev : s.timeline) {
+                    ImGui::TextColored(colors::NeonCyan, "[%s] %s", ev.date.c_str(), ev.category.c_str());
+                    ImGui::TextWrapped("%s (%s, %d%%)", ev.title.c_str(), ev.source.c_str(), ev.confidence_pct);
+                    ImGui::Separator();
+                }
+            }
+            ImGui::EndTabItem();
+        }
+
+        ImGui::EndTabBar();
     }
 
     ImGui::EndChild();
@@ -5968,22 +6958,49 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
 
 void AppGui::RenderTabFullName(const ScanSession& s, bool scanning) {
     if (active_tab_ == NavTab::FullNameSearch) {
-        DrawSectionHeader("10", "FULL NAME / FIO OSINT & VALIDATED IDENTITY PIVOTS", mono_font_);
+        DrawSectionHeader("10", "INTELLIGENT FIO / FULL NAME SEARCH & FUZZY RANKING", mono_font_);
         static char fio_buf[160] = "Pavel Durov";
         ImGui::SetNextItemWidth(320.0f * ui_scale_);
-        bool go = ImGui::InputTextWithHint("##FIO_IN", "Имя Фамилия или Иванов Иван Иванович...", fio_buf, sizeof(fio_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+        bool go = ImGui::InputTextWithHint("##FIO_IN", "Полное ФИО, инициалы (Иванов И.И.), опечатки, латиница...", fio_buf, sizeof(fio_buf), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
         if (ImGui::Button(scanning ? "Сканирование..." : "Scan FIO") || go) {
             std::snprintf(input_buf_, sizeof(input_buf_), "%s", fio_buf);
             StartScan(TargetKind::FullName, fio_buf);
         }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(115.0f * ui_scale_);
+        ImGui::SliderInt("Мин. %", &fio_min_sim_, 0, 90);
+
+        ImGui::SetNextItemWidth(135.0f * ui_scale_);
+        ImGui::InputTextWithHint("##FIO_L", "Фамилия", fio_last_buf_, sizeof(fio_last_buf_));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(135.0f * ui_scale_);
+        ImGui::InputTextWithHint("##FIO_F", "Имя", fio_first_buf_, sizeof(fio_first_buf_));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(135.0f * ui_scale_);
+        ImGui::InputTextWithHint("##FIO_M", "Отчество", fio_mid_buf_, sizeof(fio_mid_buf_));
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Собрать и искать")) {
+            std::string combined;
+            if (fio_last_buf_[0]) combined += utils::Trim(fio_last_buf_);
+            if (fio_first_buf_[0]) combined += (combined.empty() ? "" : " ") + utils::Trim(fio_first_buf_);
+            if (fio_mid_buf_[0]) combined += (combined.empty() ? "" : " ") + utils::Trim(fio_mid_buf_);
+            if (!combined.empty()) {
+                std::snprintf(fio_buf, sizeof(fio_buf), "%s", combined.c_str());
+                std::snprintf(input_buf_, sizeof(input_buf_), "%s", combined.c_str());
+                StartScan(TargetKind::FullName, combined);
+            }
+        }
         ImGui::Spacing();
     }
 
     if (!s.has_fullname) {
-        ImGui::TextColored(colors::TextMuted, "Введите ФИО / Имя Фамилия на кириллице или латинице для транслитерации, подбора никнеймов, поиска по GitHub/Bluesky/Mastodon/ORCID/StackOverflow и открытым ресурсам.");
+        ImGui::TextColored(colors::TextMuted, "Многоступенчатый поиск по ФИО: полное/частичное ФИО, инициалы, опечатки, диминутивы, кириллица/латиница, 12+ открытых источников и подключенные наборы данных.");
         if (!s.candidate_names.empty()) {
             RenderCandidateNamesCard(s);
+        }
+        if (!s.dataset_hits.empty()) {
+            RenderDatasetHitsCard(s);
         }
         return;
     }
@@ -5999,6 +7016,12 @@ void AppGui::RenderTabFullName(const ScanSession& s, bool scanning) {
         ImGui::SameLine();
         DrawStatusPill(fn.normalized_en.c_str(), colors::NeonCyan);
     }
+    if (!fn.ranked_matches.empty()) {
+        ImGui::SameLine();
+        char rpill[48];
+        std::snprintf(rpill, sizeof(rpill), "RANKED: %zu", fn.ranked_matches.size());
+        DrawStatusPill(rpill, colors::NeonGreen);
+    }
 
     ImGui::Separator();
 
@@ -6012,7 +7035,87 @@ void AppGui::RenderTabFullName(const ScanSession& s, bool scanning) {
         if (!fn.middle_name.empty()) KeyValueRow("Отчество", fn.middle_name, status_toast_, toast_timer_, 1403);
         if (!fn.normalized_ru.empty()) KeyValueRow("Кириллица", fn.normalized_ru, status_toast_, toast_timer_, 1404);
         if (!fn.normalized_en.empty()) KeyValueRow("Транслитерация", fn.normalized_en, status_toast_, toast_timer_, 1405, &colors::NeonCyan);
+        if (!fn.translit_variants.empty()) {
+            std::string tv;
+            for (size_t i = 0; i < fn.translit_variants.size(); ++i) {
+                if (i > 0) tv += " | ";
+                tv += fn.translit_variants[i];
+            }
+            KeyValueRow("Варианты транслита", tv, status_toast_, toast_timer_, 1406);
+        }
+        if (!fn.alternate_forms.empty()) {
+            std::string af;
+            for (size_t i = 0; i < fn.alternate_forms.size(); ++i) {
+                if (i > 0) af += ", ";
+                af += fn.alternate_forms[i];
+            }
+            KeyValueRow("Альтернативные формы", af, status_toast_, toast_timer_, 1407, &colors::NeonAmber);
+        }
         ImGui::EndTable();
+    }
+
+    if (!fn.ranked_matches.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonGreen, "РАНЖИРОВАННЫЕ СОВПАДЕНИЯ ПО РЕЛЕВАНТНОСТИ (%zu):", fn.ranked_matches.size());
+        const float rt_h = std::min(240.0f, 38.0f + static_cast<float>(fn.ranked_matches.size()) * 28.0f) * ui_scale_;
+        if (ImGui::BeginTable("##FIO_RANKED_TBL", 6,
+                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+                ImVec2(0.0f, rt_h))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Сход.", ImGuiTableColumnFlags_WidthFixed, 54.0f * ui_scale_);
+            ImGui::TableSetupColumn("Имя / Профиль", ImGuiTableColumnFlags_WidthFixed, 175.0f * ui_scale_);
+            ImGui::TableSetupColumn("Источник", ImGuiTableColumnFlags_WidthFixed, 130.0f * ui_scale_);
+            ImGui::TableSetupColumn("Основание", ImGuiTableColumnFlags_WidthFixed, 155.0f * ui_scale_);
+            ImGui::TableSetupColumn("Детали", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Действ.", ImGuiTableColumnFlags_WidthFixed, 118.0f * ui_scale_);
+            ImGui::TableHeadersRow();
+
+            for (size_t i = 0; i < fn.ranked_matches.size(); ++i) {
+                const auto& rm = fn.ranked_matches[i];
+                if (rm.similarity_pct < fio_min_sim_) continue;
+                ImGui::TableNextRow();
+                ImGui::PushID(static_cast<int>(14600 + i));
+                ImGui::TableNextColumn();
+                ImGui::TextColored(rm.similarity_pct >= 80 ? colors::NeonGreen : (rm.similarity_pct >= 55 ? colors::NeonAmber : colors::TextMuted),
+                                   "%d%%", rm.similarity_pct);
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(rm.full_name.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextColored(colors::NeonCyan, "%s", rm.source_name.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextColored(colors::TextMuted, "%s", rm.match_basis.c_str());
+                ImGui::TableNextColumn();
+                std::string rm_det = rm.identifier;
+                if (!rm.organization.empty()) rm_det += (rm_det.empty() ? "" : " | ") + rm.organization;
+                if (!rm.location.empty()) rm_det += (rm_det.empty() ? "" : " | ") + rm.location;
+                ImGui::TextWrapped("%s", rm_det.c_str());
+                ImGui::TableNextColumn();
+                if (!rm.url.empty()) {
+                    if (ImGui::SmallButton("Open")) utils::OpenUrlInBrowser(rm.url);
+                    ImGui::SameLine();
+                }
+                if (ImGui::SmallButton("+Граф")) {
+                    AttachCustomNodeToGraph(rm.full_name, rm.source_name + ": " + rm_det, rm.url,
+                                            "fio:" + utils::ToLowerAscii(utils::Trim(fn.query)), "Совпадение ФИО");
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+    }
+
+    if (!fn.extracted_orgs.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonPurple, "УПОМЯНУТЫЕ ОРГАНИЗАЦИИ (%zu):", fn.extracted_orgs.size());
+        for (size_t i = 0; i < fn.extracted_orgs.size(); ++i) {
+            if (i > 0 && i % 4 != 0) ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(14550 + i));
+            if (ImGui::SmallButton((fn.extracted_orgs[i] + " +граф").c_str())) {
+                AttachCustomNodeToGraph(fn.extracted_orgs[i], "Организация из FIO Recon", "",
+                                        "fio:" + utils::ToLowerAscii(utils::Trim(fn.query)), "Организация");
+            }
+            ImGui::PopID();
+        }
     }
 
     if (!fn.handle_variants.empty()) {
@@ -6081,7 +7184,7 @@ void AppGui::RenderTabFullName(const ScanSession& s, bool scanning) {
             for (const auto& sm : fn.social_matches) ImGui::BulletText("%s", sm.c_str());
         }
         if (!fn.registry_public_hits.empty()) {
-            ImGui::TextColored(colors::NeonAmber, "ОТКРЫТЫЕ РЕЕСТРЫ / ORCID / WIKI (%zu):", fn.registry_public_hits.size());
+            ImGui::TextColored(colors::NeonAmber, "ОТКРЫТЫЕ РЕЕСТРЫ / ORCID / WIKI / CROSSREF (%zu):", fn.registry_public_hits.size());
             for (const auto& rm : fn.registry_public_hits) ImGui::BulletText("%s", rm.c_str());
         }
     }
@@ -6092,13 +7195,259 @@ void AppGui::RenderTabFullName(const ScanSession& s, bool scanning) {
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
-    if (!s.candidate_names.empty() && active_tab_ == NavTab::FullNameSearch) {
-        RenderCandidateNamesCard(s);
+    if (active_tab_ == NavTab::FullNameSearch) {
+        if (!s.candidate_names.empty()) RenderCandidateNamesCard(s);
+        if (!s.dataset_hits.empty()) RenderDatasetHitsCard(s);
+    }
+}
+
+void AppGui::RenderTabBreachDatasets(const ScanSession& s) {
+    DrawSectionHeader("11", "BREACH INCIDENT MONITOR, DATASET ANALYZER & MODULAR SOURCES", mono_font_);
+
+    if (ImGui::BeginTabBar("##BREACH_DS_TABS")) {
+        if (ImGui::BeginTabItem("Мониторинг утечек")) {
+            if (!breach_incidents_loaded_) {
+                breach_incidents_ = datasets::SearchKnownBreachIncidents("", settings_, nullptr);
+                breach_incidents_loaded_ = true;
+            }
+            ImGui::SetNextItemWidth(300.0f * ui_scale_);
+            bool filter_enter = ImGui::InputTextWithHint("##BR_FILT", "Поиск по организации, домену или категории данных...", breach_filter_buf_, sizeof(breach_filter_buf_), ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            if (ImGui::Button("Обновить / Искать") || filter_enter) {
+                breach_incidents_ = datasets::SearchKnownBreachIncidents(breach_filter_buf_, settings_, nullptr);
+            }
+            ImGui::SameLine();
+            ImGui::TextColored(colors::TextMuted, "Публичных инцидентов: %zu", breach_incidents_.size());
+
+            if (ImGui::BeginTable("##BR_INC_TBL", 7,
+                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+                    ImVec2(0.0f, ImGui::GetContentRegionAvail().y - 8.0f))) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("Организация / Инцидент", ImGuiTableColumnFlags_WidthFixed, 165.0f * ui_scale_);
+                ImGui::TableSetupColumn("Источник", ImGuiTableColumnFlags_WidthFixed, 115.0f * ui_scale_);
+                ImGui::TableSetupColumn("Инцидент / Обнар.", ImGuiTableColumnFlags_WidthFixed, 130.0f * ui_scale_);
+                ImGui::TableSetupColumn("Объем", ImGuiTableColumnFlags_WidthFixed, 75.0f * ui_scale_);
+                ImGui::TableSetupColumn("Статус", ImGuiTableColumnFlags_WidthFixed, 95.0f * ui_scale_);
+                ImGui::TableSetupColumn("Категории данных", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Ссылка", ImGuiTableColumnFlags_WidthFixed, 72.0f * ui_scale_);
+                ImGui::TableHeadersRow();
+
+                for (size_t i = 0; i < breach_incidents_.size(); ++i) {
+                    const auto& bi = breach_incidents_[i];
+                    ImGui::TableNextRow();
+                    ImGui::PushID(static_cast<int>(21000 + i));
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(colors::NeonAmber, "%s", bi.organization.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(colors::NeonCyan, "%s", bi.source_name.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(colors::TextMuted, "%s / %s", bi.incident_date.c_str(), bi.discovered_date.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(FormatCompactRecords(bi.confirmed_records).c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(bi.verification_status == "Verified" ? colors::NeonGreen : colors::NeonAmber,
+                                       "%s", bi.verification_status.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextWrapped("%s", bi.categories.c_str());
+                    ImGui::TableNextColumn();
+                    if (!bi.reference_url.empty() && ImGui::SmallButton("Open")) {
+                        utils::OpenUrlInBrowser(bi.reference_url);
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Анализ наборов данных (CSV/JSON/SQL/TXT)")) {
+            if (ImGui::Button("Импорт файла (CSV/JSON/SQL/TXT)...")) {
+                pending_dialog_ = PendingDialog::ImportDataset;
+            }
+            ImGui::SameLine();
+            ImGui::Checkbox("Маркировать как инцидент ИБ", &dataset_mark_incident_);
+            ImGui::SameLine();
+            if (ImGui::Button("Загрузить Demo-базы")) {
+                datasets::LoadSyntheticDemoDataset();
+                status_toast_ = "Загружены демонстрационные наборы данных (2 БД)";
+                toast_timer_ = 2.5f;
+            }
+
+            const auto ds_list = datasets::ListImportedDatasets();
+            ImGui::SameLine();
+            ImGui::TextColored(colors::NeonCyan, "Загружено наборов: %zu", ds_list.size());
+            ImGui::Separator();
+
+            if (ds_list.empty()) {
+                ImGui::TextColored(colors::TextMuted, "Импортируйте CSV/JSON/SQL/TXT файл или загрузите Demo-базы для анализа пересечений, поиска повторов и интеграции в граф.");
+            } else {
+                const float top_h = std::min(155.0f, 38.0f + static_cast<float>(ds_list.size()) * 28.0f) * ui_scale_;
+                if (ImGui::BeginTable("##DS_LIST_TBL", 7,
+                        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+                        ImVec2(0.0f, top_h))) {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("Набор данных", ImGuiTableColumnFlags_WidthFixed, 170.0f * ui_scale_);
+                    ImGui::TableSetupColumn("Формат", ImGuiTableColumnFlags_WidthFixed, 62.0f * ui_scale_);
+                    ImGui::TableSetupColumn("Записи / Дубли / Скрыто", ImGuiTableColumnFlags_WidthFixed, 155.0f * ui_scale_);
+                    ImGui::TableSetupColumn("SHA-256 (префикс)", ImGuiTableColumnFlags_WidthFixed, 130.0f * ui_scale_);
+                    ImGui::TableSetupColumn("Схема колонок", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("Загружен", ImGuiTableColumnFlags_WidthFixed, 115.0f * ui_scale_);
+                    ImGui::TableSetupColumn("Действ.", ImGuiTableColumnFlags_WidthFixed, 72.0f * ui_scale_);
+                    ImGui::TableHeadersRow();
+
+                    for (size_t i = 0; i < ds_list.size(); ++i) {
+                        const auto& d = ds_list[i];
+                        ImGui::TableNextRow();
+                        ImGui::PushID(static_cast<int>(22000 + i));
+                        ImGui::TableNextColumn();
+                        if (ImGui::Selectable(d.name.c_str(), dataset_selected_idx_ == static_cast<int>(i), ImGuiSelectableFlags_SpanAllColumns)) {
+                            dataset_selected_idx_ = static_cast<int>(i);
+                            dataset_page_ = 0;
+                        }
+                        ImGui::TableNextColumn();
+                        ImGui::TextColored(colors::NeonCyan, "%s", d.format.c_str());
+                        ImGui::TableNextColumn();
+                        ImGui::Text("%d / %d / %d", d.normalized_rows, d.duplicate_rows, d.redacted_sensitive_cols);
+                        ImGui::TableNextColumn();
+                        ImGui::TextColored(colors::TextMuted, "%s", d.sha256_hash.substr(0, 16).c_str());
+                        ImGui::TableNextColumn();
+                        std::string sch;
+                        for (size_t c = 0; c < d.detected_columns.size(); ++c) {
+                            if (c > 0) sch += ", ";
+                            sch += d.detected_columns[c];
+                        }
+                        ImGui::TextUnformatted(sch.c_str());
+                        ImGui::TableNextColumn();
+                        ImGui::TextColored(colors::TextMuted, "%s", d.imported_at.c_str());
+                        ImGui::TableNextColumn();
+                        if (ImGui::SmallButton("Удалить")) {
+                            datasets::RemoveDatasetById(d.id);
+                            dataset_selected_idx_ = 0;
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+
+                const auto isects = datasets::ComputeDatasetIntersections();
+                if (!isects.empty()) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(colors::NeonGreen, "ПЕРЕСЕЧЕНИЯ МЕЖДУ НАБОРАМИ ДАННЫХ (%zu):", isects.size());
+                    for (const auto& is : isects) {
+                        ImGui::BulletText("%s <-> %s | Общих Email:%d | Тел:%d | Ников:%d | ФИО:%d",
+                                          is.dataset_a.c_str(), is.dataset_b.c_str(),
+                                          is.shared_emails, is.shared_phones, is.shared_usernames, is.shared_names);
+                    }
+                }
+
+                const auto reps = datasets::FindRepeatedIdentifiers(20);
+                if (!reps.empty()) {
+                    ImGui::TextColored(colors::NeonAmber, "Повторяющиеся идентификаторы (%zu):", reps.size());
+                    for (size_t r = 0; r < std::min<size_t>(reps.size(), 6); ++r) {
+                        if (r > 0 && r % 3 != 0) ImGui::SameLine();
+                        ImGui::TextColored(colors::TextMuted, "[%s x%d]", reps[r].first.c_str(), reps[r].second);
+                    }
+                }
+
+                if (dataset_selected_idx_ >= 0 && static_cast<size_t>(dataset_selected_idx_) < ds_list.size()) {
+                    const auto& cur_ds = ds_list[static_cast<size_t>(dataset_selected_idx_)];
+                    const int page_size = 25;
+                    const int total_pages = std::max(1, static_cast<int>((cur_ds.records.size() + page_size - 1) / page_size));
+                    dataset_page_ = std::clamp(dataset_page_, 0, total_pages - 1);
+
+                    ImGui::Separator();
+                    ImGui::TextColored(colors::NeonCyan, "ЗАПИСИ [%s] (стр. %d / %d, всего %zu):",
+                                       cur_ds.name.c_str(), dataset_page_ + 1, total_pages, cur_ds.records.size());
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("< Пред") && dataset_page_ > 0) --dataset_page_;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("След >") && dataset_page_ + 1 < total_pages) ++dataset_page_;
+
+                    if (ImGui::BeginTable("##DS_RECS_TBL", 7,
+                            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+                            ImVec2(0.0f, ImGui::GetContentRegionAvail().y - 6.0f))) {
+                        ImGui::TableSetupScrollFreeze(0, 1);
+                        ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 38.0f * ui_scale_);
+                        ImGui::TableSetupColumn("ФИО", ImGuiTableColumnFlags_WidthFixed, 160.0f * ui_scale_);
+                        ImGui::TableSetupColumn("Телефон", ImGuiTableColumnFlags_WidthFixed, 115.0f * ui_scale_);
+                        ImGui::TableSetupColumn("Email", ImGuiTableColumnFlags_WidthFixed, 165.0f * ui_scale_);
+                        ImGui::TableSetupColumn("Аккаунт", ImGuiTableColumnFlags_WidthFixed, 105.0f * ui_scale_);
+                        ImGui::TableSetupColumn("Организация", ImGuiTableColumnFlags_WidthFixed, 130.0f * ui_scale_);
+                        ImGui::TableSetupColumn("Город / Дата", ImGuiTableColumnFlags_WidthStretch);
+                        ImGui::TableHeadersRow();
+
+                        const size_t start_r = static_cast<size_t>(dataset_page_ * page_size);
+                        const size_t end_r = std::min(cur_ds.records.size(), start_r + static_cast<size_t>(page_size));
+                        for (size_t ri = start_r; ri < end_r; ++ri) {
+                            const auto& rec = cur_ds.records[ri];
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(rec.record_id.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(rec.full_name.empty() ? "—" : rec.full_name.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(rec.phone.empty() ? "—" : rec.phone.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(rec.email.empty() ? "—" : rec.email.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(rec.username.empty() ? "—" : rec.username.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(rec.organization.empty() ? "—" : rec.organization.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextColored(colors::TextMuted, "%s %s", rec.city.c_str(), rec.observed_date.c_str());
+                        }
+                        ImGui::EndTable();
+                    }
+                }
+            }
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Модульные источники (Telemetry)")) {
+            const auto telemetry = s.source_telemetry.empty()
+                ? datasets::BuildModularSourceRegistry(s, platforms_.size())
+                : s.source_telemetry;
+            if (ImGui::BeginTable("##MOD_SRC_TBL", 7,
+                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+                    ImVec2(0.0f, ImGui::GetContentRegionAvail().y - 6.0f))) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("Источник", ImGuiTableColumnFlags_WidthFixed, 175.0f * ui_scale_);
+                ImGui::TableSetupColumn("Категория", ImGuiTableColumnFlags_WidthFixed, 130.0f * ui_scale_);
+                ImGui::TableSetupColumn("Статус", ImGuiTableColumnFlags_WidthFixed, 85.0f * ui_scale_);
+                ImGui::TableSetupColumn("Обновлен", ImGuiTableColumnFlags_WidthFixed, 120.0f * ui_scale_);
+                ImGui::TableSetupColumn("Записей", ImGuiTableColumnFlags_WidthFixed, 68.0f * ui_scale_);
+                ImGui::TableSetupColumn("Происхождение", ImGuiTableColumnFlags_WidthFixed, 135.0f * ui_scale_);
+                ImGui::TableSetupColumn("Достоверность / Примечание", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableHeadersRow();
+
+                for (const auto& t : telemetry) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(colors::TextPrimary, "%s", t.name.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(colors::NeonCyan, "%s", t.category.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(t.status == "Active" ? colors::NeonGreen : colors::TextMuted, "%s", t.status.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(colors::TextMuted, "%s", t.last_updated.empty() ? "—" : t.last_updated.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%d", t.records_found);
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(t.origin.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextWrapped("%s", t.reliability_info.c_str());
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndTabItem();
+        }
+
+        ImGui::EndTabBar();
     }
 }
 
 void AppGui::RenderTabHistoryConfig() {
-    DrawSectionHeader("11", "SCAN HISTORY, ENGINE SETTINGS & SOURCES", mono_font_);
+    DrawSectionHeader("12", "SCAN HISTORY, ENGINE SETTINGS, CACHE & SOURCES", mono_font_);
 
     const float half_w = ImGui::GetContentRegionAvail().x * 0.48f;
     const float avail_h = ImGui::GetContentRegionAvail().y;
@@ -6144,6 +7493,13 @@ void AppGui::RenderTabHistoryConfig() {
     ImGui::Checkbox("Enable Port 43 WHOIS & RDAP", &settings_.enable_whois);
     ImGui::Checkbox("Enable CT Subdomains (crt.sh)", &settings_.enable_crt_sh);
     ImGui::Checkbox("Auto-Chain OSINT Pivot (TG -> Socials / Phone / Email)", &settings_.enable_auto_chain);
+    ImGui::Checkbox("Enable Query Cache (10 min TTL)", &settings_.enable_query_cache);
+    ImGui::Checkbox("Enable Local Dataset Search", &settings_.enable_local_datasets);
+    if (ImGui::SmallButton("Clear Query Cache")) {
+        datasets::ClearSessionCache();
+        status_toast_ = "Кэш запросов очищен";
+        toast_timer_ = 2.0f;
+    }
 
     ImGui::Spacing();
     ImGui::Separator();

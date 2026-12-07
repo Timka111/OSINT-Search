@@ -377,6 +377,22 @@ std::string RenderJson(const ScanSession& session) {
 
     if (session.has_fullname) {
         const auto& fn = session.fullname;
+        nlohmann::json jrm = nlohmann::json::array();
+        for (const auto& rm : fn.ranked_matches) {
+            jrm.push_back({
+                {"full_name", rm.full_name},
+                {"source_name", rm.source_name},
+                {"source_category", rm.source_category},
+                {"identifier", rm.identifier},
+                {"url", rm.url},
+                {"organization", rm.organization},
+                {"location", rm.location},
+                {"match_basis", rm.match_basis},
+                {"obtained_at", rm.obtained_at},
+                {"similarity_pct", rm.similarity_pct},
+                {"confidence_pct", rm.confidence_pct}
+            });
+        }
         root["fullname_intel"] = {
             {"query", fn.query},
             {"first_name", fn.first_name},
@@ -384,13 +400,17 @@ std::string RenderJson(const ScanSession& session) {
             {"middle_name", fn.middle_name},
             {"normalized_ru", fn.normalized_ru},
             {"normalized_en", fn.normalized_en},
+            {"translit_variants", fn.translit_variants},
+            {"alternate_forms", fn.alternate_forms},
             {"handle_variants", fn.handle_variants},
             {"email_variants", fn.email_variants},
             {"github_matches", fn.github_matches},
             {"social_matches", fn.social_matches},
             {"registry_public_hits", fn.registry_public_hits},
             {"extracted_emails", fn.extracted_emails},
-            {"extracted_locations", fn.extracted_locations}
+            {"extracted_locations", fn.extracted_locations},
+            {"extracted_orgs", fn.extracted_orgs},
+            {"ranked_matches", jrm}
         };
     }
 
@@ -401,11 +421,91 @@ std::string RenderJson(const ScanSession& session) {
                 {"full_name", nc.full_name},
                 {"source", nc.source_label},
                 {"parent_key", nc.parent_key},
+                {"obtained_at", nc.obtained_at},
+                {"match_basis", nc.match_basis},
                 {"confidence_pct", nc.confidence_pct},
                 {"validated", nc.validated}
             });
         }
         root["candidate_names"] = jcn;
+    }
+
+    if (!session.dataset_hits.empty()) {
+        nlohmann::json jds = nlohmann::json::array();
+        for (const auto& r : session.dataset_hits) {
+            jds.push_back({
+                {"record_id", r.record_id},
+                {"dataset_name", r.dataset_name},
+                {"full_name", r.full_name},
+                {"phone", r.phone},
+                {"email", r.email},
+                {"username", r.username},
+                {"telegram", r.telegram},
+                {"organization", r.organization},
+                {"domain", r.domain},
+                {"city", r.city},
+                {"observed_date", r.observed_date},
+                {"security_incident_flag", r.security_incident_flag}
+            });
+        }
+        root["dataset_hits"] = jds;
+    }
+
+    if (!session.extracted_orgs.empty()) {
+        root["extracted_orgs"] = session.extracted_orgs;
+    }
+
+    if (!session.source_telemetry.empty()) {
+        nlohmann::json jst = nlohmann::json::array();
+        for (const auto& t : session.source_telemetry) {
+            jst.push_back({
+                {"name", t.name},
+                {"category", t.category},
+                {"status", t.status},
+                {"last_updated", t.last_updated},
+                {"records_found", t.records_found},
+                {"origin", t.origin},
+                {"reliability_info", t.reliability_info}
+            });
+        }
+        root["source_telemetry"] = jst;
+    }
+
+    if (!session.timeline.empty()) {
+        nlohmann::json jtl = nlohmann::json::array();
+        for (const auto& ev : session.timeline) {
+            jtl.push_back({
+                {"date", ev.date},
+                {"title", ev.title},
+                {"source", ev.source},
+                {"category", ev.category},
+                {"entity_key", ev.entity_key},
+                {"confidence_pct", ev.confidence_pct}
+            });
+        }
+        root["timeline"] = jtl;
+    }
+
+    if (!session.contradictions.empty()) {
+        nlohmann::json jct = nlohmann::json::array();
+        for (const auto& c : session.contradictions) {
+            jct.push_back({
+                {"topic", c.topic},
+                {"source_a", c.source_a},
+                {"value_a", c.value_a},
+                {"source_b", c.source_b},
+                {"value_b", c.value_b}
+            });
+        }
+        root["contradictions"] = jct;
+    }
+
+    if (!session.entity_notes.empty()) {
+        nlohmann::json jen = nlohmann::json::object();
+        for (const auto& [k, v] : session.entity_notes) {
+            jen[k] = v;
+        }
+        root["entity_notes"] = jen;
     }
 
     if (session.has_geoint) {

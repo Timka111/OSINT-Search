@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 #include "modules/geoint_osint.hpp"
+#include "modules/graph_analytics.hpp"
 #include "modules/image_osint.hpp"
 
 #include <imgui.h>
@@ -13,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct HWND__;
@@ -33,6 +35,7 @@ enum class NavTab {
     GeoInt,
     LinkGraph,
     FullNameSearch,
+    BreachDatasets,
     HistoryConfig
 };
 
@@ -49,6 +52,12 @@ struct GraphNode {
     int depth = 0;
     std::string image_path;
     std::string kind_tag;
+    std::string entity_type = "Identifier";
+    std::string source_label{};
+    std::string obtained_at{};
+    int confidence_pct = 85;
+    int cluster_id = 0;
+    double importance_score = 0.0;
 };
 
 struct GraphThumb {
@@ -62,6 +71,11 @@ struct GraphEdge {
     size_t to = 0;
     ImVec4 color{0, 0.9f, 1.0f, 0.4f};
     std::string relation;
+    std::string relation_type = "associated";
+    std::string source_label;
+    std::string obtained_at;
+    std::string basis;
+    int confidence_pct = 80;
 };
 
 struct ScanTask {
@@ -96,7 +110,9 @@ private:
         SaveCrop,
         SelectFolder,
         ExportReport,
-        AddGraphPhoto
+        AddGraphPhoto,
+        ImportDataset,
+        ExportGraphJson
     };
 
     void StartScan(TargetKind forced_kind, const std::string& raw_target);
@@ -116,6 +132,8 @@ private:
         const std::string& from_key,
         const std::string& relation);
     void RemoveCustomNodeFromGraph(const std::string& node_key);
+    void SaveEntityNote(const std::string& node_key, const std::string& note);
+    void ExportGraphToJsonFile(const std::string& utf8_path);
     const GraphThumb* GetOrCreateGraphThumb(const std::string& file_path);
     void ReleaseGraphThumbs();
     void AbortTask(int task_id);
@@ -152,11 +170,13 @@ private:
     void RenderGeoMiniMap(const GeoIntIntel& gi, float width, float height);
     void RenderTabLinkGraph(const ScanSession& s, float time_sec);
     void RenderTabFullName(const ScanSession& s, bool scanning);
+    void RenderTabBreachDatasets(const ScanSession& s);
     void RenderTabHistoryConfig();
 
     void RenderPhoneCard(const PhoneIntel& p);
     void RenderCandidateNamesCard(const ScanSession& s);
     void RenderPhoneTgCorrelationCard(const ScanSession& s);
+    void RenderDatasetHitsCard(const ScanSession& s);
     void RenderPivotLinks(const std::vector<std::pair<std::string, std::string>>& links);
 
     HWND hwnd_ = nullptr;
@@ -217,9 +237,37 @@ private:
     float graph_zoom_ = 1.0f;
     std::vector<GraphNode> graph_nodes_;
     std::vector<GraphEdge> graph_edges_;
+    graph::GraphAnalyticsReport graph_analytics_;
+    graph::ShortestPathResult graph_shortest_path_;
+    graph::EntityComparisonResult graph_comparison_;
     int graph_session_id_ = -1;
     size_t graph_data_sig_ = 0;
     std::unordered_map<std::string, GraphThumb> graph_thumbs_;
+
+    int graph_filter_entity_idx_ = 0;
+    int graph_filter_rel_idx_ = 0;
+    char graph_filter_source_buf_[96]{};
+    char graph_search_buf_[128]{};
+    int graph_max_depth_ = 5;
+    bool graph_hide_secondary_ = false;
+    bool graph_show_arrows_ = true;
+    std::unordered_set<std::string> graph_collapsed_keys_;
+    std::string graph_path_start_key_;
+    std::string graph_path_end_key_;
+    int graph_selected_edge_idx_ = -1;
+    std::string graph_note_key_;
+    char graph_note_buf_[512]{};
+
+    char breach_filter_buf_[128]{};
+    std::vector<BreachIncidentInfo> breach_incidents_;
+    bool breach_incidents_loaded_ = false;
+    bool dataset_mark_incident_ = false;
+    int dataset_selected_idx_ = 0;
+    int dataset_page_ = 0;
+    int fio_min_sim_ = 30;
+    char fio_last_buf_[96]{};
+    char fio_first_buf_[96]{};
+    char fio_mid_buf_[96]{};
 
     AppSettings settings_;
     std::vector<PlatformSpec> platforms_;

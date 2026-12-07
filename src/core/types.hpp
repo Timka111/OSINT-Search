@@ -468,6 +468,25 @@ struct NameCandidate {
     std::string parent_key;
     int confidence_pct = 0;
     bool validated = false;
+    std::string obtained_at;
+    std::string match_basis;
+    std::string entity_card_key;
+};
+
+struct RankedIdentityMatch {
+    std::string full_name;
+    std::string entity_kind;
+    std::string source_name;
+    std::string source_category;
+    std::string identifier;
+    std::string url;
+    std::string organization;
+    std::string location;
+    std::string obtained_at;
+    std::string match_basis;
+    int similarity_pct = 0;
+    int confidence_pct = 0;
+    bool from_security_incident = false;
 };
 
 struct FullNameIntel {
@@ -477,6 +496,8 @@ struct FullNameIntel {
     std::string middle_name;
     std::string normalized_ru;
     std::string normalized_en;
+    std::vector<std::string> translit_variants;
+    std::vector<std::string> alternate_forms;
     std::vector<std::string> handle_variants;
     std::vector<std::string> email_variants;
     std::vector<std::string> github_matches;
@@ -484,7 +505,100 @@ struct FullNameIntel {
     std::vector<std::string> registry_public_hits;
     std::vector<std::string> extracted_emails;
     std::vector<std::string> extracted_locations;
+    std::vector<std::string> extracted_orgs;
+    std::vector<RankedIdentityMatch> ranked_matches;
     std::vector<std::pair<std::string, std::string>> osint_links;
+};
+
+struct DataSourceTelemetry {
+    std::string name;
+    std::string category;
+    std::string status;
+    std::string last_updated;
+    int records_found = 0;
+    std::string origin;
+    std::string reliability_info;
+    int reliability_pct = 0;
+    bool available = true;
+};
+
+struct BreachIncidentInfo {
+    std::string source_name;
+    std::string organization;
+    std::string domain;
+    std::string discovered_date;
+    std::string incident_date;
+    std::string categories;
+    long long confirmed_records = 0;
+    std::string verification_status;
+    std::string reference_url;
+    std::string summary;
+};
+
+struct DatasetRecord {
+    std::string record_id;
+    std::string dataset_name;
+    std::string full_name;
+    std::string phone;
+    std::string email;
+    std::string username;
+    std::string telegram;
+    std::string organization;
+    std::string domain;
+    std::string city;
+    std::string role;
+    std::string observed_date;
+    std::string origin_label;
+    int reliability_pct = 80;
+    bool security_incident_flag = false;
+};
+
+struct ImportedDataset {
+    int id = 0;
+    std::string name;
+    std::string format;
+    std::string origin_path;
+    std::string sha256_hash;
+    std::string imported_at;
+    std::string provenance;
+    int reliability_pct = 85;
+    bool is_synthetic = false;
+    bool is_incident_marked = false;
+    int raw_rows = 0;
+    int normalized_rows = 0;
+    int duplicate_rows = 0;
+    int redacted_sensitive_cols = 0;
+    std::vector<std::string> detected_columns;
+    std::vector<DatasetRecord> records;
+};
+
+struct DatasetIntersectionStat {
+    std::string dataset_a;
+    std::string dataset_b;
+    int shared_phones = 0;
+    int shared_emails = 0;
+    int shared_usernames = 0;
+    int shared_names = 0;
+    int shared_schema_fields = 0;
+    std::vector<std::string> sample_shared_ids;
+};
+
+struct TimelineEvent {
+    std::string date;
+    std::string category;
+    std::string title;
+    std::string source;
+    std::string entity_key;
+    int confidence_pct = 80;
+};
+
+struct SourceContradiction {
+    std::string topic;
+    std::string value_a;
+    std::string source_a;
+    std::string value_b;
+    std::string source_b;
+    std::string severity;
 };
 
 struct GeoLocationClue {
@@ -536,6 +650,11 @@ struct GraphPivotLink {
     std::string from_key;
     std::string to_key;
     std::string relation;
+    std::string relation_kind;
+    std::string source_label;
+    std::string obtained_at;
+    std::string basis;
+    int confidence_pct = 80;
 };
 
 struct ScanSession {
@@ -582,6 +701,12 @@ struct ScanSession {
     std::vector<CustomGraphNode> custom_nodes;
 
     std::vector<GraphPivotLink> pivot_links;
+    std::vector<DatasetRecord> dataset_hits;
+    std::vector<std::string> extracted_orgs;
+    std::vector<DataSourceTelemetry> source_telemetry;
+    std::vector<TimelineEvent> timeline;
+    std::vector<SourceContradiction> contradictions;
+    std::vector<std::pair<std::string, std::string>> entity_notes;
 };
 
 struct AppSettings {
@@ -595,6 +720,8 @@ struct AppSettings {
     bool enable_crt_sh = true;
     bool enable_auto_chain = true;
     bool show_only_hits = false;
+    bool enable_query_cache = true;
+    bool enable_local_datasets = true;
     std::string user_agent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";

@@ -1,9 +1,11 @@
 #include "core/crypto_utils.hpp"
 #include "core/http_client.hpp"
 #include "core/report_exporter.hpp"
+#include "modules/dataset_intel.hpp"
 #include "modules/domain_ip_osint.hpp"
 #include "modules/email_osint.hpp"
 #include "modules/geoint_osint.hpp"
+#include "modules/graph_analytics.hpp"
 #include "modules/image_osint.hpp"
 #include "modules/name_osint.hpp"
 #include "modules/phone_osint.hpp"
@@ -14,6 +16,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -422,7 +425,18 @@ void TestReportExporter() {
     s.has_fullname = true;
     s.fullname.query = "Pavel Durov";
     s.fullname.normalized_en = "Pavel Durov";
-    s.candidate_names.push_back({"Pavel Durov", "Pavel", "Durov", "", "Telegram Profile", "tg:durov", 90, true});
+    NameCandidate nc;
+    nc.full_name = "Pavel Durov";
+    nc.first_name = "Pavel";
+    nc.last_name = "Durov";
+    nc.source_label = "Telegram Profile";
+    nc.parent_key = "tg:durov";
+    nc.confidence_pct = 90;
+    nc.validated = true;
+    nc.obtained_at = "2026-11-30";
+    nc.match_basis = "Profile display name";
+    nc.entity_card_key = "name:pavel durov";
+    s.candidate_names.push_back(std::move(nc));
 
     const std::string json_str = report::RenderJson(s);
     const std::string md_str = report::RenderMarkdown(s);
@@ -877,6 +891,177 @@ void RunLiveSmokeTest() {
               << " (" << gi.matched_places[0].lat << ", " << gi.matched_places[0].lon << ")\n";
 }
 
+void TestFuzzyFioAndReverseIdentity() {
+    assert(utils::DetectTargetKind("Иванов И.И.") == TargetKind::FullName);
+    assert(utils::DetectTargetKind("Дуров") == TargetKind::FullName);
+
+    assert(names::ComputeDamerauLevenshtein("durov", "duorv") == 1);
+    assert(names::ComputeDamerauLevenshtein("pavel", "pavle") == 1);
+
+    std::string basis;
+    assert(names::ComputeFioMatchScore("Павел Дуров", "Pavel Durov", &basis) >= 85);
+    assert(names::ComputeFioMatchScore("Павле Дуорв", "Павел Дуров", &basis) >= 70);
+    assert(names::ComputeFioMatchScore("Иванов А.С.", "Иванов Алексей Сергеевич", &basis) >= 72);
+    assert(names::ComputeFioMatchScore("Саша Петров", "Александр Петров", &basis) >= 75);
+    assert(names::ComputeFioMatchScore("Дуров", "Павел Дуров", &basis) >= 60);
+
+    auto tv = names::GenerateTransliterationVariants("Алексей Щербаков");
+    assert(!tv.empty());
+    auto alt = names::ExpandAlternateGivenNames("Саша");
+    bool has_alex = false;
+    for (const auto& a : alt) {
+        if (utils::ContainsInsensitive(a, "александр") || utils::ContainsInsensitive(a, "alexander")) has_alex = true;
+    }
+    assert(has_alex);
+
+    auto h1 = names::InferValidNamesFromHandle("ivan_petrov", "TG", "tg:ivan_petrov");
+    assert(!h1.empty());
+    auto h2 = names::InferValidNamesFromHandle("AlexeySmirnov", "GitHub", "user:alexeysmirnov");
+    assert(!h2.empty());
+
+    std::cout << "[PASS] TestFuzzyFioAndReverseIdentity\n";
+}
+
+void TestDatasetsBreachesAndPerformance() {
+    datasets::ClearAllDatasets();
+    assert(datasets::LoadSyntheticDemoDataset());
+    auto list0 = datasets::ListImportedDatasets();
+    assert(list0.size() >= 2);
+    assert(!list0[0].sha256_hash.empty());
+
+    std::string err;
+    const std::string csv_data =
+        "full_name,phone,email,username,organization,city,home_address,passport\n"
+        "Алексей Иванов,+79165550111,a.ivanov@corp.example,aivanov,AlphaTech,Москва,ул. Пример 1,4500 111222\n"
+        "Александр Иванов,+79165550111,sasha.ivanov@mail.example,sivanov,BetaLab,Москва,ул. Пример 2,4500 333444\n"
+        "Алексей Иванов,+79165550111,a.ivanov@corp.example,aivanov,AlphaTech,Москва,ул. Пример 1,4500 111222\n";
+    assert(datasets::ImportDatasetFromContent("test_csv", "csv", csv_data, "mem://csv", true, false, &err));
+
+    const std::string json_data =
+        "[{\"name\":\"Мария Соколова\",\"email\":\"m.sokolova@corp.example\",\"phone\":\"+79165550222\",\"company\":\"AlphaTech\",\"city\":\"Минск\"}]";
+    assert(datasets::ImportDatasetFromContent("test_json", "json", json_data, "mem://json", true, true, &err));
+
+    const std::string sql_data =
+        "INSERT INTO users (full_name, phone, email, username, org, city) VALUES ('Дмитрий Орлов', '+79165550333', 'd.orlov@corp.example', 'dorlov', 'AlphaTech', 'Казань');\n";
+    assert(datasets::ImportDatasetFromContent("test_sql", "sql", sql_data, "mem://sql", true, false, &err));
+
+    const std::string txt_data =
+        "Сергей Волков | +79165550444 | s.volkov@corp.example | svolkov | GammaSec | Санкт-Петербург\n";
+    assert(datasets::ImportDatasetFromContent("test_txt", "txt", txt_data, "mem://txt", true, false, &err));
+
+    auto ds_all = datasets::ListImportedDatasets();
+    bool saw_redacted_and_dup = false;
+    for (const auto& d : ds_all) {
+        if (d.name == "test_csv") {
+            assert(d.redacted_sensitive_cols >= 2);
+            assert(d.duplicate_rows >= 1);
+            saw_redacted_and_dup = true;
+        }
+    }
+    assert(saw_redacted_and_dup);
+
+    auto rev_cands = datasets::ExtractCandidateNamesForIdentifier("+79165550111", TargetKind::Phone, "phone:+79165550111");
+    assert(rev_cands.size() >= 2);
+
+    auto fio_hits = datasets::SearchDatasetsByFio("Иванов Алексей", 65);
+    assert(!fio_hits.empty());
+
+    auto isects = datasets::ComputeDatasetIntersections();
+    assert(!isects.empty());
+    auto reps = datasets::FindRepeatedIdentifiers(20);
+    assert(!reps.empty());
+
+    ScanSession cache_s;
+    cache_s.target = "cache_probe";
+    cache_s.kind = TargetKind::Username;
+    datasets::ClearSessionCache();
+    datasets::StoreCachedSession(cache_s);
+    assert(datasets::GetCachedSessionCount() == 1);
+    ScanSession cache_out;
+    assert(datasets::TryGetCachedSession(TargetKind::Username, "cache_probe", cache_out));
+    assert(cache_out.target == "cache_probe");
+    datasets::ClearSessionCache();
+    assert(datasets::GetCachedSessionCount() == 0);
+
+    std::string big_csv = "full_name,phone,email,username,organization,city\n";
+    big_csv.reserve(200000);
+    for (int i = 0; i < 2500; ++i) {
+        big_csv += "Иван Петров_" + std::to_string(i) + ",+7999" + std::to_string(1000000 + i) +
+                   ",user" + std::to_string(i) + "@example.org,u" + std::to_string(i) + ",Org" + std::to_string(i % 20) + ",Москва\n";
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    assert(datasets::ImportDatasetFromContent("perf_2500", "csv", big_csv, "mem://perf", true, false, &err));
+    auto perf_hits = datasets::SearchDatasetsByIdentifier("+79991001234", TargetKind::Phone);
+    auto perf_fio = datasets::SearchDatasetsByFio("Иван Петров", 60);
+    const auto t1 = std::chrono::steady_clock::now();
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    assert(!perf_hits.empty());
+    assert(!perf_fio.empty());
+    assert(ms < 1500);
+    datasets::ClearAllDatasets();
+    std::cout << "[PASS] TestDatasetsBreachesAndPerformance (2500 rows in " << ms << " ms)\n";
+}
+
+void TestGraphAnalyticsTimelineContradictions() {
+    std::vector<graph::AnalyticsNodeRef> nodes = {
+        {"phone:+79165550111", "+79165550111", "Phone", "Input", 0},
+        {"name:alexey", "Алексей Иванов", "Person", "Dataset", 1},
+        {"org:alphatech", "AlphaTech", "Organization", "Dataset", 2},
+        {"email:a@corp", "a@corp", "Email", "Dataset", 1},
+        {"breach:testdb", "TestDB", "SecurityIncident", "Breach", 2},
+        {"city:moscow", "Москва", "Location", "Geo", 1}
+    };
+    std::vector<graph::AnalyticsEdgeRef> edges = {
+        {0, 1, "Возможное имя", "possible_identity", "Dataset", 84},
+        {1, 2, "Организация", "org_affiliation", "Dataset", 85},
+        {0, 3, "Email", "direct_attribute", "Dataset", 90},
+        {3, 4, "Утечка", "incident_mention", "Breach", 82},
+        {1, 4, "Утечка", "incident_mention", "Breach", 80},
+        {0, 5, "Регион", "location_ref", "Phone", 75}
+    };
+
+    auto rep = graph::AnalyzeGraphStructure(nodes, edges);
+    assert(rep.total_nodes == 6);
+    assert(rep.total_edges == 6);
+    assert(rep.cluster_count == 1);
+    assert(!rep.top_nodes.empty());
+
+    auto path = graph::FindShortestPath(nodes.size(), edges, 5, 2);
+    assert(path.found);
+    assert(path.node_indices.front() == 5 && path.node_indices.back() == 2);
+    assert(path.edge_indices.size() == 3);
+
+    auto cmp = graph::CompareGraphEntities(nodes, edges, 0, 4);
+    assert(!cmp.common_neighbors.empty());
+    assert(cmp.shared_cluster >= 0);
+
+    ScanSession s;
+    s.timestamp = "2026-12-07 12:00:00";
+    s.has_phone = true;
+    s.phone.region = "Москва";
+    s.has_email = true;
+    s.email.gravatar_location = "Санкт-Петербург";
+    GeoLocationClue g1;
+    g1.place_name = "Москва";
+    g1.source_label = "Phone (RU)";
+    GeoLocationClue g2;
+    g2.place_name = "Санкт-Петербург";
+    g2.source_label = "Gravatar";
+    s.geo_clues.push_back(g1);
+    s.geo_clues.push_back(g2);
+    EmailBreachRecord br;
+    br.source = "ExampleBreach";
+    br.date = "2024-05-10";
+    s.email.breaches.push_back(br);
+
+    auto tl = graph::BuildSessionTimeline(s);
+    assert(!tl.empty());
+    auto ctr = graph::DetectSessionContradictions(s);
+    assert(!ctr.empty());
+
+    std::cout << "[PASS] TestGraphAnalyticsTimelineContradictions\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -886,6 +1071,9 @@ int main(int argc, char** argv) {
     TestUsernameEvaluation();
     TestImageAndCropMatcher();
     TestNameOsint();
+    TestFuzzyFioAndReverseIdentity();
+    TestDatasetsBreachesAndPerformance();
+    TestGraphAnalyticsTimelineContradictions();
     TestTelegramOsint();
     TestEmailOsint();
     TestGeoIntOsint();
