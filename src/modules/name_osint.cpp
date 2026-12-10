@@ -149,7 +149,20 @@ bool IsBlacklistedWord(std::string_view low) {
         "директор", "купить", "продам", "работа", "вакансия", "тест", "пользователь",
         "удален", "удалён", "аноним", "связь", "контакт", "контакты", "помощь",
         "россия", "беларусь", "украина", "казахстан", "москва", "минск", "киев",
-        "санкт-петербург", "петербург", "питер", "алматы", "астана", "варшава", "дубай"
+        "санкт-петербург", "петербург", "питер", "алматы", "астана", "варшава", "дубай",
+        "digital", "labs", "global", "capital", "world", "blog", "radio", "music",
+        "video", "photo", "games", "gaming", "sport", "auto", "moto", "home", "house",
+        "realty", "travel", "food", "coffee", "bar", "app", "pro", "top", "best",
+        "real", "true", "free", "new", "old", "big", "dark", "red", "blue", "black",
+        "white", "gold", "silver", "cyber", "hack", "hacker", "ghost", "shadow",
+        "wolf", "fox", "cat", "dog", "bear", "dragon", "king", "queen", "lord",
+        "master", "gamer", "coder", "ninja", "guru", "star", "fire", "ice", "storm",
+        "moon", "sun", "sky", "wiki", "botnet", "cloud", "server", "network", "system",
+        "software", "design", "art", "film", "movie", "book", "books", "tech", "code",
+        "блог", "радио", "музыка", "видео", "фото", "игры", "спорт", "авто", "дом",
+        "недвижимость", "еда", "кофе", "бар", "лучший", "новый", "старый", "черный",
+        "белый", "красный", "синий", "кибер", "волк", "лис", "кот", "король", "мастер",
+        "дизайн", "искусство", "кино", "книги", "техника", "код", "система", "облако"
     };
     for (const char* w : kStop) {
         if (low == w) return true;
@@ -760,13 +773,53 @@ int ComputeFioMatchScore(
     return std::clamp(final_score, 0, 100);
 }
 
-bool ValidateHumanName(std::string_view raw_text, NameCandidate& out_candidate, bool allow_single_part) {
+std::string StripEmojiAndDecorations(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size();) {
+        const unsigned char b = static_cast<unsigned char>(raw[i]);
+        if (b < 0x80) {
+            if (b == '|' || b == '/' || b == '\\' || b == '~' || b == '*' || b == '#') {
+                out.push_back(' ');
+            } else {
+                out.push_back(static_cast<char>(b));
+            }
+            ++i;
+        } else if ((b == 0xD0 || b == 0xD1) && i + 1 < raw.size()) {
+            out.push_back(static_cast<char>(b));
+            out.push_back(raw[i + 1]);
+            i += 2;
+        } else if ((b & 0xE0) == 0xC0 && i + 1 < raw.size()) {
+            out.push_back(static_cast<char>(b));
+            out.push_back(raw[i + 1]);
+            i += 2;
+        } else if ((b & 0xF0) == 0xE0 && i + 2 < raw.size()) {
+            out.push_back(' ');
+            i += 3;
+        } else if ((b & 0xF8) == 0xF0 && i + 3 < raw.size()) {
+            out.push_back(' ');
+            i += 4;
+        } else {
+            ++i;
+        }
+    }
+    return utils::Trim(out);
+}
+
+bool ValidateHumanName(
+    std::string_view raw_text,
+    NameCandidate& out_candidate,
+    bool allow_single_part,
+    bool from_structured_profile) {
     out_candidate = NameCandidate{};
-    std::string cleaned = utils::Trim(raw_text);
-    const size_t lt = cleaned.find('<');
-    if (lt != std::string::npos) cleaned = utils::Trim(cleaned.substr(0, lt));
-    const size_t par = cleaned.find('(');
-    if (par != std::string::npos && par > 2) cleaned = utils::Trim(cleaned.substr(0, par));
+    std::string raw_head = utils::Trim(raw_text);
+    for (std::string_view sep : {"|", " / ", " - ", " — ", " – ", " • ", "<", "(", "["}) {
+        const size_t sp = raw_head.find(sep);
+        if (sp != std::string::npos && sp > 2) {
+            raw_head = utils::Trim(raw_head.substr(0, sp));
+        }
+    }
+    std::string cleaned = StripEmojiAndDecorations(raw_head);
     if (cleaned.empty() || cleaned.size() > 76) return false;
 
     std::vector<std::string> tokens = SplitCleanWords(cleaned);
@@ -778,7 +831,7 @@ bool ValidateHumanName(std::string_view raw_text, NameCandidate& out_candidate, 
             out_candidate.full_name = TitleCaseToken(tokens[0]);
             if (IsKnownFirstName(low)) out_candidate.first_name = out_candidate.full_name;
             else out_candidate.last_name = out_candidate.full_name;
-            out_candidate.confidence_pct = 72;
+            out_candidate.confidence_pct = 68;
             out_candidate.validated = true;
             out_candidate.obtained_at = utils::NowTimestamp();
             return true;
@@ -805,17 +858,22 @@ bool ValidateHumanName(std::string_view raw_text, NameCandidate& out_candidate, 
             last_n = TitleCaseToken(tokens[0]);
             first_n = TitleCaseToken(tokens[1]);
             mid_n = TitleCaseToken(tokens[2]);
-            score = 92;
+            score = 94;
         } else if (HasPatronymicSuffix(l2) && !IsBlacklistedWord(l1)) {
             last_n = TitleCaseToken(tokens[0]);
             first_n = TitleCaseToken(tokens[1]);
             mid_n = TitleCaseToken(tokens[2]);
-            score = 84;
+            score = 86;
         } else if (IsKnownFirstName(l0) && !IsBlacklistedWord(l2)) {
             first_n = TitleCaseToken(tokens[0]);
             mid_n = TitleCaseToken(tokens[1]);
             last_n = TitleCaseToken(tokens[2]);
-            score = 80;
+            score = 82;
+        } else if (from_structured_profile && tokens[0].size() >= 2 && tokens[1].size() >= 2 && tokens[2].size() >= 2) {
+            first_n = TitleCaseToken(tokens[0]);
+            mid_n = TitleCaseToken(tokens[1]);
+            last_n = TitleCaseToken(tokens[2]);
+            score = 76;
         } else {
             return false;
         }
@@ -838,15 +896,21 @@ bool ValidateHumanName(std::string_view raw_text, NameCandidate& out_candidate, 
         } else if (fn0 && !fn1 && tokens[1].size() >= 3) {
             first_n = TitleCaseToken(tokens[0]);
             last_n = TitleCaseToken(tokens[1]);
-            score = 78;
+            score = 80;
         } else if (fn1 && !fn0 && tokens[0].size() >= 3) {
             last_n = TitleCaseToken(tokens[0]);
             first_n = TitleCaseToken(tokens[1]);
-            score = 76;
+            score = 78;
         } else if (fn0 && fn1) {
             first_n = TitleCaseToken(tokens[0]);
             last_n = TitleCaseToken(tokens[1]);
-            score = 74;
+            score = 75;
+        } else if (from_structured_profile && tokens[0].size() >= 3 && tokens[1].size() >= 3) {
+            const bool same_script = (ContainsCyrillic(tokens[0]) == ContainsCyrillic(tokens[1]));
+            if (!same_script) return false;
+            first_n = TitleCaseToken(tokens[0]);
+            last_n = TitleCaseToken(tokens[1]);
+            score = (sur1 || sur0) ? 84 : 76;
         } else {
             return false;
         }
@@ -861,7 +925,7 @@ bool ValidateHumanName(std::string_view raw_text, NameCandidate& out_candidate, 
         out_candidate.full_name = first_n + " " + last_n;
     }
     out_candidate.confidence_pct = score;
-    out_candidate.validated = (score >= 70);
+    out_candidate.validated = (score >= 68);
     out_candidate.obtained_at = utils::NowTimestamp();
     return out_candidate.validated;
 }
@@ -955,6 +1019,47 @@ std::vector<NameCandidate> InferValidNamesFromHandle(
                 MergeCandidateName(res, std::move(cand));
                 return res;
             }
+            if (camel_parts[0].size() == 1 && camel_parts[1].size() >= 5 && HasSurnameSuffix(camel_parts[1])) {
+                NameCandidate ic;
+                ic.first_name = TitleCaseToken(camel_parts[0]) + ".";
+                ic.last_name = TitleCaseToken(camel_parts[1]);
+                ic.full_name = ic.last_name + " " + ic.first_name;
+                ic.source_label = std::string(source_label);
+                ic.parent_key = std::string(parent_key);
+                ic.obtained_at = ts;
+                ic.match_basis = "Инициал + фамилия в идентификаторе";
+                ic.confidence_pct = 66;
+                ic.validated = true;
+                MergeCandidateName(res, std::move(ic));
+                return res;
+            }
+            if (camel_parts[1].size() == 1 && camel_parts[0].size() >= 5 && HasSurnameSuffix(camel_parts[0])) {
+                NameCandidate ic;
+                ic.first_name = TitleCaseToken(camel_parts[1]) + ".";
+                ic.last_name = TitleCaseToken(camel_parts[0]);
+                ic.full_name = ic.last_name + " " + ic.first_name;
+                ic.source_label = std::string(source_label);
+                ic.parent_key = std::string(parent_key);
+                ic.obtained_at = ts;
+                ic.match_basis = "Фамилия + инициал в идентификаторе";
+                ic.confidence_pct = 66;
+                ic.validated = true;
+                MergeCandidateName(res, std::move(ic));
+                return res;
+            }
+        }
+    } else if (camel_parts.size() == 3) {
+        if (!IsBlacklistedWord(camel_parts[0]) && !IsBlacklistedWord(camel_parts[2]) && camel_parts[1].size() == 1) {
+            NameCandidate cand;
+            if (ValidateHumanName(camel_parts[0] + " " + camel_parts[2], cand)) {
+                cand.source_label = std::string(source_label);
+                cand.parent_key = std::string(parent_key);
+                cand.obtained_at = ts;
+                cand.match_basis = "Разбор идентификатора (имя + инициал + фамилия)";
+                cand.confidence_pct = std::min(76, cand.confidence_pct);
+                MergeCandidateName(res, std::move(cand));
+                return res;
+            }
         }
     }
 
@@ -997,6 +1102,19 @@ std::vector<NameCandidate> InferValidNamesFromHandle(
                 }
             }
         }
+    }
+    if (res.empty() && alpha_only.size() >= 5 && alpha_only.size() <= 18 &&
+        !IsBlacklistedWord(alpha_only) && HasSurnameSuffix(alpha_only)) {
+        NameCandidate sc;
+        sc.last_name = TitleCaseToken(alpha_only);
+        sc.full_name = sc.last_name + " (" + TransliterateLatinToCyrillic(sc.last_name) + ")";
+        sc.source_label = std::string(source_label);
+        sc.parent_key = std::string(parent_key);
+        sc.obtained_at = ts;
+        sc.match_basis = "Фамилия в никнейме / логине";
+        sc.confidence_pct = 62;
+        sc.validated = true;
+        MergeCandidateName(res, std::move(sc));
     }
     return res;
 }
@@ -1137,17 +1255,36 @@ FullNameIntel AnalyzeFullName(
     opts.cancel_flag = cancel_flag;
 
     HttpRequestOptions wiki_opts = opts;
-    wiki_opts.user_agent = "OSINT-Search/2.1 (desktop-recon)";
+    wiki_opts.user_agent = "OSINT-Search/2.5 (desktop-recon)";
 
     const std::string q_en = out.normalized_en.empty() ? out.query : out.normalized_en;
+    const std::string q_short_ru = (!out.first_name.empty() && !out.last_name.empty())
+        ? (out.first_name + " " + out.last_name)
+        : (out.normalized_ru.empty() ? q_en : out.normalized_ru);
     const std::string q_primary = out.normalized_ru.empty() ? q_en : out.normalized_ru;
+    const bool has_cyr = ContainsCyrillic(q_short_ru) || ContainsCyrillic(out.query);
+    std::string q_alt_en;
+    for (const auto& tv : out.translit_variants) {
+        if (!tv.empty() && utils::ToLowerAscii(tv) != utils::ToLowerAscii(q_en)) {
+            q_alt_en = tv;
+            break;
+        }
+    }
 
-    std::string gh_body;
-    std::string gh_commit_body;
-    std::string bsky_body;
-    std::string mast_body;
-    std::string so_body;
-    std::string dm_body;
+    std::string gh_body_en;
+    std::string gh_body_ru;
+    std::string gh_commit_en;
+    std::string gh_commit_ru;
+    std::string habr_body_ru;
+    std::string habr_body_en;
+    std::string bsky_body_en;
+    std::string bsky_body_ru;
+    std::string mast_body_en;
+    std::string mast_body_ru;
+    std::string so_body_en;
+    std::string so_body_ru;
+    std::string openalex_body;
+    std::string openlib_body;
     std::string hn_body;
     std::string orcid_body;
     std::string wiki_body;
@@ -1155,37 +1292,94 @@ FullNameIntel AnalyzeFullName(
     std::string crossref_body;
     std::string npm_body;
 
+    struct TgProbeRes {
+        std::string handle;
+        std::string title;
+        std::string desc;
+        std::string url;
+    };
+    std::vector<TgProbeRes> tg_probes(std::min<size_t>(out.handle_variants.size(), 4));
+
     std::vector<std::thread> workers;
     workers.emplace_back([&]() {
-        HttpResponse r = HttpGet("https://api.github.com/search/users?q=" + utils::UrlEncode(q_en) + "&per_page=5", opts);
-        if (r.ok && r.status_code == 200) gh_body = std::move(r.body);
+        HttpResponse r = HttpGet("https://api.github.com/search/users?q=" + utils::UrlEncode(q_en + " in:name") + "&per_page=5", opts);
+        if (r.ok && r.status_code == 200) gh_body_en = std::move(r.body);
     });
+    if (has_cyr || !q_alt_en.empty()) {
+        workers.emplace_back([&]() {
+            const std::string q2 = has_cyr ? q_short_ru : q_alt_en;
+            HttpResponse r = HttpGet("https://api.github.com/search/users?q=" + utils::UrlEncode(q2 + " in:name") + "&per_page=4", opts);
+            if (r.ok && r.status_code == 200) gh_body_ru = std::move(r.body);
+        });
+    }
     workers.emplace_back([&]() {
         HttpRequestOptions c_opts = opts;
         c_opts.accept = "application/vnd.github+json";
         HttpResponse r = HttpGet(
             "https://api.github.com/search/commits?q=" + utils::UrlEncode("author-name:\"" + q_en + "\"") + "&per_page=4",
             c_opts);
-        if (r.ok && r.status_code == 200) gh_commit_body = std::move(r.body);
+        if (r.ok && r.status_code == 200) gh_commit_en = std::move(r.body);
     });
+    if (has_cyr) {
+        workers.emplace_back([&]() {
+            HttpRequestOptions c_opts = opts;
+            c_opts.accept = "application/vnd.github+json";
+            HttpResponse r = HttpGet(
+                "https://api.github.com/search/commits?q=" + utils::UrlEncode("author-name:\"" + q_short_ru + "\"") + "&per_page=4",
+                c_opts);
+            if (r.ok && r.status_code == 200) gh_commit_ru = std::move(r.body);
+        });
+    }
+    workers.emplace_back([&]() {
+        HttpResponse r = HttpGet("https://habr.com/kek/v2/users/search?q=" + utils::UrlEncode(q_short_ru) + "&page=1", opts);
+        if (r.ok && r.status_code == 200) habr_body_ru = std::move(r.body);
+    });
+    if (utils::ToLowerAscii(q_en) != utils::ToLowerAscii(q_short_ru)) {
+        workers.emplace_back([&]() {
+            HttpResponse r = HttpGet("https://habr.com/kek/v2/users/search?q=" + utils::UrlEncode(q_en) + "&page=1", opts);
+            if (r.ok && r.status_code == 200) habr_body_en = std::move(r.body);
+        });
+    }
     workers.emplace_back([&]() {
         HttpResponse r = HttpGet("https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors?q=" + utils::UrlEncode(q_en) + "&limit=5", opts);
-        if (r.ok && r.status_code == 200) bsky_body = std::move(r.body);
+        if (r.ok && r.status_code == 200) bsky_body_en = std::move(r.body);
     });
+    if (has_cyr) {
+        workers.emplace_back([&]() {
+            HttpResponse r = HttpGet("https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors?q=" + utils::UrlEncode(q_short_ru) + "&limit=5", opts);
+            if (r.ok && r.status_code == 200) bsky_body_ru = std::move(r.body);
+        });
+    }
     workers.emplace_back([&]() {
         HttpResponse r = HttpGet("https://mastodon.social/api/v2/search?q=" + utils::UrlEncode(q_en) + "&type=accounts&limit=5", opts);
-        if (r.ok && r.status_code == 200) mast_body = std::move(r.body);
+        if (r.ok && r.status_code == 200) mast_body_en = std::move(r.body);
     });
+    if (has_cyr) {
+        workers.emplace_back([&]() {
+            HttpResponse r = HttpGet("https://mastodon.social/api/v2/search?q=" + utils::UrlEncode(q_short_ru) + "&type=accounts&limit=5", opts);
+            if (r.ok && r.status_code == 200) mast_body_ru = std::move(r.body);
+        });
+    }
     workers.emplace_back([&]() {
         HttpResponse r = HttpGet("https://api.stackexchange.com/2.3/users?order=desc&sort=reputation&inname=" + utils::UrlEncode(q_en) + "&site=stackoverflow&pagesize=4", opts);
-        if (r.ok && r.status_code == 200) so_body = std::move(r.body);
+        if (r.ok && r.status_code == 200) so_body_en = std::move(r.body);
+    });
+    if (has_cyr) {
+        workers.emplace_back([&]() {
+            HttpResponse r = HttpGet("https://api.stackexchange.com/2.3/users?order=desc&sort=reputation&inname=" + utils::UrlEncode(q_short_ru) + "&site=ru.stackoverflow&pagesize=5", opts);
+            if (r.ok && r.status_code == 200) so_body_ru = std::move(r.body);
+        });
+    }
+    workers.emplace_back([&]() {
+        HttpResponse r = HttpGet("https://api.openalex.org/authors?search=" + utils::UrlEncode(q_en) + "&per-page=5", wiki_opts);
+        if (r.ok && r.status_code == 200) openalex_body = std::move(r.body);
     });
     workers.emplace_back([&]() {
-        HttpResponse r = HttpGet("https://api.dailymotion.com/users?search=" + utils::UrlEncode(q_en) + "&limit=4", opts);
-        if (r.ok && r.status_code == 200) dm_body = std::move(r.body);
+        HttpResponse r = HttpGet("https://openlibrary.org/search/authors.json?q=" + utils::UrlEncode(q_en) + "&limit=4", wiki_opts);
+        if (r.ok && r.status_code == 200) openlib_body = std::move(r.body);
     });
     workers.emplace_back([&]() {
-        HttpResponse r = HttpGet("https://hn.algolia.com/api/v1/search?query=" + utils::UrlEncode(q_en) + "&hitsPerPage=4", opts);
+        HttpResponse r = HttpGet("https://hn.algolia.com/api/v1/search?query=" + utils::UrlEncode("\"" + q_en + "\"") + "&hitsPerPage=4", opts);
         if (r.ok && r.status_code == 200) hn_body = std::move(r.body);
     });
     workers.emplace_back([&]() {
@@ -1195,16 +1389,17 @@ FullNameIntel AnalyzeFullName(
         if (r.ok && r.status_code == 200) orcid_body = std::move(r.body);
     });
     workers.emplace_back([&]() {
-        const std::string wk_host = ContainsCyrillic(q_primary) ? "ru.wikipedia.org" : "en.wikipedia.org";
+        const std::string wk_host = has_cyr ? "ru.wikipedia.org" : "en.wikipedia.org";
         HttpResponse r = HttpGet(
-            "https://" + wk_host + "/w/api.php?action=query&list=search&srsearch=" + utils::UrlEncode(q_primary) + "&format=json&srlimit=3",
+            "https://" + wk_host + "/w/api.php?action=query&list=search&srsearch=" + utils::UrlEncode(q_short_ru) + "&format=json&srlimit=4",
             wiki_opts);
         if (r.ok && r.status_code == 200) wiki_body = std::move(r.body);
     });
     workers.emplace_back([&]() {
-        const std::string lang = ContainsCyrillic(q_primary) ? "ru" : "en";
+        const std::string lang = has_cyr ? "ru" : "en";
+        const std::string wd_q = has_cyr ? q_short_ru : q_en;
         HttpResponse r = HttpGet(
-            "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=" + utils::UrlEncode(q_en) +
+            "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=" + utils::UrlEncode(wd_q) +
             "&language=" + lang + "&format=json&limit=4",
             wiki_opts);
         if (r.ok && r.status_code == 200) wikidata_body = std::move(r.body);
@@ -1221,215 +1416,360 @@ FullNameIntel AnalyzeFullName(
             opts);
         if (r.ok && r.status_code == 200) npm_body = std::move(r.body);
     });
+    workers.emplace_back([&]() {
+        HttpRequestOptions tg_opts = opts;
+        tg_opts.timeout_ms = std::min(settings.timeout_ms, 3500);
+        for (size_t hi = 0; hi < tg_probes.size(); ++hi) {
+            if (cancel_flag && cancel_flag->load()) break;
+            std::string h = out.handle_variants[hi];
+            std::string clean_h;
+            for (char ch : h) {
+                if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_') clean_h.push_back(ch);
+            }
+            if (clean_h.size() < 5) continue;
+            const std::string url = "https://t.me/" + clean_h;
+            HttpResponse tr = HttpGet(url, tg_opts);
+            if (!tr.ok || tr.status_code != 200) continue;
+            const std::string ttl = utils::ExtractMetaContent(tr.body, "og:title");
+            const std::string desc = utils::ExtractMetaContent(tr.body, "og:description");
+            if (ttl.empty() || utils::ContainsInsensitive(ttl, "Telegram: Contact @" + clean_h) ||
+                utils::ContainsInsensitive(ttl, "Telegram Messenger")) {
+                continue;
+            }
+            tg_probes[hi] = {clean_h, utils::SanitizeSingleLine(ttl, 90), utils::SanitizeSingleLine(desc, 140), url};
+        }
+    });
 
     for (auto& w : workers) {
         if (w.joinable()) w.join();
     }
 
     auto score_vs_query = [&](std::string_view cand, std::string& basis) -> int {
+        if (cand.empty()) return 0;
         int best = ComputeFioMatchScore(out.query, cand, &basis);
-        if (!out.normalized_en.empty() && out.normalized_en != out.query) {
+        auto try_q = [&](std::string_view qv) {
+            if (qv.empty()) return;
             std::string b2;
-            const int s2 = ComputeFioMatchScore(out.normalized_en, cand, &b2);
+            const int s2 = ComputeFioMatchScore(qv, cand, &b2);
             if (s2 > best) {
                 best = s2;
                 basis = b2;
             }
-        }
+        };
+        try_q(q_short_ru);
+        try_q(q_en);
+        try_q(q_alt_en);
         return best;
     };
 
-    std::string top_gh_login;
-    if (!gh_body.empty()) {
-        auto j = nlohmann::json::parse(gh_body, nullptr, false);
-        if (j.is_object() && j.contains("items") && j["items"].is_array()) {
-            for (const auto& item : j["items"]) {
-                if (!item.is_object()) continue;
-                const std::string login = jutil::GetStr(item, "login", 64);
-                const std::string url = jutil::GetStr(item, "html_url", 180);
-                if (!login.empty()) {
-                    if (top_gh_login.empty()) top_gh_login = login;
-                    PushUniqStr(out.github_matches, login + " (" + url + ")", 6);
-                    std::string basis;
-                    int sim = std::max(64, score_vs_query(login, basis));
-                    if (basis.empty()) basis = "Индекс GitHub Users";
-                    PushRankedMatch(out.ranked_matches, {
-                        out.normalized_en.empty() ? login : out.normalized_en,
-                        "Публичный аккаунт", "GitHub Users API", "Официальный API",
-                        "@" + login, url, "", "", now_ts, basis, sim, std::min(90, sim), false
-                    });
-                }
+    std::vector<std::string> gh_logins;
+    auto collect_gh_logins = [&](const std::string& body) {
+        if (body.empty()) return;
+        auto j = nlohmann::json::parse(body, nullptr, false);
+        if (!j.is_object() || !j.contains("items") || !j["items"].is_array()) return;
+        for (const auto& item : j["items"]) {
+            if (!item.is_object()) continue;
+            const std::string login = jutil::GetStr(item, "login", 64);
+            const std::string url = jutil::GetStr(item, "html_url", 180);
+            if (login.empty()) continue;
+            PushUniqStr(out.github_matches, login + " (" + url + ")", 8);
+            bool exists = false;
+            for (const auto& ex : gh_logins) {
+                if (utils::ToLowerAscii(ex) == utils::ToLowerAscii(login)) exists = true;
             }
+            if (!exists && gh_logins.size() < 4) gh_logins.push_back(login);
         }
-    }
+    };
+    collect_gh_logins(gh_body_en);
+    collect_gh_logins(gh_body_ru);
 
-    if (!gh_commit_body.empty()) {
-        auto jc = nlohmann::json::parse(gh_commit_body, nullptr, false);
-        if (jc.is_object() && jc.contains("items") && jc["items"].is_array()) {
-            for (const auto& item : jc["items"]) {
-                if (!item.is_object() || !item.contains("commit") || !item["commit"].is_object()) continue;
-                const auto& cobj = item["commit"];
-                if (!cobj.contains("author") || !cobj["author"].is_object()) continue;
-                const std::string aname = jutil::GetStr(cobj["author"], "name", 80);
-                const std::string aem = utils::ToLowerAscii(jutil::GetStr(cobj["author"], "email", 120));
-                std::string login;
-                std::string html_url = jutil::GetStr(item, "html_url", 180);
-                if (item.contains("author") && item["author"].is_object()) {
-                    login = jutil::GetStr(item["author"], "login", 64);
-                }
-                std::string repo;
-                if (item.contains("repository") && item["repository"].is_object()) {
-                    repo = jutil::GetStr(item["repository"], "full_name", 100);
-                }
-                if (!aem.empty() && aem.find('@') != std::string::npos && !utils::ContainsInsensitive(aem, "noreply")) {
-                    PushUniqStr(out.extracted_emails, aem, 10);
-                }
-                std::string basis;
-                const int sim = std::max(72, score_vs_query(aname, basis));
-                if (!aname.empty()) {
-                    PushRankedMatch(out.ranked_matches, {
-                        aname, "Публичный разработчик", "GitHub Commits API", "Официальный API",
-                        !login.empty() ? ("@" + login) : aem, html_url, repo, "", now_ts,
-                        basis.empty() ? "Автор публичного коммита" : basis, sim, std::min(94, sim), false
-                    });
+    if (!gh_logins.empty() && !(cancel_flag && cancel_flag->load())) {
+        std::vector<std::string> prof_bodies(gh_logins.size());
+        std::vector<std::string> ev_bodies(std::min<size_t>(gh_logins.size(), 2));
+        std::vector<std::thread> gworkers;
+        for (size_t i = 0; i < gh_logins.size(); ++i) {
+            gworkers.emplace_back([&, i]() {
+                HttpResponse rp = HttpGet("https://api.github.com/users/" + utils::UrlEncode(gh_logins[i]), opts);
+                if (rp.ok && rp.status_code == 200) prof_bodies[i] = std::move(rp.body);
+            });
+        }
+        for (size_t i = 0; i < ev_bodies.size(); ++i) {
+            gworkers.emplace_back([&, i]() {
+                HttpResponse re = HttpGet("https://api.github.com/users/" + utils::UrlEncode(gh_logins[i]) + "/events/public?per_page=8", opts);
+                if (re.ok && re.status_code == 200) ev_bodies[i] = std::move(re.body);
+            });
+        }
+        for (auto& gw : gworkers) {
+            if (gw.joinable()) gw.join();
+        }
+        for (size_t i = 0; i < gh_logins.size(); ++i) {
+            const std::string& login = gh_logins[i];
+            const std::string url = "https://github.com/" + login;
+            std::string nm, loc, em, comp, bio;
+            if (!prof_bodies[i].empty()) {
+                auto jp = nlohmann::json::parse(prof_bodies[i], nullptr, false);
+                if (jp.is_object()) {
+                    nm = jutil::GetStr(jp, "name", 90);
+                    loc = jutil::GetStr(jp, "location", 80);
+                    em = jutil::GetStr(jp, "email", 100);
+                    comp = jutil::GetStr(jp, "company", 80);
+                    bio = jutil::GetStr(jp, "bio", 140);
                 }
             }
-        }
-    }
-
-    if (!top_gh_login.empty() && !(cancel_flag && cancel_flag->load())) {
-        HttpResponse rp = HttpGet("https://api.github.com/users/" + utils::UrlEncode(top_gh_login), opts);
-        if (rp.ok && rp.status_code == 200) {
-            auto jp = nlohmann::json::parse(rp.body, nullptr, false);
-            if (jp.is_object()) {
-                const std::string loc = jutil::GetStr(jp, "location", 80);
-                const std::string em = jutil::GetStr(jp, "email", 100);
-                const std::string comp = jutil::GetStr(jp, "company", 80);
-                const std::string nm = jutil::GetStr(jp, "name", 80);
-                if (!loc.empty()) PushUniqStr(out.extracted_locations, loc, 8);
-                if (!em.empty()) PushUniqStr(out.extracted_emails, em, 10);
-                if (!comp.empty()) PushUniqStr(out.extracted_orgs, comp, 10);
-                if (!nm.empty()) {
-                    std::string basis;
-                    const int sim = std::max(70, score_vs_query(nm, basis));
-                    PushRankedMatch(out.ranked_matches, {
-                        nm, "Публичный профиль", "GitHub Profile API", "Официальный API",
-                        "@" + top_gh_login, "https://github.com/" + top_gh_login, comp, loc, now_ts,
-                        basis.empty() ? "Профиль GitHub" : basis, sim, std::min(95, sim), false
-                    });
-                }
+            if (!loc.empty()) PushUniqStr(out.extracted_locations, loc, 10);
+            if (!em.empty() && em.find('@') != std::string::npos) PushUniqStr(out.extracted_emails, em, 12);
+            if (!comp.empty()) PushUniqStr(out.extracted_orgs, comp, 12);
+            std::string basis;
+            int sim = score_vs_query(nm.empty() ? login : nm, basis);
+            if (sim < 45) {
+                std::string b2;
+                int s2 = score_vs_query(login, b2);
+                if (s2 > sim) { sim = s2; basis = b2; }
+            }
+            if (sim >= 45 || !nm.empty()) {
+                PushRankedMatch(out.ranked_matches, {
+                    nm.empty() ? ("@" + login) : nm, "Профиль GitHub", "GitHub Profile API", "Официальный API",
+                    "@" + login + (em.empty() ? "" : (" | " + em)), url, comp, loc, now_ts,
+                    basis.empty() ? "Поиск GitHub (in:name)" : basis, std::max(sim, 50), std::min(96, std::max(sim, 58)), false
+                });
             }
         }
-        if (!(cancel_flag && cancel_flag->load())) {
-            HttpResponse rr = HttpGet(
-                "https://api.github.com/users/" + utils::UrlEncode(top_gh_login) +
-                "/repos?type=owner&sort=pushed&per_page=2", opts);
-            if (rr.ok && rr.status_code == 200) {
-                auto jr = nlohmann::json::parse(rr.body, nullptr, false);
-                if (jr.is_array()) {
-                    for (const auto& repo : jr) {
-                        if (!repo.is_object() || jutil::GetBool(repo, "fork", false)) continue;
-                        const std::string full_name = jutil::GetStr(repo, "full_name", 120);
-                        if (full_name.empty()) continue;
-                        HttpResponse rc = HttpGet(
-                            "https://api.github.com/repos/" + full_name +
-                            "/commits?author=" + utils::UrlEncode(top_gh_login) + "&per_page=4", opts);
-                        if (rc.ok && rc.status_code == 200) {
-                            auto jcm = nlohmann::json::parse(rc.body, nullptr, false);
-                            if (jcm.is_array()) {
-                                for (const auto& cm : jcm) {
-                                    if (!cm.is_object() || !cm.contains("commit") || !cm["commit"].is_object()) continue;
-                                    const auto& cobj = cm["commit"];
-                                    if (!cobj.contains("author") || !cobj["author"].is_object()) continue;
-                                    const std::string aem = utils::ToLowerAscii(jutil::GetStr(cobj["author"], "email", 120));
-                                    if (!aem.empty() && aem.find('@') != std::string::npos &&
-                                        !utils::ContainsInsensitive(aem, "noreply")) {
-                                        PushUniqStr(out.extracted_emails, aem, 10);
-                                    }
-                                }
-                            }
-                        }
-                        if (out.extracted_emails.size() >= 8) break;
+        for (size_t i = 0; i < ev_bodies.size(); ++i) {
+            if (ev_bodies[i].empty()) continue;
+            auto je = nlohmann::json::parse(ev_bodies[i], nullptr, false);
+            if (!je.is_array()) continue;
+            for (const auto& ev : je) {
+                if (!ev.is_object() || !ev.contains("payload") || !ev["payload"].is_object()) continue;
+                const auto& pl = ev["payload"];
+                if (!pl.contains("commits") || !pl["commits"].is_array()) continue;
+                for (const auto& cm : pl["commits"]) {
+                    if (!cm.is_object() || !cm.contains("author") || !cm["author"].is_object()) continue;
+                    const std::string aem = utils::ToLowerAscii(jutil::GetStr(cm["author"], "email", 120));
+                    if (!aem.empty() && aem.find('@') != std::string::npos && !utils::ContainsInsensitive(aem, "noreply")) {
+                        PushUniqStr(out.extracted_emails, aem, 12);
                     }
                 }
             }
         }
     }
 
-    if (!bsky_body.empty()) {
-        auto j = nlohmann::json::parse(bsky_body, nullptr, false);
-        if (j.is_object() && j.contains("actors") && j["actors"].is_array()) {
-            for (const auto& a : j["actors"]) {
-                if (!a.is_object()) continue;
-                const std::string h = jutil::GetStr(a, "handle", 80);
-                const std::string dn = jutil::GetStr(a, "displayName", 80);
-                if (!h.empty()) {
-                    PushUniqStr(out.social_matches, "Bluesky: " + dn + " (@" + h + ")", 14);
-                    std::string basis;
-                    const int sim = std::max(55, score_vs_query(dn.empty() ? h : dn, basis));
+    auto parse_gh_commits = [&](const std::string& body) {
+        if (body.empty()) return;
+        auto jc = nlohmann::json::parse(body, nullptr, false);
+        if (!jc.is_object() || !jc.contains("items") || !jc["items"].is_array()) return;
+        for (const auto& item : jc["items"]) {
+            if (!item.is_object() || !item.contains("commit") || !item["commit"].is_object()) continue;
+            const auto& cobj = item["commit"];
+            if (!cobj.contains("author") || !cobj["author"].is_object()) continue;
+            const std::string aname = jutil::GetStr(cobj["author"], "name", 80);
+            const std::string aem = utils::ToLowerAscii(jutil::GetStr(cobj["author"], "email", 120));
+            std::string login;
+            std::string html_url = jutil::GetStr(item, "html_url", 180);
+            if (item.contains("author") && item["author"].is_object()) {
+                login = jutil::GetStr(item["author"], "login", 64);
+            }
+            std::string repo;
+            if (item.contains("repository") && item["repository"].is_object()) {
+                repo = jutil::GetStr(item["repository"], "full_name", 100);
+            }
+            if (!aem.empty() && aem.find('@') != std::string::npos && !utils::ContainsInsensitive(aem, "noreply")) {
+                PushUniqStr(out.extracted_emails, aem, 12);
+            }
+            if (!aname.empty()) {
+                std::string basis;
+                const int sim = score_vs_query(aname, basis);
+                if (sim >= 50) {
                     PushRankedMatch(out.ranked_matches, {
-                        dn.empty() ? h : dn, "Публичный аккаунт", "Bluesky API", "Социальная сеть",
-                        "@" + h, "https://bsky.app/profile/" + h, "", "", now_ts,
-                        basis.empty() ? "Поиск Bluesky" : basis, sim, std::min(88, sim), false
+                        aname, "Автор коммита GitHub", "GitHub Commits API", "Официальный API",
+                        !login.empty() ? ("@" + login + (aem.empty() ? "" : (" | " + aem))) : aem, html_url, repo, "", now_ts,
+                        basis.empty() ? "Автор публичного коммита" : basis, sim, std::min(95, sim), false
                     });
                 }
             }
         }
-    }
-    if (!mast_body.empty()) {
-        auto j = nlohmann::json::parse(mast_body, nullptr, false);
-        if (j.is_object() && j.contains("accounts") && j["accounts"].is_array()) {
-            for (const auto& a : j["accounts"]) {
-                if (!a.is_object()) continue;
-                const std::string acct = jutil::GetStr(a, "acct", 80);
-                const std::string dn = jutil::GetStr(a, "display_name", 80);
-                const std::string url = jutil::GetStr(a, "url", 180);
-                if (!acct.empty()) {
-                    PushUniqStr(out.social_matches, "Mastodon: " + dn + " (@" + acct + ")", 14);
-                    std::string basis;
-                    const int sim = std::max(55, score_vs_query(dn.empty() ? acct : dn, basis));
-                    PushRankedMatch(out.ranked_matches, {
-                        dn.empty() ? acct : dn, "Публичный аккаунт", "Mastodon API", "Социальная сеть",
-                        "@" + acct, url, "", "", now_ts,
-                        basis.empty() ? "Поиск Mastodon" : basis, sim, std::min(86, sim), false
-                    });
-                }
+    };
+    parse_gh_commits(gh_commit_en);
+    parse_gh_commits(gh_commit_ru);
+
+    auto parse_habr = [&](const std::string& body) {
+        if (body.empty()) return;
+        auto j = nlohmann::json::parse(body, nullptr, false);
+        if (!j.is_object() || !j.contains("userRefs") || !j["userRefs"].is_object()) return;
+        int added = 0;
+        for (const auto& [alias_key, u] : j["userRefs"].items()) {
+            if (!u.is_object() || added >= 8) continue;
+            const std::string alias = jutil::GetStr(u, "alias", 64);
+            const std::string fn = jutil::GetStr(u, "fullname", 90);
+            const std::string spec = jutil::GetStr(u, "speciality", 90);
+            const std::string url = "https://habr.com/ru/users/" + (alias.empty() ? alias_key : alias) + "/";
+            const std::string disp = fn.empty() ? alias : fn;
+            std::string basis;
+            int sim = score_vs_query(disp, basis);
+            if (sim < 45 && !alias.empty()) {
+                std::string b2;
+                int s2 = score_vs_query(alias, b2);
+                if (s2 > sim) { sim = s2; basis = b2; }
+            }
+            if (sim >= 48) {
+                PushUniqStr(out.social_matches, "Habr: " + disp + " (@" + alias + ")" + (spec.empty() ? "" : (" — " + spec)), 16);
+                PushRankedMatch(out.ranked_matches, {
+                    disp, "Профиль Habr", "Habr Users API", "IT-сообщество СНГ",
+                    "@" + alias, url, spec, "", now_ts,
+                    basis.empty() ? "Совпадение в каталоге Habr" : basis, sim, std::min(93, sim), false
+                });
+                ++added;
             }
         }
+    };
+    parse_habr(habr_body_ru);
+    parse_habr(habr_body_en);
+
+    auto parse_bsky = [&](const std::string& body) {
+        if (body.empty()) return;
+        auto j = nlohmann::json::parse(body, nullptr, false);
+        if (!j.is_object() || !j.contains("actors") || !j["actors"].is_array()) return;
+        for (const auto& a : j["actors"]) {
+            if (!a.is_object()) continue;
+            const std::string h = jutil::GetStr(a, "handle", 80);
+            const std::string dn = jutil::GetStr(a, "displayName", 80);
+            if (h.empty()) continue;
+            std::string basis;
+            int sim = score_vs_query(dn.empty() ? h : dn, basis);
+            if (sim >= 46) {
+                PushUniqStr(out.social_matches, "Bluesky: " + (dn.empty() ? h : dn) + " (@" + h + ")", 16);
+                PushRankedMatch(out.ranked_matches, {
+                    dn.empty() ? h : dn, "Публичный аккаунт", "Bluesky API", "Социальная сеть",
+                    "@" + h, "https://bsky.app/profile/" + h, "", "", now_ts,
+                    basis.empty() ? "Поиск Bluesky" : basis, sim, std::min(90, sim), false
+                });
+            }
+        }
+    };
+    parse_bsky(bsky_body_ru);
+    parse_bsky(bsky_body_en);
+
+    auto parse_mast = [&](const std::string& body) {
+        if (body.empty()) return;
+        auto j = nlohmann::json::parse(body, nullptr, false);
+        if (!j.is_object() || !j.contains("accounts") || !j["accounts"].is_array()) return;
+        for (const auto& a : j["accounts"]) {
+            if (!a.is_object()) continue;
+            const std::string acct = jutil::GetStr(a, "acct", 80);
+            const std::string dn = jutil::GetStr(a, "display_name", 80);
+            const std::string url = jutil::GetStr(a, "url", 180);
+            if (acct.empty()) continue;
+            std::string basis;
+            int sim = score_vs_query(dn.empty() ? acct : dn, basis);
+            if (sim >= 46) {
+                PushUniqStr(out.social_matches, "Mastodon: " + (dn.empty() ? acct : dn) + " (@" + acct + ")", 16);
+                PushRankedMatch(out.ranked_matches, {
+                    dn.empty() ? acct : dn, "Публичный аккаунт", "Mastodon API", "Социальная сеть",
+                    "@" + acct, url, "", "", now_ts,
+                    basis.empty() ? "Поиск Mastodon" : basis, sim, std::min(88, sim), false
+                });
+            }
+        }
+    };
+    parse_mast(mast_body_ru);
+    parse_mast(mast_body_en);
+
+    auto parse_so = [&](const std::string& body, const char* label) {
+        if (body.empty()) return;
+        auto j = nlohmann::json::parse(body, nullptr, false);
+        if (!j.is_object() || !j.contains("items") || !j["items"].is_array()) return;
+        for (const auto& it : j["items"]) {
+            if (!it.is_object()) continue;
+            const std::string dn = jutil::GetStr(it, "display_name", 80);
+            const std::string loc = jutil::GetStr(it, "location", 80);
+            const std::string lnk = jutil::GetStr(it, "link", 180);
+            if (dn.empty()) continue;
+            std::string basis;
+            int sim = score_vs_query(dn, basis);
+            if (sim >= 48) {
+                PushUniqStr(out.social_matches, std::string(label) + ": " + dn + (loc.empty() ? "" : (" [" + loc + "]")) + " | " + lnk, 16);
+                PushRankedMatch(out.ranked_matches, {
+                    dn, "Профиль разработчика", label, "Официальный API",
+                    dn, lnk, "", loc, now_ts,
+                    basis.empty() ? "Совпадение в StackOverflow" : basis, sim, std::min(90, sim), false
+                });
+                if (!loc.empty()) PushUniqStr(out.extracted_locations, loc, 10);
+            }
+        }
+    };
+    parse_so(so_body_ru, "StackOverflow RU");
+    parse_so(so_body_en, "StackOverflow");
+
+    for (const auto& tp : tg_probes) {
+        if (tp.handle.empty() || tp.title.empty()) continue;
+        std::string basis;
+        int sim = score_vs_query(tp.title, basis);
+        if (sim >= 52) {
+            PushUniqStr(out.social_matches, "Telegram: " + tp.title + " (@" + tp.handle + ")", 16);
+            PushRankedMatch(out.ranked_matches, {
+                tp.title, "Публичный Telegram", "Telegram Handle Check", "Мессенджер",
+                "@" + tp.handle, tp.url, tp.desc, "", now_ts,
+                basis.empty() ? "Прямая проверка никнейма t.me" : basis, sim, std::min(92, sim), false
+            });
+        }
     }
-    if (!so_body.empty()) {
-        auto j = nlohmann::json::parse(so_body, nullptr, false);
-        if (j.is_object() && j.contains("items") && j["items"].is_array()) {
-            for (const auto& it : j["items"]) {
-                if (!it.is_object()) continue;
-                const std::string dn = jutil::GetStr(it, "display_name", 80);
-                const std::string loc = jutil::GetStr(it, "location", 80);
-                const std::string lnk = jutil::GetStr(it, "link", 180);
+
+    if (!openalex_body.empty()) {
+        auto j = nlohmann::json::parse(openalex_body, nullptr, false);
+        if (j.is_object() && j.contains("results") && j["results"].is_array()) {
+            for (const auto& a : j["results"]) {
+                if (!a.is_object()) continue;
+                const std::string dn = jutil::GetStr(a, "display_name", 90);
+                const std::string orcid = jutil::GetStr(a, "orcid", 120);
+                const std::string oaid = jutil::GetStr(a, "id", 120);
+                std::string inst, cc;
+                if (a.contains("last_known_institutions") && a["last_known_institutions"].is_array() &&
+                    !a["last_known_institutions"].empty() && a["last_known_institutions"][0].is_object()) {
+                    inst = jutil::GetStr(a["last_known_institutions"][0], "display_name", 100);
+                    cc = jutil::GetStr(a["last_known_institutions"][0], "country_code", 12);
+                }
+                if (!inst.empty()) PushUniqStr(out.extracted_orgs, inst, 12);
                 if (!dn.empty()) {
-                    PushUniqStr(out.social_matches, "StackOverflow: " + dn + (loc.empty() ? "" : (" [" + loc + "]")) + " | " + lnk, 14);
                     std::string basis;
-                    const int sim = std::max(60, score_vs_query(dn, basis));
-                    PushRankedMatch(out.ranked_matches, {
-                        dn, "Публичный профиль", "StackOverflow API", "Официальный API",
-                        dn, lnk, "", loc, now_ts,
-                        basis.empty() ? "Совпадение в StackOverflow" : basis, sim, std::min(88, sim), false
-                    });
+                    const int sim = score_vs_query(dn, basis);
+                    if (sim >= 50) {
+                        PushUniqStr(out.registry_public_hits, "OpenAlex: " + dn + (inst.empty() ? "" : (" [" + inst + (cc.empty() ? "" : (", " + cc)) + "]")), 16);
+                        PushRankedMatch(out.ranked_matches, {
+                            dn, "Автор / Специалист", "OpenAlex Registry", "Открытый каталог",
+                            orcid.empty() ? oaid : orcid, orcid.empty() ? oaid : orcid, inst, cc, now_ts,
+                            basis.empty() ? "Открытый каталог OpenAlex" : basis, sim, std::min(92, sim), false
+                        });
+                    }
                 }
-                if (!loc.empty()) PushUniqStr(out.extracted_locations, loc, 8);
             }
         }
     }
-    if (!dm_body.empty()) {
-        auto j = nlohmann::json::parse(dm_body, nullptr, false);
-        if (j.is_object() && j.contains("list") && j["list"].is_array()) {
-            for (const auto& u : j["list"]) {
-                if (!u.is_object()) continue;
-                const std::string sn = jutil::GetStr(u, "screenname", 80);
-                const std::string id = jutil::GetStr(u, "id", 32);
-                if (!sn.empty()) PushUniqStr(out.social_matches, "Dailymotion: " + sn + " (dailymotion.com/" + id + ")", 14);
+
+    if (!openlib_body.empty()) {
+        auto j = nlohmann::json::parse(openlib_body, nullptr, false);
+        if (j.is_object() && j.contains("docs") && j["docs"].is_array()) {
+            for (const auto& d : j["docs"]) {
+                if (!d.is_object()) continue;
+                const std::string nm = jutil::GetStr(d, "name", 90);
+                const std::string key = jutil::GetStr(d, "key", 48);
+                const std::string work = jutil::GetStr(d, "top_work", 90);
+                const std::string bdate = jutil::GetStr(d, "birth_date", 32);
+                if (!nm.empty()) {
+                    std::string basis;
+                    const int sim = score_vs_query(nm, basis);
+                    if (sim >= 52) {
+                        std::string det = work + (bdate.empty() ? "" : (" | " + bdate));
+                        PushUniqStr(out.registry_public_hits, "OpenLibrary: " + nm + (det.empty() ? "" : (" — " + det)), 16);
+                        PushRankedMatch(out.ranked_matches, {
+                            nm, "Автор (OpenLibrary)", "OpenLibrary API", "Открытый справочник",
+                            key, key.empty() ? "" : ("https://openlibrary.org/authors/" + key), det, "", now_ts,
+                            basis.empty() ? "Каталог OpenLibrary" : basis, sim, std::min(88, sim), false
+                        });
+                    }
+                }
             }
         }
     }
+
     if (!hn_body.empty()) {
         auto j = nlohmann::json::parse(hn_body, nullptr, false);
         if (j.is_object() && j.contains("hits") && j["hits"].is_array()) {
@@ -1437,7 +1777,7 @@ FullNameIntel AnalyzeFullName(
                 if (!h.is_object()) continue;
                 const std::string ttl = jutil::GetStr(h, "title", 100);
                 const std::string auth = jutil::GetStr(h, "author", 60);
-                if (!ttl.empty()) PushUniqStr(out.registry_public_hits, "HackerNews: " + ttl + " (by " + auth + ")", 14);
+                if (!ttl.empty()) PushUniqStr(out.registry_public_hits, "HackerNews: " + ttl + " (by " + auth + ")", 16);
             }
         }
     }
@@ -1448,10 +1788,10 @@ FullNameIntel AnalyzeFullName(
                 if (!r.is_object() || !r.contains("orcid-identifier") || !r["orcid-identifier"].is_object()) continue;
                 const std::string uri = jutil::GetStr(r["orcid-identifier"], "uri", 120);
                 if (!uri.empty()) {
-                    PushUniqStr(out.registry_public_hits, "ORCID: " + uri, 14);
+                    PushUniqStr(out.registry_public_hits, "ORCID: " + uri, 16);
                     PushRankedMatch(out.ranked_matches, {
                         q_en, "Публичный идентификатор", "ORCID Registry", "Публичный реестр",
-                        uri, uri, "", "", now_ts, "Запись реестра ORCID", 76, 82, false
+                        uri, uri, "", "", now_ts, "Запись реестра ORCID", 72, 80, false
                     });
                 }
             }
@@ -1467,14 +1807,16 @@ FullNameIntel AnalyzeFullName(
                 const std::string desc = jutil::GetStr(s, "description", 120);
                 const std::string uri = "https://www.wikidata.org/wiki/" + qid;
                 if (!lbl.empty()) {
-                    PushUniqStr(out.registry_public_hits, "Wikidata [" + qid + "]: " + lbl + (desc.empty() ? "" : (" — " + desc)), 16);
                     std::string basis;
-                    const int sim = std::max(65, score_vs_query(lbl, basis));
-                    PushRankedMatch(out.ranked_matches, {
-                        lbl, "Публичная запись", "Wikidata API", "Открытый справочник",
-                        qid, uri, desc, "", now_ts,
-                        basis.empty() ? "Справочник Wikidata" : basis, sim, std::min(92, sim), false
-                    });
+                    const int sim = score_vs_query(lbl, basis);
+                    if (sim >= 50) {
+                        PushUniqStr(out.registry_public_hits, "Wikidata [" + qid + "]: " + lbl + (desc.empty() ? "" : (" — " + desc)), 16);
+                        PushRankedMatch(out.ranked_matches, {
+                            lbl, "Публичная запись", "Wikidata API", "Открытый справочник",
+                            qid, uri, desc, "", now_ts,
+                            basis.empty() ? "Справочник Wikidata" : basis, sim, std::min(94, sim), false
+                        });
+                    }
                 }
             }
         }
@@ -1496,7 +1838,8 @@ FullNameIntel AnalyzeFullName(
                     for (const auto& a : item["author"]) {
                         if (!a.is_object()) continue;
                         const std::string an = utils::Trim(jutil::GetStr(a, "given", 40) + " " + jutil::GetStr(a, "family", 40));
-                        if (!an.empty() && ComputeFioMatchScore(out.query, an) >= 62) {
+                        std::string mb;
+                        if (!an.empty() && score_vs_query(an, mb) >= 62) {
                             matched_author = an;
                             if (a.contains("affiliation") && a["affiliation"].is_array() && !a["affiliation"].empty() && a["affiliation"][0].is_object()) {
                                 affil = jutil::GetStr(a["affiliation"][0], "name", 90);
@@ -1506,17 +1849,15 @@ FullNameIntel AnalyzeFullName(
                         }
                     }
                 }
-                if (!title.empty()) {
+                if (!title.empty() && !matched_author.empty()) {
                     PushUniqStr(out.registry_public_hits, "Crossref DOI: " + title + (affil.empty() ? "" : (" [" + affil + "]")), 16);
-                    if (!matched_author.empty()) {
-                        std::string basis;
-                        const int sim = std::max(64, score_vs_query(matched_author, basis));
-                        PushRankedMatch(out.ranked_matches, {
-                            matched_author, "Автор публикации", "Crossref API", "Публичный каталог",
-                            doi, doi.empty() ? "" : ("https://doi.org/" + doi), affil, "", now_ts,
-                            basis.empty() ? "Каталог публикаций Crossref" : basis, sim, std::min(88, sim), false
-                        });
-                    }
+                    std::string basis;
+                    const int sim = score_vs_query(matched_author, basis);
+                    PushRankedMatch(out.ranked_matches, {
+                        matched_author, "Автор публикации", "Crossref API", "Публичный каталог",
+                        doi, doi.empty() ? "" : ("https://doi.org/" + doi), affil, "", now_ts,
+                        basis.empty() ? "Каталог публикаций Crossref" : basis, sim, std::min(90, sim), false
+                    });
                 }
             }
         }
@@ -1530,9 +1871,11 @@ FullNameIntel AnalyzeFullName(
                 if (pkg.contains("publisher") && pkg["publisher"].is_object()) {
                     const std::string u = jutil::GetStr(pkg["publisher"], "username", 64);
                     const std::string em = utils::ToLowerAscii(jutil::GetStr(pkg["publisher"], "email", 100));
-                    if (!u.empty() && ComputeFioMatchScore(out.query, u) >= 60) {
-                        if (!em.empty() && em.find('@') != std::string::npos) PushUniqStr(out.extracted_emails, em, 10);
-                        PushUniqStr(out.social_matches, "npm: @" + u + (em.empty() ? "" : (" (" + em + ")")), 14);
+                    std::string mb;
+                    const int sim = score_vs_query(u, mb);
+                    if (!u.empty() && sim >= 55) {
+                        if (!em.empty() && em.find('@') != std::string::npos) PushUniqStr(out.extracted_emails, em, 12);
+                        PushUniqStr(out.social_matches, "npm: @" + u + (em.empty() ? "" : (" (" + em + ")")), 16);
                     }
                 }
             }
@@ -1546,14 +1889,17 @@ FullNameIntel AnalyzeFullName(
                 if (!s.is_object()) continue;
                 const std::string ttl = jutil::GetStr(s, "title", 100);
                 if (!ttl.empty()) {
-                    PushUniqStr(out.registry_public_hits, "Wikipedia: " + ttl, 16);
                     std::string basis;
-                    const int sim = std::max(58, score_vs_query(ttl, basis));
-                    PushRankedMatch(out.ranked_matches, {
-                        ttl, "Справочная запись", "Wikipedia API", "Открытый справочник",
-                        ttl, "https://ru.wikipedia.org/wiki/" + utils::UrlEncode(ttl), "", "", now_ts,
-                        basis.empty() ? "Статья Wikipedia" : basis, sim, std::min(88, sim), false
-                    });
+                    const int sim = score_vs_query(ttl, basis);
+                    if (sim >= 52) {
+                        const std::string wk_host = has_cyr ? "ru.wikipedia.org" : "en.wikipedia.org";
+                        PushUniqStr(out.registry_public_hits, "Wikipedia: " + ttl, 16);
+                        PushRankedMatch(out.ranked_matches, {
+                            ttl, "Справочная запись", "Wikipedia API", "Открытый справочник",
+                            ttl, "https://" + wk_host + "/wiki/" + utils::UrlEncode(ttl), "", "", now_ts,
+                            basis.empty() ? "Статья Wikipedia" : basis, sim, std::min(90, sim), false
+                        });
+                    }
                 }
             }
         }

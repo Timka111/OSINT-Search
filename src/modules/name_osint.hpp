@@ -21,7 +21,11 @@ int ComputeFioMatchScore(
     std::string_view candidate_fio,
     std::string* out_basis = nullptr);
 
-bool ValidateHumanName(std::string_view raw_text, NameCandidate& out_candidate, bool allow_single_part = false);
+bool ValidateHumanName(
+    std::string_view raw_text,
+    NameCandidate& out_candidate,
+    bool allow_single_part = false,
+    bool from_structured_profile = false);
 
 std::vector<NameCandidate> ExtractValidNamesFromText(
     std::string_view text,

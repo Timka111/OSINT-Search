@@ -1,5 +1,7 @@
 #include "ui/app_gui.hpp"
 #include "core/crypto_utils.hpp"
+#include "core/http_client.hpp"
+#include "core/json_utils.hpp"
 #include "core/report_exporter.hpp"
 #include "modules/dataset_intel.hpp"
 #include "modules/domain_ip_osint.hpp"
@@ -327,14 +329,18 @@ void PopulateSessionGeoClues(
 void PopulateSessionNames(ScanSession& s) {
     s.candidate_names.clear();
 
-    auto push_if_valid = [&](std::string_view raw, std::string_view src, std::string_view pkey, int conf) {
+    auto push_if_valid = [&](std::string_view raw, std::string_view src, std::string_view pkey, int conf,
+                             bool allow_single = false, bool structured = false, std::string_view basis = "") {
         NameCandidate cand;
-        if (names::ValidateHumanName(raw, cand)) {
+        if (names::ValidateHumanName(raw, cand, allow_single, structured)) {
             cand.source_label = std::string(src);
             cand.parent_key = std::string(pkey);
-            cand.confidence_pct = conf;
+            cand.confidence_pct = std::max(conf, cand.confidence_pct > 0 ? (conf + cand.confidence_pct) / 2 : conf);
+            if (!basis.empty()) cand.match_basis = std::string(basis);
             names::MergeCandidateName(s.candidate_names, std::move(cand));
+            return true;
         }
+        return false;
     };
 
     auto push_from_blob = [&](std::string_view blob, std::string_view src, std::string_view pkey, int conf) {
@@ -345,16 +351,29 @@ void PopulateSessionNames(ScanSession& s) {
     };
 
     if (s.has_fullname && !s.fullname.query.empty()) {
-        push_if_valid(s.fullname.query, "Запрос ФИО", "fio:" + utils::ToLowerAscii(utils::Trim(s.fullname.query)), 95);
+        const std::string fkey = "fio:" + utils::ToLowerAscii(utils::Trim(s.fullname.query));
+        push_if_valid(s.fullname.query, "Запрос ФИО", fkey, 95, false, true, "Исходный запрос ФИО");
+        for (size_t i = 0; i < std::min<size_t>(s.fullname.ranked_matches.size(), 8); ++i) {
+            const auto& rm = s.fullname.ranked_matches[i];
+            if (rm.similarity_pct >= 65) {
+                push_if_valid(rm.full_name, rm.source_name, fkey, rm.confidence_pct, false, true, rm.match_basis);
+            }
+        }
     }
 
     if (s.has_telegram && !s.telegram.username.empty()) {
         const std::string tkey = "tg:" + utils::ToLowerAscii(s.telegram.username);
-        if (s.telegram.entity_type == "Личный аккаунт") {
-            push_if_valid(s.telegram.display_name, "Telegram Profile", tkey, 86);
+        const int tg_conf = (s.telegram.entity_type == "Личный аккаунт") ? 88 : 80;
+        if (!s.telegram.display_name.empty()) {
+            if (!push_if_valid(s.telegram.display_name, "Telegram Profile", tkey, tg_conf, true, true, "Отображаемое имя Telegram")) {
+                push_from_blob(s.telegram.display_name, "Telegram Profile", tkey, tg_conf - 6);
+            }
         }
         for (const auto& nm : s.telegram.extracted_names) {
-            push_if_valid(nm, "Telegram Bio/Posts", tkey, 76);
+            push_if_valid(nm, "Telegram Bio/Posts", tkey, 78, false, true, "Упоминание в bio/постах Telegram");
+        }
+        if (!s.telegram.bio.empty()) {
+            push_from_blob(s.telegram.bio, "Telegram Bio", tkey, 72);
         }
     }
 
@@ -362,23 +381,25 @@ void PopulateSessionNames(ScanSession& s) {
         const std::string ekey = "email:" + utils::ToLowerAscii(s.email.email);
         if (!s.email.gravatar_name.empty()) {
             const std::string gkey = s.email.gravatar_found ? ("grav:" + s.email.md5_hash) : ekey;
-            push_if_valid(s.email.gravatar_name, "Gravatar Profile", gkey, 90);
+            if (!push_if_valid(s.email.gravatar_name, "Gravatar Profile", gkey, 92, true, true, "Имя профиля Gravatar")) {
+                push_from_blob(s.email.gravatar_name, "Gravatar Profile", gkey, 84);
+            }
         }
         if (!s.email.gravatar_bio.empty()) {
-            push_from_blob(s.email.gravatar_bio, "Gravatar Bio", ekey, 68);
+            push_from_blob(s.email.gravatar_bio, "Gravatar Bio", ekey, 72);
         }
         for (const auto& pk : s.email.pgp_keys) {
             for (const auto& uid : pk.uids) {
                 const size_t lt = uid.find('<');
                 const std::string_view head = (lt != std::string::npos) ? std::string_view(uid).substr(0, lt) : std::string_view(uid);
-                push_if_valid(head, "PGP UID", ekey, 88);
-                push_from_blob(head, "PGP UID", ekey, 78);
+                push_if_valid(head, "PGP UID", ekey, 90, false, true, "Владелец открытого PGP-ключа");
+                push_from_blob(head, "PGP UID", ekey, 80);
             }
         }
         for (const auto& ghem : s.email.github_event_emails) {
             const size_t bar = ghem.find(" | ");
             if (bar != std::string::npos) {
-                push_if_valid(std::string_view(ghem).substr(bar + 3), "GitHub Commit Author", ekey, 86);
+                push_if_valid(std::string_view(ghem).substr(bar + 3), "GitHub Commit Author", ekey, 88, false, true, "Автор GitHub-коммита");
             }
         }
         if (!s.email.local_part.empty()) {
@@ -393,16 +414,68 @@ void PopulateSessionNames(ScanSession& s) {
     for (const auto& h : s.username_hits) {
         if (h.status != MatchStatus::Confirmed && h.status != MatchStatus::Probable) continue;
         const std::string skey = "soc:" + utils::ToLowerAscii(h.platform);
+        const int base_c = (h.status == MatchStatus::Confirmed) ? 86 : 70;
         if (!h.display_name.empty()) {
-            push_if_valid(h.display_name, h.platform + " Profile", skey, 82);
+            if (!push_if_valid(h.display_name, h.platform + " Profile", skey, base_c, false, true, "Отображаемое имя профиля " + h.platform)) {
+                push_from_blob(h.display_name, h.platform + " Profile", skey, base_c - 6);
+                push_if_valid(h.display_name, h.platform + " Profile", skey, 68, true, true, "Имя / фамилия в профиле " + h.platform);
+            }
         }
         if (!h.bio.empty()) {
-            push_from_blob(h.bio, h.platform + " Bio", skey, 68);
+            push_from_blob(h.bio, h.platform + " Bio", skey, 72);
+        }
+        if (!h.extra_info.empty()) {
+            const size_t ca = h.extra_info.find("CommitAuthor: ");
+            if (ca != std::string::npos) {
+                std::string_view tail = std::string_view(h.extra_info).substr(ca + 14);
+                const size_t bar = tail.find(" | ");
+                if (bar != std::string::npos) tail = tail.substr(0, bar);
+                push_if_valid(tail, h.platform + " Commits", skey, 90, false, true, "Автор публичных коммитов GitHub");
+            }
+            push_from_blob(h.extra_info, h.platform + " Info", skey, 70);
+        }
+        for (const auto& em : h.extracted_emails) {
+            const size_t at = em.find('@');
+            if (at != std::string::npos && at >= 3) {
+                NameCandidate inf;
+                if (names::InferValidNameFromEmailLocalPart(em.substr(0, at), inf)) {
+                    inf.source_label = h.platform + " Email";
+                    inf.parent_key = skey;
+                    names::MergeCandidateName(s.candidate_names, std::move(inf));
+                }
+            }
         }
     }
 
-    if (s.has_phone && !s.phone.notes.empty()) {
-        push_from_blob(s.phone.notes, "Phone Note", "phone:" + s.phone.normalized_e164, 60);
+    if (s.has_phone) {
+        const std::string pkey = "phone:" + s.phone.normalized_e164;
+        for (const auto& mp : s.phone.messenger_probes) {
+            if (!mp.public_title.empty()) {
+                if (!push_if_valid(mp.public_title, mp.messenger + " Phone Profile", pkey, 86, true, true, "Публичный профиль мессенджера по номеру")) {
+                    push_from_blob(mp.public_title, mp.messenger + " Phone Profile", pkey, 78);
+                }
+            }
+            if (!mp.details.empty()) {
+                push_from_blob(mp.details, mp.messenger + " Bio", pkey, 72);
+            }
+        }
+        for (const auto& pm : s.phone.public_mentions) {
+            push_from_blob(pm, "Упоминание номера", pkey, 78);
+        }
+        for (const auto& em : s.phone.extracted_emails) {
+            const size_t at = em.find('@');
+            if (at != std::string::npos && at >= 3) {
+                NameCandidate inf;
+                if (names::InferValidNameFromEmailLocalPart(em.substr(0, at), inf)) {
+                    inf.source_label = "Связанный Email номера";
+                    inf.parent_key = pkey;
+                    names::MergeCandidateName(s.candidate_names, std::move(inf));
+                }
+            }
+        }
+        if (!s.phone.notes.empty()) {
+            push_from_blob(s.phone.notes, "Phone Note", pkey, 60);
+        }
     }
 
     if (s.has_geoint && !s.geoint.ocr_lines.empty()) {
@@ -1542,6 +1615,48 @@ void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
                 });
 
             if (exp_thr.joinable()) exp_thr.join();
+
+            if (!task->cancel.load()) {
+                for (auto& gh : hits) {
+                    if (gh.platform == "GitHub" && gh.status == MatchStatus::Confirmed) {
+                        HttpRequestOptions ev_opts;
+                        ev_opts.timeout_ms = std::min(cfg.timeout_ms, 3800);
+                        ev_opts.user_agent = cfg.user_agent;
+                        ev_opts.cancel_flag = &task->cancel;
+                        HttpResponse er = HttpGet("https://api.github.com/users/" + utils::UrlEncode(clean_u) + "/events/public?per_page=10", ev_opts);
+                        if (er.ok && er.status_code == 200) {
+                            auto je = nlohmann::json::parse(er.body, nullptr, false);
+                            if (je.is_array()) {
+                                std::string found_author;
+                                for (const auto& ev : je) {
+                                    if (!ev.is_object() || !ev.contains("payload") || !ev["payload"].is_object()) continue;
+                                    const auto& pl = ev["payload"];
+                                    if (!pl.contains("commits") || !pl["commits"].is_array()) continue;
+                                    for (const auto& cm : pl["commits"]) {
+                                        if (!cm.is_object() || !cm.contains("author") || !cm["author"].is_object()) continue;
+                                        const std::string an = jutil::GetStr(cm["author"], "name", 80);
+                                        const std::string ae = utils::ToLowerAscii(jutil::GetStr(cm["author"], "email", 120));
+                                        if (found_author.empty() && !an.empty() && utils::ToLowerAscii(an) != utils::ToLowerAscii(clean_u)) {
+                                            found_author = an;
+                                        }
+                                        if (!ae.empty() && ae.find('@') != std::string::npos && !utils::ContainsInsensitive(ae, "noreply")) {
+                                            bool dup_e = false;
+                                            for (const auto& ex : gh.extracted_emails) {
+                                                if (utils::ToLowerAscii(ex) == ae) dup_e = true;
+                                            }
+                                            if (!dup_e && gh.extracted_emails.size() < 4) gh.extracted_emails.push_back(ae);
+                                        }
+                                    }
+                                }
+                                if (!found_author.empty()) {
+                                    gh.extra_info += (gh.extra_info.empty() ? "" : " | ") + std::string("CommitAuthor: ") + found_author;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
 
             std::sort(hits.begin(), hits.end(), [](const UsernameHit& a, const UsernameHit& b) {
                 if (a.status != b.status) return static_cast<int>(a.status) < static_cast<int>(b.status);
@@ -3793,34 +3908,37 @@ void AppGui::RenderTopHud(float time_sec) {
     }
     ScanSession snap = SnapshotDisplayedSession();
 
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.035f, 0.055f, 0.094f, 0.96f));
-    ImGui::BeginChild("##TOP_HUD", ImVec2(0, 78.0f * ui_scale_), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.043f, 0.067f, 0.114f, 0.98f));
+    ImGui::BeginChild("##TOP_HUD", ImVec2(0, 82.0f * ui_scale_), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
 
+    ImGui::BeginChild("##HUD_BRAND", ImVec2(328.0f * ui_scale_, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     const float rad = 22.0f * ui_scale_;
-    DrawRadarPulse(ImGui::GetWindowDrawList(), ImVec2(p0.x + 26.0f * ui_scale_, p0.y + 27.0f * ui_scale_), rad, time_sec, is_busy);
+    DrawRadarPulse(ImGui::GetWindowDrawList(), ImVec2(p0.x + 25.0f * ui_scale_, p0.y + 29.0f * ui_scale_), rad, time_sec, is_busy);
 
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 60.0f * ui_scale_);
+    ImGui::SetCursorPos(ImVec2(58.0f * ui_scale_, 4.0f * ui_scale_));
     ImGui::BeginGroup();
     if (mono_big_font_) ImGui::PushFont(mono_big_font_);
     ImGui::TextColored(colors::NeonGreen, "OSINT // SEARCH");
     if (mono_big_font_) ImGui::PopFont();
     ImGui::SameLine();
-    DrawStatusPill("v2.0 CYBER RECON", colors::NeonCyan);
+    DrawStatusPill("v2.5 ANALYTICAL", colors::NeonCyan);
 
     if (mono_font_) ImGui::PushFont(mono_font_);
-    ImGui::TextColored(cur_running ? colors::NeonGreen : colors::TextMuted, "STATE: %s", phase.c_str());
+    std::string phase_short = phase.size() > 32 ? (phase.substr(0, 29) + "...") : phase;
+    ImGui::TextColored(cur_running ? colors::NeonGreen : colors::TextMuted, "STATE: %s", phase_short.c_str());
     if (mono_font_) ImGui::PopFont();
     ImGui::EndGroup();
+    ImGui::EndChild();
 
-    ImGui::SameLine(392.0f * ui_scale_);
-    ImGui::BeginGroup();
+    ImGui::SameLine(0.0f, 10.0f * ui_scale_);
+    ImGui::BeginChild("##HUD_CONTROLS", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
     const float avail_w = ImGui::GetContentRegionAvail().x;
-    const float btns_w = (is_busy ? 625.0f : 525.0f) * ui_scale_;
+    const float btns_w = (is_busy ? 595.0f : 498.0f) * ui_scale_;
     ImGui::SetNextItemWidth(std::max(140.0f * ui_scale_, avail_w - btns_w));
     bool enter_pressed = ImGui::InputTextWithHint(
         "##GLOBAL_TARGET",
-        "Введите номер (+7...), @tg, ФИО, e-mail, домен/IP или путь/URL фото...",
+        "Введите ФИО, номер (+7...), @tg, username, e-mail, домен/IP или путь к фото...",
         input_buf_,
         sizeof(input_buf_),
         ImGuiInputTextFlags_EnterReturnsTrue);
@@ -3830,31 +3948,31 @@ void AppGui::RenderTopHud(float time_sec) {
     DrawStatusPill(utils::TargetKindLabel(detected).c_str(), colors::NeonCyan);
 
     ImGui::SameLine();
-    RenderCountryCombo("##HUD_COUNTRY", settings_.country, 150.0f * ui_scale_);
+    RenderCountryCombo("##HUD_COUNTRY", settings_.country, 145.0f * ui_scale_);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Страна поиска (локальные номера без кода и региональные площадки)");
     }
 
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.55f, 0.36f, 0.85f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.0f, 0.78f, 0.50f, 0.95f));
-    if (ImGui::Button("SCAN [ENTER]", ImVec2(118.0f * ui_scale_, 0.0f)) || enter_pressed) {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.04f, 0.56f, 0.40f, 0.92f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.06f, 0.74f, 0.52f, 1.00f));
+    if (ImGui::Button("SCAN [ENTER]", ImVec2(114.0f * ui_scale_, 0.0f)) || enter_pressed) {
         StartScan(TargetKind::Auto, input_buf_);
     }
     ImGui::PopStyleColor(2);
 
     if (is_busy) {
         ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.12f, 0.24f, 0.90f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.18f, 0.32f, 1.0f));
-        if (ImGui::Button("ABORT ALL", ImVec2(92.0f * ui_scale_, 0.0f))) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.14f, 0.28f, 0.92f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.20f, 0.36f, 1.00f));
+        if (ImGui::Button("ABORT", ImVec2(82.0f * ui_scale_, 0.0f))) {
             AbortAllTasks();
         }
         ImGui::PopStyleColor(2);
     }
 
     ImGui::SameLine();
-    if (ImGui::Button("EXPORT", ImVec2(80.0f * ui_scale_, 0.0f))) {
+    if (ImGui::Button("EXPORT", ImVec2(76.0f * ui_scale_, 0.0f))) {
         if (snap.target.empty()) {
             status_toast_ = "Сначала выполните поиск";
             toast_timer_ = 2.0f;
@@ -3868,15 +3986,16 @@ void AppGui::RenderTopHud(float time_sec) {
         char overlay[64];
         std::snprintf(overlay, sizeof(overlay), "%zu / %zu", done, total);
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram, colors::NeonGreen);
-        ImGui::ProgressBar(frac, ImVec2(avail_w - 16.0f, 14.0f * ui_scale_), overlay);
+        ImGui::ProgressBar(frac, ImVec2(avail_w - 8.0f, 13.0f * ui_scale_), overlay);
         ImGui::PopStyleColor();
     } else if (!status_toast_.empty()) {
         ImGui::TextColored(colors::NeonGreen, "[OK] %s", status_toast_.c_str());
     } else {
-        ImGui::TextColored(colors::TextMuted, "Active: %zu | Sources: %zu | Datasets: %zu | Cache: %zu",
-                           running_cnt, platforms_.size(), datasets::ListImportedDatasets().size(), datasets::GetCachedSessionCount());
+        ImGui::TextColored(colors::TextMuted, "Tasks: %zu  |  Sources: %zu  |  Datasets: %zu  |  Cache: %zu  |  FIO Cands: %zu",
+                           running_cnt, platforms_.size(), datasets::ListImportedDatasets().size(),
+                           datasets::GetCachedSessionCount(), snap.candidate_names.size());
     }
-    ImGui::EndGroup();
+    ImGui::EndChild();
 
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -3959,20 +4078,32 @@ void AppGui::RenderSidebar() {
 
     auto draw_nav_btn = [&](const NavItem& item) {
         const bool selected = (active_tab_ == item.tab);
+        const ImVec2 cur_pos = ImGui::GetCursorScreenPos();
         if (selected) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 1.0f, 0.61f, 0.18f));
-            ImGui::PushStyleColor(ImGuiCol_Border, colors::NeonGreen);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.063f, 0.941f, 0.620f, 0.15f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.063f, 0.941f, 0.620f, 0.22f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.063f, 0.941f, 0.620f, 0.45f));
             ImGui::PushStyleColor(ImGuiCol_Text, colors::NeonGreen);
         } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.05f, 0.08f, 0.14f, 0.65f));
-            ImGui::PushStyleColor(ImGuiCol_Border, colors::BorderDim);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.055f, 0.082f, 0.137f, 0.35f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.095f, 0.155f, 0.245f, 0.85f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
             ImGui::PushStyleColor(ImGuiCol_Text, colors::TextPrimary);
         }
-        std::string btn_label = std::string("[") + item.code + "] " + item.label;
-        if (ImGui::Button(btn_label.c_str(), ImVec2(-1.0f, 26.0f * ui_scale_))) {
+        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.06f, 0.5f));
+        std::string btn_label = std::string(item.code) + "  " + item.label;
+        if (ImGui::Button(btn_label.c_str(), ImVec2(-1.0f, 27.0f * ui_scale_))) {
             active_tab_ = item.tab;
         }
-        ImGui::PopStyleColor(3);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(4);
+        if (selected) {
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                ImVec2(cur_pos.x, cur_pos.y + 3.0f),
+                ImVec2(cur_pos.x + 3.5f, cur_pos.y + 24.0f * ui_scale_),
+                IM_COL32(16, 240, 158, 255),
+                2.0f);
+        }
     };
 
     for (const auto& item : recon_items) draw_nav_btn(item);
@@ -4043,20 +4174,19 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
 
     struct Preset { const char* label; const char* value; TargetKind kind; };
     constexpr Preset presets[] = {
-        {"Phone RU (+7 916)", "+7 (916) 555-01-99", TargetKind::Phone},
-        {"Phone BY (+375)", "+375 (29) 555-01-44", TargetKind::Phone},
-        {"Phone UA (+380)", "+380 (67) 555-01-44", TargetKind::Phone},
-        {"Phone KZ (+7 701)", "+7 701 555 01 44", TargetKind::Phone},
+        {"ФИО (Иван Петров)", "Иван Петров", TargetKind::FullName},
+        {"ФИО (Павел Дуров)", "Павел Дуров", TargetKind::FullName},
         {"Username (torvalds)", "torvalds", TargetKind::Username},
         {"Username (durov)", "durov", TargetKind::Username},
+        {"Phone RU (+7 916)", "+7 (916) 555-01-99", TargetKind::Phone},
+        {"Phone BY (+375)", "+375 (29) 555-01-44", TargetKind::Phone},
         {"Email (octocat)", "octocat@github.com", TargetKind::Email},
         {"Domain (github.com)", "github.com", TargetKind::DomainOrIp},
         {"IP (8.8.8.8)", "8.8.8.8", TargetKind::DomainOrIp},
-        {"ФИО (Pavel Durov)", "Pavel Durov", TargetKind::FullName},
     };
 
     for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); ++i) {
-        if (i > 0 && i != 4) ImGui::SameLine();
+        if (i > 0 && i != 5) ImGui::SameLine();
         if (ImGui::Button(presets[i].label)) {
             std::snprintf(input_buf_, sizeof(input_buf_), "%s", presets[i].value);
             StartScan(presets[i].kind, presets[i].value);
@@ -4067,12 +4197,12 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
         active_tab_ = NavTab::PhotoIntel;
     }
     ImGui::SameLine();
-    if (ImGui::Button("GeoInt / Sun [08]")) {
-        active_tab_ = NavTab::GeoInt;
-    }
-    ImGui::SameLine();
     if (ImGui::Button("FIO / Name [10]")) {
         active_tab_ = NavTab::FullNameSearch;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Breach & Data [11]")) {
+        active_tab_ = NavTab::BreachDatasets;
     }
 
     ImGui::Spacing();
@@ -4080,20 +4210,48 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
     ImGui::Spacing();
 
     if (s.target.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
-        ImGui::BeginChild("##WELCOME_CARD", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
         if (mono_big_font_) ImGui::PushFont(mono_big_font_);
-        ImGui::TextColored(colors::NeonGreen, ">> SYSTEM READY FOR OSINT COLLECTION");
+        ImGui::TextColored(colors::NeonGreen, ">> OSINT ANALYTICAL PLATFORM READY");
         if (mono_big_font_) ImGui::PopFont();
         ImGui::Spacing();
-        ImGui::BulletText("Phone Intel: BY, RU, UA, KZ и 180+ стран, коды DEF/ABC, онлайн-гео (htmlweb.ru) и проверка утечек LeakCheck.");
-        ImGui::BulletText("Username Hunter: параллельный поиск по %zu+ площадкам и JSON API + утечки и инфостиллеры.", platforms_.size());
-        ImGui::BulletText("Email & Hash: DNS/SPF/DMARC/DKIM, утечки (XposedOrNot + LeakCheck + Cavalier), GitHub/HN, PGP-ключи и Gravatar.");
-        ImGui::BulletText("Net / WHOIS: DNS, GeoIP/ASN, WHOIS порт 43, RDAP, Shodan/OTX/URLScan и CT-поддомены (crt.sh + CertSpotter).");
-        ImGui::BulletText("Photo / Crop / Face: EXIF/GPS/dHash, автопоиск и локальное сравнение лиц, кроп для Yandex/Lens/Search4Faces/FaceCheck.");
-        ImGui::BulletText("TG / GEOINT / Graph / FIO: глубокий скан TG, хронолокация по Солнцу + OCR, поиск по ФИО и граф связей с фото.");
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
+        const float col_w = (ImGui::GetContentRegionAvail().x - 12.0f * ui_scale_) * 0.5f;
+        const float card_h = 84.0f * ui_scale_;
+        auto draw_cap_card = [&](const char* cid, const char* title, const char* desc, const ImVec4& col, NavTab dest) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+            ImGui::BeginChild(cid, ImVec2(col_w, card_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+            const ImVec2 wp = ImGui::GetWindowPos();
+            ImGui::GetWindowDrawList()->AddRectFilled(wp, ImVec2(wp.x + 3.5f, wp.y + card_h), ImGui::ColorConvertFloat4ToU32(col), 2.0f);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f);
+            ImGui::TextColored(col, "%s", title);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f);
+            ImGui::TextWrapped("%s", desc);
+            if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) active_tab_ = dest;
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        };
+        draw_cap_card("##CAP_FIO", "10 // FIO & IDENTITY SEARCH",
+                      "Поиск по ФИО (RU/EN, опечатки, инициалы, отчества): Habr, GitHub, StackOverflow RU/EN, OpenAlex, Bluesky, Mastodon, Wikidata, Telegram.",
+                      colors::NeonGreen, NavTab::FullNameSearch);
+        ImGui::SameLine();
+        draw_cap_card("##CAP_USER", "03 // USER HUNTER & CROSS-LINKS",
+                      "Поиск по 95+ площадкам (GitHub, Keybase, Gravatar, Habr, Telegram), автоизвлечение реальных ФИО из профилей и коммитов.",
+                      colors::NeonCyan, NavTab::UserHunter);
+
+        draw_cap_card("##CAP_PH", "02 // PHONE & MESSENGER INTEL",
+                      "187 стран, DEF/ABC РФ/СНГ, htmlweb.ru, проверка Telegram/WhatsApp/Viber, утечки LeakCheck и каскад к профилям.",
+                      colors::NeonAmber, NavTab::PhoneIntel);
+        ImGui::SameLine();
+        draw_cap_card("##CAP_EM", "04 // EMAIL, PGP & STEALERS",
+                      "DNS/SPF/DMARC/DKIM, каталог 1 800+ инцидентов (HIBP/XposedOrNot/LeakCheck/Cavalier), Gravatar, GitHub и OpenPGP.",
+                      colors::NeonPurple, NavTab::EmailIntel);
+
+        draw_cap_card("##CAP_GR", "09 // UNIFIED LINK GRAPH",
+                      "Разрешение сущностей, взаимные ссылки A <-> B, отмена объединений, BFS-путь, кластеры, фильтры достоверности и хронология.",
+                      colors::NeonGreen, NavTab::LinkGraph);
+        ImGui::SameLine();
+        draw_cap_card("##CAP_DS", "11 // BREACH MONITOR & DATASETS",
+                      "Мониторинг утечек, импорт CSV/JSON/SQL/TXT, SHA-256 целостность, пересечения баз и телеметрия источников.",
+                      colors::NeonRed, NavTab::BreachDatasets);
         return;
     }
 
@@ -4102,16 +4260,32 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
         if (h.status == MatchStatus::Confirmed) ++conf;
         else if (h.status == MatchStatus::Probable) ++prob;
     }
-    ImGui::TextColored(colors::NeonCyan, "ACTIVE DOSSIER:");
+
+    const float kpi_w = (ImGui::GetContentRegionAvail().x - 30.0f * ui_scale_) * 0.25f;
+    const float kpi_h = 74.0f * ui_scale_;
+    char k1[32], k2[32], k3[32], k4[32];
+    std::snprintf(k1, sizeof(k1), "%d%%", s.resolved_entity.overall_confidence_pct);
+    std::snprintf(k2, sizeof(k2), "%zu", s.candidate_names.size());
+    std::snprintf(k3, sizeof(k3), "%zu / %d", s.resolved_entity.confirmed_ids.size(), conf);
+    const size_t total_br = s.email.breaches.size() + s.phone.breaches.size() + s.username_breaches.size();
+    std::snprintf(k4, sizeof(k4), "%zu / %d", total_br, s.resolved_entity.total_sources_checked);
+
+    DrawKpiCard("##KPI1", "ДОСТОВЕРНОСТЬ", k1, utils::TargetKindLabel(s.kind).c_str(), colors::NeonGreen, kpi_w, kpi_h, mono_big_font_);
     ImGui::SameLine();
-    ImGui::TextColored(colors::NeonGreen, "%s", s.target.c_str());
+    DrawKpiCard("##KPI2", "ВОЗМОЖНЫЕ ФИО", k2, s.candidate_names.empty() ? "Не найдены" : s.candidate_names[0].full_name.c_str(),
+                s.candidate_names.empty() ? colors::TextMuted : colors::NeonGreen, kpi_w, kpi_h, mono_big_font_);
     ImGui::SameLine();
-    ImGui::TextColored(colors::TextMuted, "(%s | %lld ms%s)",
-                       utils::TargetKindLabel(s.kind).c_str(),
-                       s.duration_ms,
-                       scanning ? " | running..." : "");
+    DrawKpiCard("##KPI3", "ПОДТВ. ID / ПРОФИЛИ", k3, ("Предпол.: " + std::to_string(s.resolved_entity.hypotheses.size())).c_str(),
+                colors::NeonCyan, kpi_w, kpi_h, mono_big_font_);
+    ImGui::SameLine();
+    DrawKpiCard("##KPI4", "ИНЦИДЕНТЫ / ИСТОЧН.", k4, (std::to_string(s.duration_ms) + " ms").c_str(),
+                total_br > 0 ? colors::NeonAmber : colors::NeonPurple, kpi_w, kpi_h, mono_big_font_);
 
     ImGui::Spacing();
+
+    if (!s.candidate_names.empty()) {
+        RenderCandidateNamesCard(s);
+    }
 
     if (!s.resolved_entity.confirmed_ids.empty() || !s.resolved_entity.hypotheses.empty()) {
         RenderUnifiedEntityCard(s);
@@ -4123,9 +4297,6 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
 
     if (s.has_phone && s.has_telegram) {
         RenderPhoneTgCorrelationCard(s);
-    }
-    if (!s.candidate_names.empty()) {
-        RenderCandidateNamesCard(s);
     }
     if (!s.dataset_hits.empty()) {
         RenderDatasetHitsCard(s);
@@ -4433,25 +4604,58 @@ void AppGui::RenderPhoneCard(const PhoneIntel& p) {
 
 void AppGui::RenderCandidateNamesCard(const ScanSession& s) {
     if (s.candidate_names.empty()) return;
-    ImGui::Spacing();
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCardAccent);
+    ImGui::PushStyleColor(ImGuiCol_Border, colors::BorderBright);
     ImGui::BeginChild("##CAND_NAMES_CARD", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
-    ImGui::TextColored(colors::NeonGreen, "ВОЗМОЖНЫЕ ИМЕНА / ФИО ПО ИДЕНТИФИКАТОРУ (ВАЛИДИРОВАННЫЕ, %zu):", s.candidate_names.size());
+    const ImVec2 wp = ImGui::GetWindowPos();
+    const ImVec2 ws = ImGui::GetWindowSize();
+    ImGui::GetWindowDrawList()->AddRectFilled(wp, ImVec2(wp.x + 4.0f, wp.y + ws.y), IM_COL32(16, 240, 158, 255), 2.0f);
+
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f);
+    if (mono_font_) ImGui::PushFont(mono_font_);
+    ImGui::TextColored(colors::NeonGreen, "ВОЗМОЖНЫЕ ФИО / ИМЯ ПО ИДЕНТИФИКАТОРУ (%zu)", s.candidate_names.size());
+    if (mono_font_) ImGui::PopFont();
+    ImGui::SameLine();
+    DrawStatusPill("VALIDATED", colors::NeonGreen);
     if (s.candidate_names.size() > 1) {
         ImGui::SameLine();
-        ImGui::TextColored(colors::NeonAmber, "(Кандидаты не объединяются автоматически по 1 признаку)");
+        ImGui::TextColored(colors::NeonAmber, "Кандидаты не объединяются автоматически по 1 признаку");
+    }
+
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f);
+    for (size_t i = 0; i < std::min<size_t>(s.candidate_names.size(), 4); ++i) {
+        if (i > 0) ImGui::SameLine();
+        const auto& nc = s.candidate_names[i];
+        ImGui::PushID(static_cast<int>(15800 + i));
+        ImVec4 chip_col = nc.confidence_pct >= 82 ? colors::NeonGreen : colors::NeonAmber;
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(chip_col.x, chip_col.y, chip_col.z, 0.16f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(chip_col.x, chip_col.y, chip_col.z, 0.28f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(chip_col.x, chip_col.y, chip_col.z, 0.70f));
+        ImGui::PushStyleColor(ImGuiCol_Text, chip_col);
+        std::string chip_lbl = "[" + std::to_string(nc.confidence_pct) + "%] " + nc.full_name;
+        if (ImGui::Button(chip_lbl.c_str())) {
+            std::snprintf(input_buf_, sizeof(input_buf_), "%s", nc.full_name.c_str());
+            active_tab_ = NavTab::FullNameSearch;
+            StartScan(TargetKind::FullName, nc.full_name);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Источник: %s\nОснование: %s\nКлик: запустить глубокий FIO-поиск",
+                              nc.source_label.c_str(), nc.match_basis.c_str());
+        }
+        ImGui::PopStyleColor(4);
+        ImGui::PopID();
     }
     ImGui::Separator();
 
-    const float tbl_h = std::min(200.0f, 36.0f + static_cast<float>(s.candidate_names.size()) * 28.0f) * ui_scale_;
+    const float tbl_h = std::min(180.0f, 36.0f + static_cast<float>(s.candidate_names.size()) * 27.0f) * ui_scale_;
     if (ImGui::BeginTable("##CAND_NAMES_TBL", 6,
             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
             ImVec2(0.0f, tbl_h))) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Увер.", ImGuiTableColumnFlags_WidthFixed, 52.0f * ui_scale_);
-        ImGui::TableSetupColumn("ФИО / Имя", ImGuiTableColumnFlags_WidthFixed, 175.0f * ui_scale_);
-        ImGui::TableSetupColumn("Источник", ImGuiTableColumnFlags_WidthFixed, 150.0f * ui_scale_);
-        ImGui::TableSetupColumn("Дата", ImGuiTableColumnFlags_WidthFixed, 110.0f * ui_scale_);
+        ImGui::TableSetupColumn("Увер.", ImGuiTableColumnFlags_WidthFixed, 54.0f * ui_scale_);
+        ImGui::TableSetupColumn("ФИО / Имя", ImGuiTableColumnFlags_WidthFixed, 185.0f * ui_scale_);
+        ImGui::TableSetupColumn("Источник", ImGuiTableColumnFlags_WidthFixed, 160.0f * ui_scale_);
+        ImGui::TableSetupColumn("Дата", ImGuiTableColumnFlags_WidthFixed, 108.0f * ui_scale_);
         ImGui::TableSetupColumn("Основание", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Действия", ImGuiTableColumnFlags_WidthFixed, 215.0f * ui_scale_);
         ImGui::TableHeadersRow();
@@ -4465,7 +4669,7 @@ void AppGui::RenderCandidateNamesCard(const ScanSession& s) {
             ImGui::TextColored(nc.confidence_pct >= 80 ? colors::NeonGreen : colors::NeonAmber, "%d%%", nc.confidence_pct);
 
             ImGui::TableNextColumn();
-            ImGui::TextColored(colors::TextPrimary, "%s", nc.full_name.c_str());
+            ImGui::TextColored(colors::NeonGreen, "%s", nc.full_name.c_str());
 
             ImGui::TableNextColumn();
             ImGui::TextColored(colors::NeonCyan, "%s", nc.source_label.c_str());
@@ -4500,7 +4704,8 @@ void AppGui::RenderCandidateNamesCard(const ScanSession& s) {
         ImGui::EndTable();
     }
     ImGui::EndChild();
-    ImGui::PopStyleColor();
+    ImGui::PopStyleColor(2);
+    ImGui::Spacing();
 }
 
 void AppGui::RenderDatasetHitsCard(const ScanSession& s) {
@@ -4637,12 +4842,16 @@ void AppGui::RenderTabPhone(const ScanSession& s) {
 
     ImGui::Spacing();
     if (s.has_phone) {
+        if (!s.candidate_names.empty()) {
+            RenderCandidateNamesCard(s);
+        } else {
+            ImGui::TextColored(colors::TextMuted,
+                               "Подтвержденные ФИО в открытых источниках по этому номеру не опубликованы — проверьте Telegram/WhatsApp ниже или подключите набор данных в [11 BREACH & DATA].");
+            ImGui::Spacing();
+        }
         RenderPhoneCard(s.phone);
         if (s.has_telegram) {
             RenderPhoneTgCorrelationCard(s);
-        }
-        if (!s.candidate_names.empty()) {
-            RenderCandidateNamesCard(s);
         }
         if (!s.dataset_hits.empty()) {
             RenderDatasetHitsCard(s);
@@ -4696,7 +4905,11 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
     ImGui::SameLine();
     ImGui::TextColored(colors::TextMuted, "Miss: %d", c_miss);
 
-    const float avail_h = ImGui::GetContentRegionAvail().y;
+    if (!s.candidate_names.empty()) {
+        RenderCandidateNamesCard(s);
+    }
+
+    const float avail_h = std::max(220.0f * ui_scale_, ImGui::GetContentRegionAvail().y);
     const float list_w = ImGui::GetContentRegionAvail().x * 0.64f;
 
     ImGui::BeginChild("##USER_TBL_PANE", ImVec2(list_w, avail_h), ImGuiChildFlags_None);
@@ -4862,9 +5075,6 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
             }
         }
     }
-    if (!s.candidate_names.empty()) {
-        RenderCandidateNamesCard(s);
-    }
     if (!s.dataset_hits.empty()) {
         RenderDatasetHitsCard(s);
     }
@@ -4891,6 +5101,10 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
     if (!s.has_email) {
         ImGui::TextColored(colors::TextMuted, "Введите e-mail адрес для проверки MX/SPF/DMARC/DKIM/BIMI, баз утечек (XposedOrNot + LeakCheck + Cavalier), PGP-ключей и Gravatar.");
         return;
+    }
+
+    if (active_tab_ == NavTab::EmailIntel && !s.candidate_names.empty()) {
+        RenderCandidateNamesCard(s);
     }
 
     const auto& e = s.email;
@@ -5185,7 +5399,6 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
     ImGui::PopStyleColor();
 
     if (active_tab_ == NavTab::EmailIntel) {
-        if (!s.candidate_names.empty()) RenderCandidateNamesCard(s);
         if (!s.dataset_hits.empty()) RenderDatasetHitsCard(s);
     }
 }
@@ -5746,6 +5959,10 @@ void AppGui::RenderTabTelegram(const ScanSession& s, bool scanning) {
         return;
     }
 
+    if (active_tab_ == NavTab::TelegramRecon && !s.candidate_names.empty()) {
+        RenderCandidateNamesCard(s);
+    }
+
     const auto& tg = s.telegram;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
     ImGui::BeginChild("##TG_CARD", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
@@ -5998,7 +6215,6 @@ void AppGui::RenderTabTelegram(const ScanSession& s, bool scanning) {
     ImGui::PopStyleColor();
 
     if (active_tab_ == NavTab::TelegramRecon) {
-        if (!s.candidate_names.empty()) RenderCandidateNamesCard(s);
         if (!s.dataset_hits.empty()) RenderDatasetHitsCard(s);
     }
 }
@@ -7288,43 +7504,47 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
 void AppGui::RenderTabFullName(const ScanSession& s, bool scanning) {
     if (active_tab_ == NavTab::FullNameSearch) {
         DrawSectionHeader("10", "INTELLIGENT FIO / FULL NAME SEARCH & FUZZY RANKING", mono_font_);
-        static char fio_buf[160] = "Pavel Durov";
-        ImGui::SetNextItemWidth(320.0f * ui_scale_);
-        bool go = ImGui::InputTextWithHint("##FIO_IN", "Полное ФИО, инициалы (Иванов И.И.), опечатки, латиница...", fio_buf, sizeof(fio_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+        static char fio_buf[160] = "Иван Петров";
+        ImGui::SetNextItemWidth(340.0f * ui_scale_);
+        bool go = ImGui::InputTextWithHint("##FIO_IN", "ФИО (Иванов Иван Иванович), инициалы, опечатки или латиница...", fio_buf, sizeof(fio_buf), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
-        if (ImGui::Button(scanning ? "Сканирование..." : "Scan FIO") || go) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.04f, 0.56f, 0.40f, 0.92f));
+        if (ImGui::Button(scanning ? "Поиск..." : "Найти ФИО") || go) {
             std::snprintf(input_buf_, sizeof(input_buf_), "%s", fio_buf);
             StartScan(TargetKind::FullName, fio_buf);
         }
+        ImGui::PopStyleColor();
         ImGui::SameLine();
         ImGui::SetNextItemWidth(115.0f * ui_scale_);
         ImGui::SliderInt("Мин. %", &fio_min_sim_, 0, 90);
 
-        ImGui::SetNextItemWidth(135.0f * ui_scale_);
-        ImGui::InputTextWithHint("##FIO_L", "Фамилия", fio_last_buf_, sizeof(fio_last_buf_));
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(135.0f * ui_scale_);
-        ImGui::InputTextWithHint("##FIO_F", "Имя", fio_first_buf_, sizeof(fio_first_buf_));
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(135.0f * ui_scale_);
-        ImGui::InputTextWithHint("##FIO_M", "Отчество", fio_mid_buf_, sizeof(fio_mid_buf_));
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Собрать и искать")) {
-            std::string combined;
-            if (fio_last_buf_[0]) combined += utils::Trim(fio_last_buf_);
-            if (fio_first_buf_[0]) combined += (combined.empty() ? "" : " ") + utils::Trim(fio_first_buf_);
-            if (fio_mid_buf_[0]) combined += (combined.empty() ? "" : " ") + utils::Trim(fio_mid_buf_);
-            if (!combined.empty()) {
-                std::snprintf(fio_buf, sizeof(fio_buf), "%s", combined.c_str());
-                std::snprintf(input_buf_, sizeof(input_buf_), "%s", combined.c_str());
-                StartScan(TargetKind::FullName, combined);
+        if (ImGui::CollapsingHeader("Раздельный ввод (Фамилия / Имя / Отчество)")) {
+            ImGui::SetNextItemWidth(155.0f * ui_scale_);
+            ImGui::InputTextWithHint("##FIO_L", "Фамилия", fio_last_buf_, sizeof(fio_last_buf_));
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(155.0f * ui_scale_);
+            ImGui::InputTextWithHint("##FIO_F", "Имя", fio_first_buf_, sizeof(fio_first_buf_));
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(155.0f * ui_scale_);
+            ImGui::InputTextWithHint("##FIO_M", "Отчество", fio_mid_buf_, sizeof(fio_mid_buf_));
+            ImGui::SameLine();
+            if (ImGui::Button("Собрать и искать")) {
+                std::string combined;
+                if (fio_last_buf_[0]) combined += utils::Trim(fio_last_buf_);
+                if (fio_first_buf_[0]) combined += (combined.empty() ? "" : " ") + utils::Trim(fio_first_buf_);
+                if (fio_mid_buf_[0]) combined += (combined.empty() ? "" : " ") + utils::Trim(fio_mid_buf_);
+                if (!combined.empty()) {
+                    std::snprintf(fio_buf, sizeof(fio_buf), "%s", combined.c_str());
+                    std::snprintf(input_buf_, sizeof(input_buf_), "%s", combined.c_str());
+                    StartScan(TargetKind::FullName, combined);
+                }
             }
         }
         ImGui::Spacing();
     }
 
     if (!s.has_fullname) {
-        ImGui::TextColored(colors::TextMuted, "Многоступенчатый поиск по ФИО: полное/частичное ФИО, инициалы, опечатки, диминутивы, кириллица/латиница, 12+ открытых источников и подключенные наборы данных.");
+        ImGui::TextColored(colors::TextMuted, "Многоязычный поиск по ФИО (RU/EN): Habr, StackOverflow RU/EN, GitHub Users+Commits, Telegram-хэндлы, Bluesky, Mastodon, OpenAlex, OpenLibrary, Wikidata, Wikipedia, ORCID, Crossref и локальные БД.");
         if (!s.candidate_names.empty()) {
             RenderCandidateNamesCard(s);
         }
@@ -7335,6 +7555,25 @@ void AppGui::RenderTabFullName(const ScanSession& s, bool scanning) {
     }
 
     const auto& fn = s.fullname;
+
+    if (active_tab_ == NavTab::FullNameSearch) {
+        const float kw = (ImGui::GetContentRegionAvail().x - 30.0f * ui_scale_) * 0.25f;
+        const float kh = 70.0f * ui_scale_;
+        int best_sim = fn.ranked_matches.empty() ? 0 : fn.ranked_matches[0].similarity_pct;
+        char v1[32], v2[32], v3[32], v4[32];
+        std::snprintf(v1, sizeof(v1), "%zu", fn.ranked_matches.size());
+        std::snprintf(v2, sizeof(v2), "%d%%", best_sim);
+        std::snprintf(v3, sizeof(v3), "%zu", fn.extracted_emails.size());
+        std::snprintf(v4, sizeof(v4), "%zu / %zu", fn.extracted_orgs.size(), fn.extracted_locations.size());
+        DrawKpiCard("##FK1", "НАЙДЕНО СОВПАДЕНИЙ", v1, "Ранжировано (RU+EN)", colors::NeonGreen, kw, kh, mono_big_font_);
+        ImGui::SameLine();
+        DrawKpiCard("##FK2", "ЛУЧШЕЕ СХОДСТВО", v2, fn.normalized_en.c_str(), best_sim >= 80 ? colors::NeonGreen : colors::NeonAmber, kw, kh, mono_big_font_);
+        ImGui::SameLine();
+        DrawKpiCard("##FK3", "НАЙДЕНО E-MAIL", v3, "Коммиты и профили", colors::NeonCyan, kw, kh, mono_big_font_);
+        ImGui::SameLine();
+        DrawKpiCard("##FK4", "ОРГ. / ЛОКАЦИИ", v4, "Извлеченные атрибуты", colors::NeonPurple, kw, kh, mono_big_font_);
+        ImGui::Spacing();
+    }
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
     ImGui::BeginChild("##FIO_CARD", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
 

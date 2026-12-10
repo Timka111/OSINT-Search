@@ -841,13 +841,28 @@ void RunLiveSmokeTest() {
               << " leakcheckCount=" << ph_live.leakcheck_count
               << " breaches=" << ph_live.breaches.size() << "\n";
 
-    std::cout << "[LIVE] Testing Full Name / FIO OSINT (Pavel Durov)...\n";
+    std::cout << "[LIVE] Testing Full Name / FIO OSINT (Pavel Durov + Иван Петров)...\n";
     auto fn_live = names::AnalyzeFullName("Pavel Durov", settings, nullptr);
-    std::cout << "  - FIO gh=" << fn_live.github_matches.size()
+    std::cout << "  - FIO EN (Pavel Durov): ranked=" << fn_live.ranked_matches.size()
+              << " gh=" << fn_live.github_matches.size()
               << " soc=" << fn_live.social_matches.size()
               << " reg=" << fn_live.registry_public_hits.size()
               << " emails=" << fn_live.extracted_emails.size() << "\n";
-    assert(!fn_live.github_matches.empty() || !fn_live.social_matches.empty() || !fn_live.registry_public_hits.empty());
+    assert(!fn_live.ranked_matches.empty());
+
+    auto fn_ru = names::AnalyzeFullName("Иван Петров", settings, nullptr);
+    std::cout << "  - FIO RU (Иван Петров): ranked=" << fn_ru.ranked_matches.size()
+              << " gh=" << fn_ru.github_matches.size()
+              << " soc=" << fn_ru.social_matches.size()
+              << " reg=" << fn_ru.registry_public_hits.size()
+              << " emails=" << fn_ru.extracted_emails.size()
+              << " orgs=" << fn_ru.extracted_orgs.size() << "\n";
+    for (size_t k = 0; k < std::min<size_t>(fn_ru.ranked_matches.size(), 5); ++k) {
+        const auto& m = fn_ru.ranked_matches[k];
+        std::cout << "      #" << (k + 1) << " [" << m.similarity_pct << "%] " << m.full_name
+                  << " | " << m.source_name << " | " << m.identifier << "\n";
+    }
+    assert(fn_ru.ranked_matches.size() >= 3);
 
     std::cout << "[LIVE] Testing Domain/IP OSINT (8.8.8.8)...\n";
     auto net_ip = network::AnalyzeDomainOrIp("8.8.8.8", settings, nullptr);
@@ -919,6 +934,17 @@ void TestFuzzyFioAndReverseIdentity() {
     assert(!h1.empty());
     auto h2 = names::InferValidNamesFromHandle("AlexeySmirnov", "GitHub", "user:alexeysmirnov");
     assert(!h2.empty());
+
+    NameCandidate prof_en;
+    assert(names::ValidateHumanName("Guido van Rossum", prof_en, false, true));
+    NameCandidate prof_emoji;
+    assert(names::ValidateHumanName("Павел Дуров 🚀 | Telegram", prof_emoji, false, true));
+    assert(prof_emoji.full_name == "Павел Дуров");
+
+    auto h3 = names::InferValidNamesFromHandle("a_ivanov", "TG", "tg:a_ivanov");
+    assert(!h3.empty());
+    auto h4 = names::InferValidNamesFromHandle("smirnov88", "GitHub", "user:smirnov88");
+    assert(!h4.empty());
 
     std::cout << "[PASS] TestFuzzyFioAndReverseIdentity\n";
 }
