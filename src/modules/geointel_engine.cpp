@@ -9,6 +9,8 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -490,6 +492,227 @@ std::string ExtractHttpApiError(const HttpResponse& r) {
     return "HTTP " + std::to_string(r.status_code);
 }
 
+bool IsLocalPortOpen(uint16_t port, int timeout_ms = 120) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+    bool open = false;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET) {
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = htons(port);
+        int rc = connect(s, reinterpret_cast<sockaddr*>(&sin), sizeof(sin));
+        if (rc == 0) {
+            open = true;
+        } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(s, &wfds);
+            timeval tv{};
+            tv.tv_sec = timeout_ms / 1000;
+            tv.tv_usec = (timeout_ms % 1000) * 1000;
+            if (select(0, nullptr, &wfds, nullptr, &tv) > 0) {
+                int so_err = 0;
+                int len = sizeof(so_err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &len) == 0 && so_err == 0) {
+                    open = true;
+                }
+            }
+        }
+        closesocket(s);
+    }
+    WSACleanup();
+    return open;
+}
+
+int VisionModelPriority(std::string_view name) {
+    const std::string low = utils::ToLowerAscii(name);
+    if (low.find("qwen2.5vl") != std::string::npos || low.find("qwen2.5-vl") != std::string::npos ||
+        low.find("qwen3-vl") != std::string::npos || low.find("qwen3vl") != std::string::npos) {
+        return 100;
+    }
+    if (low.find("gemma3") != std::string::npos && low.find(":1b") == std::string::npos) {
+        return 92;
+    }
+    if (low.find("llama3.2-vision") != std::string::npos || low.find("minicpm-v") != std::string::npos ||
+        low.find("pixtral") != std::string::npos || low.find("internvl") != std::string::npos ||
+        low.find("granite3.2-vision") != std::string::npos) {
+        return 85;
+    }
+    if (low.find("llava") != std::string::npos || low.find("bakllava") != std::string::npos ||
+        low.find("moondream") != std::string::npos || low.find("vision") != std::string::npos ||
+        low.find("-vl") != std::string::npos) {
+        return 75;
+    }
+    return 0;
+}
+
+bool DetectLocalLmStudioModel(std::string& out_model) {
+    out_model.clear();
+    if (!IsLocalPortOpen(1234, 120)) return false;
+    HttpRequestOptions opts;
+    opts.timeout_ms = 1200;
+    HttpResponse r = HttpGet("http://127.0.0.1:1234/v1/models", opts);
+    if (!r.ok || r.status_code != 200) return false;
+    auto j = nlohmann::json::parse(r.body, nullptr, false);
+    if (!j.is_object() || !j.contains("data") || !j["data"].is_array() || j["data"].empty()) return false;
+    int best_prio = -1;
+    for (const auto& item : j["data"]) {
+        std::string id = jutil::GetStr(item, "id", 120);
+        if (id.empty()) continue;
+        int p = VisionModelPriority(id);
+        if (p > best_prio) {
+            best_prio = p;
+            out_model = id;
+        }
+    }
+    return !out_model.empty();
+}
+
+void AppendUniqueHeuristicLoc(std::vector<GeoIntelLocation>& list, GeoIntelLocation loc) {
+    for (const auto& ex : list) {
+        if (utils::ToLowerAscii(ex.city) == utils::ToLowerAscii(loc.city) &&
+            utils::ToLowerAscii(ex.country) == utils::ToLowerAscii(loc.country)) {
+            return;
+        }
+    }
+    if (loc.has_coord) {
+        loc.maps_url = geoint::BuildGoogleMapsUrl(loc.lat, loc.lon);
+        loc.yandex_url = geoint::BuildYandexMapsUrl(loc.lat, loc.lon);
+        loc.street_view_url = geoint::BuildStreetViewUrl(loc.lat, loc.lon);
+    }
+    if (list.size() < 3) list.push_back(std::move(loc));
+}
+
+GeoIntelAnalysis RunBuiltInZeroApiHeuristics(const GeoIntelQuery& query) {
+    GeoIntelAnalysis out;
+    out.attempted = true;
+    out.backend_used = "Zero-API Local GeoIntel (OCR / Номера / Скрипты / OSM)";
+    out.model_used = "local-heuristics";
+
+    const std::string corpus = utils::Trim(
+        query.osint_hints + " " + query.location_guess + " " + query.context_info);
+    const std::string low = utils::ToLowerAscii(corpus);
+
+    std::vector<std::string> evidence;
+
+    auto add_country_guess = [&](const char* country, const char* state, const char* city,
+                                 double lat, double lon, const char* conf, int pct, const std::string& reason) {
+        GeoIntelLocation l;
+        l.country = country;
+        l.state = state;
+        l.city = city;
+        l.confidence = conf;
+        l.confidence_pct = pct;
+        l.lat = lat;
+        l.lon = lon;
+        l.has_coord = ValidateGeoCoord(lat, lon);
+        l.explanation = reason;
+        AppendUniqueHeuristicLoc(out.locations, std::move(l));
+    };
+
+    try {
+        std::regex by_plate(R"(\b\d{4}\s?[A-Za-z]{2}[-\s]?([1-7])\b)");
+        std::smatch bm;
+        if (std::regex_search(corpus, bm, by_plate) && bm.size() >= 2) {
+            const int reg = bm[1].str()[0] - '0';
+            struct ByReg { const char* city; const char* state; double lat; double lon; };
+            static constexpr ByReg kByRegs[7] = {
+                {"Брест", "Брестская область", 52.0976, 23.7341},
+                {"Витебск", "Витебская область", 55.1904, 30.2049},
+                {"Гомель", "Гомельская область", 52.4345, 30.9754},
+                {"Гродно", "Гродненская область", 53.6884, 23.8258},
+                {"Минск", "Минская область", 53.9006, 27.5590},
+                {"Могилёв", "Могилёвская область", 53.9007, 30.3313},
+                {"Минск", "г. Минск", 53.9006, 27.5590}
+            };
+            if (reg >= 1 && reg <= 7) {
+                const auto& r = kByRegs[reg - 1];
+                evidence.push_back("Госномер РБ региона -" + std::to_string(reg) + " (" + r.state + ")");
+                add_country_guess("Беларусь", r.state, r.city, r.lat, r.lon, "Medium", 74,
+                                  "Обнаружен формат автомобильного номера Республики Беларусь с кодом региона " + std::to_string(reg) + ".");
+            }
+        }
+    } catch (...) {
+    }
+
+    auto cities = geoint::ExtractCityMentionsFromText(corpus);
+    for (const auto& cname : cities) {
+        double clat = 0.0, clon = 0.0;
+        std::string canon;
+        if (geoint::FindOfflineCityCoordinates(cname, clat, clon, canon)) {
+            evidence.push_back("Упомянут город: " + canon);
+            add_country_guess("", "", canon.c_str(), clat, clon, "Medium", 72,
+                              "Город «" + canon + "» извлечён из текста на фото / контекста и сопоставлен со справочником координат.");
+        }
+    }
+
+    if (corpus.find("\xD1\x9E") != std::string::npos || corpus.find("\xD0\x8E") != std::string::npos ||
+        low.find(".by") != std::string::npos || low.find("+375") != std::string::npos) {
+        evidence.push_back("Белорусские маркеры (ў / .by / +375)");
+        add_country_guess("Беларусь", "Минская область", "Минск", 53.9006, 27.5590, "Medium", 66,
+                          "На фото/в OCR присутствуют уникальные белорусские маркеры (буква ў, домен .by или код +375).");
+    }
+    if (corpus.find("\xD1\x94") != std::string::npos || corpus.find("\xD1\x97") != std::string::npos ||
+        corpus.find("\xD2\x91") != std::string::npos || low.find(".ua") != std::string::npos ||
+        low.find("+380") != std::string::npos) {
+        evidence.push_back("Украинские маркеры (є/ї/ґ / .ua / +380)");
+        add_country_guess("Украина", "Киевская область", "Киев", 50.4501, 30.5234, "Medium", 66,
+                          "На фото/в OCR присутствуют украинские маркеры (буквы є/ї/ґ, домен .ua или код +380).");
+    }
+    if (low.find(".kz") != std::string::npos || low.find("+7 7") != std::string::npos || low.find("+77") != std::string::npos) {
+        evidence.push_back("Казахстанские маркеры (.kz / +7 7xx)");
+        add_country_guess("Казахстан", "Астана", "Астана", 51.1694, 71.4491, "Low", 52,
+                          "Найдены казахстанские доменные или телефонные маркеры (.kz / +7 7xx).");
+    }
+    if (low.find(".ru") != std::string::npos || low.find("+7 9") != std::string::npos || low.find("+79") != std::string::npos ||
+        low.find("+7 (495)") != std::string::npos || low.find("+7 (812)") != std::string::npos) {
+        evidence.push_back("Российские маркеры (.ru / +7)");
+        add_country_guess("Россия", "Москва", "Москва", 55.7558, 37.6173, "Low", 54,
+                          "Найдены российские доменные/телефонные маркеры (.ru / +7).");
+    }
+    if (low.find(".pl") != std::string::npos || low.find("+48") != std::string::npos ||
+        corpus.find("\xC5\x82") != std::string::npos || corpus.find("\xC5\xBC") != std::string::npos) {
+        evidence.push_back("Польские маркеры (ł/ż / .pl / +48)");
+        add_country_guess("Польша", "Мазовецкое воеводство", "Варшава", 52.2297, 21.0122, "Low", 55,
+                          "Обнаружены польская диакритика или маркеры .pl / +48.");
+    }
+    if (low.find(".de") != std::string::npos || low.find("+49") != std::string::npos ||
+        corpus.find("\xC3\x9F") != std::string::npos) {
+        evidence.push_back("Немецкие маркеры (ß / .de / +49)");
+        add_country_guess("Германия", "Берлин", "Берлин", 52.5200, 13.4050, "Low", 55,
+                          "Обнаружены немецкие маркеры (ß, .de или +49).");
+    }
+    if (low.find(".tr") != std::string::npos || low.find("+90") != std::string::npos ||
+        corpus.find("\xC4\x9F") != std::string::npos || corpus.find("\xC5\x9F") != std::string::npos) {
+        evidence.push_back("Турецкие маркеры (ğ/ş / .tr / +90)");
+        add_country_guess("Турция", "Стамбул", "Стамбул", 41.0082, 28.9784, "Low", 55,
+                          "Обнаружены турецкие символы (ğ/ş) или маркеры .tr / +90.");
+    }
+
+    if (!out.locations.empty()) {
+        std::string ev_str;
+        for (size_t i = 0; i < evidence.size(); ++i) {
+            if (i > 0) ev_str += "; ";
+            ev_str += evidence[i];
+        }
+        out.interpretation =
+            "Локальный анализ без API ключей (OCR / номера / домены / скрипты). Найдены признаки: " + ev_str +
+            ". Для полноценного визуального анализа архитектуры, дорог и ландшафта без API запустите setup_geointel.bat (локальный Ollama).";
+        out.raw_json = FormatGeoIntelJson(out);
+        out.ok = true;
+    } else {
+        out.ok = false;
+        out.error_message =
+            "Локальная Vision-модель (Ollama) и API ключ не настроены, а текстовых/номерных зацепок на фото не найдено. "
+            "Запустите setup_geointel.bat — он автоматически установит локальную Vision-модель Ollama (БЕЗ API ключей).";
+    }
+    return out;
+}
+
 }
 
 std::string GetEnvApiKey() {
@@ -540,7 +763,7 @@ bool LoadGeoIntelConfig(AppSettings& settings, std::string_view explicit_path) {
             auto j = nlohmann::json::parse(raw, nullptr, false);
             if (j.is_object()) {
                 if (j.contains("mode") && j["mode"].is_number_integer()) {
-                    settings.geointel_mode = std::clamp(j["mode"].get<int>(), 0, 3);
+                    settings.geointel_mode = std::clamp(j["mode"].get<int>(), 0, 4);
                 }
                 std::string k = jutil::GetStr(j, "api_key", 256);
                 if (!k.empty()) settings.geointel_api_key = k;
@@ -922,11 +1145,92 @@ std::string FormatGeoIntelJson(const GeoIntelAnalysis& res) {
     return root.dump(2);
 }
 
+bool DetectLocalOllamaVisionModel(
+    std::string& out_model,
+    std::vector<std::string>* all_models) {
+    out_model.clear();
+    if (all_models) all_models->clear();
+    if (!IsLocalPortOpen(11434, 120)) return false;
+
+    HttpRequestOptions opts;
+    opts.timeout_ms = 1500;
+    HttpResponse r = HttpGet("http://127.0.0.1:11434/api/tags", opts);
+    if (!r.ok || r.status_code != 200) return false;
+
+    auto j = nlohmann::json::parse(r.body, nullptr, false);
+    if (!j.is_object() || !j.contains("models") || !j["models"].is_array()) return false;
+
+    int best_prio = 0;
+    for (const auto& m : j["models"]) {
+        if (!m.is_object()) continue;
+        std::string name = jutil::GetStr(m, "name", 120);
+        if (name.empty()) continue;
+        if (all_models) all_models->push_back(name);
+        const int prio = VisionModelPriority(name);
+        if (prio > best_prio) {
+            best_prio = prio;
+            out_model = name;
+        }
+    }
+    return !out_model.empty();
+}
+
+std::string ResolveSetupScriptPath() {
+    wchar_t exe_buf[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    std::error_code ec;
+    if (len > 0 && len < MAX_PATH) {
+        std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+        if (std::filesystem::is_regular_file(exe_dir / "setup_geointel.bat", ec)) {
+            return utils::WideToUtf8((exe_dir / "setup_geointel.bat").wstring());
+        }
+        if (std::filesystem::is_regular_file(exe_dir.parent_path() / "setup_geointel.bat", ec)) {
+            return utils::WideToUtf8((exe_dir.parent_path() / "setup_geointel.bat").wstring());
+        }
+    }
+    if (std::filesystem::is_regular_file("setup_geointel.bat", ec)) {
+        return utils::WideToUtf8(std::filesystem::absolute("setup_geointel.bat", ec).wstring());
+    }
+    return {};
+}
+
 GeoIntelProbeResult ProbeGeoIntelBackend(
     const AppSettings& settings,
     const std::atomic<bool>* cancel_flag) {
     GeoIntelProbeResult res;
-    const EngineMode mode = static_cast<EngineMode>(std::clamp(settings.geointel_mode, 0, 3));
+    const EngineMode mode = static_cast<EngineMode>(std::clamp(settings.geointel_mode, 0, 4));
+
+    if (mode == EngineMode::AutoZeroApi) {
+        std::string ollama_model;
+        std::vector<std::string> installed;
+        if (DetectLocalOllamaVisionModel(ollama_model, &installed)) {
+            res.available = true;
+            res.models = std::move(installed);
+            res.status_text = "Локальный Ollama без API готов: " + ollama_model;
+            return res;
+        }
+        std::string lm_model;
+        if (DetectLocalLmStudioModel(lm_model)) {
+            res.available = true;
+            res.models.push_back(lm_model);
+            res.status_text = "Локальный LM Studio без API готов: " + lm_model;
+            return res;
+        }
+        if (IsLocalPortOpen(5000, 120)) {
+            AppSettings wcfg = settings;
+            wcfg.geointel_mode = static_cast<int>(EngineMode::ExternalGeoIntelWeb);
+            auto wr = ProbeGeoIntelBackend(wcfg, cancel_flag);
+            if (wr.available) return wr;
+        }
+        if (!EffectiveApiKey(settings).empty()) {
+            res.available = true;
+            res.status_text = "Найден API ключ — готов режим Native Gemini (" + settings.geointel_model + ")";
+            return res;
+        }
+        res.available = true;
+        res.status_text = "Работает локальный Zero-API эвристический режим. Для Vision-нейросети без API запустите setup_geointel.bat";
+        return res;
+    }
 
     if (mode == EngineMode::ExternalGeoIntelWeb) {
         const std::string base = StripTrailingSlash(
@@ -991,20 +1295,39 @@ GeoIntelProbeResult ProbeGeoIntelBackend(
             settings.geointel_endpoint.empty()
                 ? "https://generativelanguage.googleapis.com/v1beta/models"
                 : settings.geointel_endpoint);
-        const std::string model = utils::Trim(settings.geointel_model).empty()
-            ? "gemini-2.5-flash"
+        const std::string req_model = utils::Trim(settings.geointel_model).empty()
+            ? "gemini-3-flash-preview"
             : utils::Trim(settings.geointel_model);
         HttpRequestOptions opts;
-        opts.timeout_ms = 6000;
+        opts.timeout_ms = 12000;
         opts.cancel_flag = cancel_flag;
-        HttpResponse hr = HttpGet(base + "/" + model, opts, {{"x-goog-api-key", api_key}});
-        if (hr.ok && hr.status_code == 200) {
+        const std::string ping_body = R"({"contents":[{"parts":[{"text":"Reply OK"}]}],"generationConfig":{"maxOutputTokens":16}})";
+        const std::vector<std::pair<std::string, std::string>> hdrs = {{"x-goog-api-key", api_key}};
+
+        std::vector<std::string> try_models = {req_model, "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-flash-lite-latest"};
+        HttpResponse last_hr;
+        std::string working_model;
+        for (size_t i = 0; i < try_models.size(); ++i) {
+            if (i > 0 && try_models[i] == req_model) continue;
+            last_hr = HttpPostJson(base + "/" + try_models[i] + ":generateContent", ping_body, hdrs, opts);
+            if (last_hr.ok && last_hr.status_code == 200) {
+                working_model = try_models[i];
+                break;
+            }
+            if (last_hr.status_code != 404 && last_hr.status_code != 429 && last_hr.status_code != 503) {
+                break;
+            }
+        }
+        if (!working_model.empty()) {
             res.available = true;
-            res.status_text = "Подключено: " + model + " (" + std::to_string(hr.latency_ms) + " ms)";
+            res.models.push_back(working_model);
+            res.status_text = (working_model == req_model)
+                ? ("Подключено: " + working_model + " (" + std::to_string(last_hr.latency_ms) + " ms)")
+                : ("Ключ OK! Автозамена модели " + req_model + " -> " + working_model + " (" + std::to_string(last_hr.latency_ms) + " ms)");
             return res;
         }
         res.available = false;
-        res.status_text = "Ошибка проверки API: " + ExtractHttpApiError(hr);
+        res.status_text = "Ошибка проверки API: " + ExtractHttpApiError(last_hr);
         return res;
     }
 
@@ -1053,10 +1376,10 @@ GeoIntelAnalysis AnalyzeImageWithGeoIntel(
     out.attempted = true;
     const auto t0 = std::chrono::steady_clock::now();
 
-    const EngineMode mode = static_cast<EngineMode>(std::clamp(settings.geointel_mode, 0, 3));
+    const EngineMode mode = static_cast<EngineMode>(std::clamp(settings.geointel_mode, 0, 4));
     const std::string api_key = EffectiveApiKey(settings);
     const std::string model = utils::Trim(settings.geointel_model).empty()
-        ? "gemini-2.5-flash"
+        ? "gemini-3-flash-preview"
         : utils::Trim(settings.geointel_model);
     out.model_used = model;
 
@@ -1066,6 +1389,46 @@ GeoIntelAnalysis AnalyzeImageWithGeoIntel(
         const auto t1 = std::chrono::steady_clock::now();
         out.latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
     };
+
+    if (mode == EngineMode::AutoZeroApi) {
+        std::string ollama_model;
+        if (DetectLocalOllamaVisionModel(ollama_model)) {
+            AppSettings local_cfg = settings;
+            local_cfg.geointel_mode = static_cast<int>(EngineMode::OpenAiCompatible);
+            local_cfg.geointel_endpoint = "http://127.0.0.1:11434/v1/chat/completions";
+            local_cfg.geointel_model = ollama_model;
+            local_cfg.geointel_api_key.clear();
+            auto r = AnalyzeImageWithGeoIntel(img, crop, query, local_cfg, cancel_flag);
+            r.backend_used = "Local Ollama Vision (без API // " + ollama_model + ")";
+            return r;
+        }
+        std::string lm_model;
+        if (DetectLocalLmStudioModel(lm_model)) {
+            AppSettings local_cfg = settings;
+            local_cfg.geointel_mode = static_cast<int>(EngineMode::OpenAiCompatible);
+            local_cfg.geointel_endpoint = "http://127.0.0.1:1234/v1/chat/completions";
+            local_cfg.geointel_model = lm_model;
+            local_cfg.geointel_api_key.clear();
+            auto r = AnalyzeImageWithGeoIntel(img, crop, query, local_cfg, cancel_flag);
+            r.backend_used = "Local LM Studio Vision (без API // " + lm_model + ")";
+            return r;
+        }
+        if (!api_key.empty() && IsLocalPortOpen(5000, 120)) {
+            AppSettings web_cfg = settings;
+            web_cfg.geointel_mode = static_cast<int>(EngineMode::ExternalGeoIntelWeb);
+            web_cfg.geointel_web_url = "http://127.0.0.1:5000";
+            auto r = AnalyzeImageWithGeoIntel(img, crop, query, web_cfg, cancel_flag);
+            if (r.ok) return r;
+        }
+        if (!api_key.empty()) {
+            AppSettings gem_cfg = settings;
+            gem_cfg.geointel_mode = static_cast<int>(EngineMode::NativeGemini);
+            return AnalyzeImageWithGeoIntel(img, crop, query, gem_cfg, cancel_flag);
+        }
+        out = RunBuiltInZeroApiHeuristics(query);
+        finish_time();
+        return out;
+    }
 
     if (mode == EngineMode::ExternalGeoIntelWeb) {
         const std::string base = StripTrailingSlash(
@@ -1305,21 +1668,57 @@ GeoIntelAnalysis AnalyzeImageWithGeoIntel(
             {"x-goog-api-key", api_key}
         };
 
-        std::string ep_url = base + "/" + model + ":generateContent";
-        HttpResponse r = HttpPostJson(ep_url, payload_str, headers, opts);
-
-        if (r.status_code == 404 && !(cancel_flag && cancel_flag->load())) {
-            std::string alt_base = base;
-            const size_t p_beta = alt_base.find("/v1beta/");
-            const size_t p_v1 = alt_base.find("/v1/");
-            if (p_beta != std::string::npos) {
-                alt_base.replace(p_beta, 8, "/v1/");
-                r = HttpPostJson(alt_base + "/" + model + ":generateContent", payload_str, headers, opts);
-            } else if (p_v1 != std::string::npos) {
-                alt_base.replace(p_v1, 4, "/v1beta/");
-                r = HttpPostJson(alt_base + "/" + model + ":generateContent", payload_str, headers, opts);
+        std::vector<std::string> model_chain;
+        model_chain.push_back(model);
+        static constexpr const char* kFallbacks[] = {
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite",
+            "gemini-flash-lite-latest"
+        };
+        for (const char* fb : kFallbacks) {
+            if (std::find(model_chain.begin(), model_chain.end(), fb) == model_chain.end()) {
+                model_chain.emplace_back(fb);
             }
         }
+
+        HttpResponse r;
+        std::string active_model = model;
+        for (size_t mi = 0; mi < model_chain.size(); ++mi) {
+            if (cancel_flag && cancel_flag->load()) break;
+            active_model = model_chain[mi];
+            r = HttpPostJson(base + "/" + active_model + ":generateContent", payload_str, headers, opts);
+            if (r.ok && r.status_code == 200) {
+                break;
+            }
+            if (r.status_code == 404 && mi == 0 && !(cancel_flag && cancel_flag->load())) {
+                std::string alt_base = base;
+                const size_t p_beta = alt_base.find("/v1beta/");
+                const size_t p_v1 = alt_base.find("/v1/");
+                if (p_beta != std::string::npos) {
+                    alt_base.replace(p_beta, 8, "/v1/");
+                    HttpResponse r_alt = HttpPostJson(alt_base + "/" + active_model + ":generateContent", payload_str, headers, opts);
+                    if (r_alt.ok && r_alt.status_code == 200) {
+                        r = std::move(r_alt);
+                        break;
+                    }
+                } else if (p_v1 != std::string::npos) {
+                    alt_base.replace(p_v1, 4, "/v1beta/");
+                    HttpResponse r_alt = HttpPostJson(alt_base + "/" + active_model + ":generateContent", payload_str, headers, opts);
+                    if (r_alt.ok && r_alt.status_code == 200) {
+                        r = std::move(r_alt);
+                        break;
+                    }
+                }
+            }
+            const bool retryable_model_err =
+                (r.status_code == 404 || r.status_code == 429 || r.status_code == 503 || r.status_code == 0);
+            if (!retryable_model_err) {
+                break;
+            }
+        }
+
+        out.model_used = active_model;
+        out.backend_used = "Native GeoIntel (" + active_model + ")";
 
         if (!r.ok || r.status_code != 200) {
             out.error_message = ExtractHttpApiError(r);

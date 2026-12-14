@@ -834,7 +834,7 @@ struct AppSettings {
     bool enable_local_datasets = true;
     int geointel_mode = 4;
     std::string geointel_api_key;
-    std::string geointel_model = "gemini-2.5-flash";
+    std::string geointel_model = "gemini-3-flash-preview";
     std::string geointel_endpoint = "https://generativelanguage.googleapis.com/v1beta/models";
     std::string geointel_web_url = "http://127.0.0.1:5000";
     std::string geointel_cli_path = "geointel";

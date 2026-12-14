@@ -1283,6 +1283,18 @@ void TestGeoIntelEngine() {
     assert(report::RenderMarkdown(rep_s).find("GeoIntel Visual Geolocation") != std::string::npos);
     assert(report::RenderHtml(rep_s).find("Nezalezhnastsi") != std::string::npos);
 
+    AppSettings cfg_auto;
+    cfg_auto.geointel_mode = static_cast<int>(geointel::EngineMode::AutoZeroApi);
+    cfg_auto.geointel_api_key.clear();
+    geointel::GeoIntelQuery q_zero;
+    q_zero.osint_hints = "OCR text on photo: 1234 AB-7 | Беларусбанк belarusbank.by | +375 29 123-45-67 | Минск";
+    image::LoadedImage empty_img;
+    auto r_zero = geointel::AnalyzeImageWithGeoIntel(empty_img, {0.0f, 0.0f, 1.0f, 1.0f}, q_zero, cfg_auto);
+    assert(r_zero.ok);
+    assert(!r_zero.locations.empty());
+    assert(r_zero.locations.front().has_coord);
+    assert(std::abs(r_zero.locations.front().lat - 53.9006) < 0.1);
+
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
         SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1337,10 +1349,11 @@ void TestGeoIntelEngine() {
                         }
 
                         std::string resp_body;
+                        std::string status_line = "HTTP/1.1 200 OK";
                         if (req_raw.find("GET /api/health") == 0) {
                             resp_body = R"({"status":"ok","message":"GeoIntel Web API is running"})";
                         } else if (req_raw.find("GET /api/models") == 0) {
-                            resp_body = R"({"models":{"gemini-3-flash-preview":"Gemini 3 Flash","gemini-2.5-flash":"Gemini 2.5 Flash"}})";
+                            resp_body = R"({"models":{"gemini-3-flash-preview":"Gemini 3 Flash","gemini-3.1-flash-lite":"Gemini 3.1 Flash Lite"}})";
                         } else if (req_raw.find("POST /api/analyze") == 0) {
                             if (req_raw.find("x-api-key") != std::string::npos || req_raw.find("X-Api-Key") != std::string::npos) {
                                 if (req_raw.find("data:image/jpeg;base64,") != std::string::npos) {
@@ -1348,6 +1361,9 @@ void TestGeoIntelEngine() {
                                 }
                             }
                             resp_body = R"({"interpretation":"Mock GeoIntel Web response.","locations":[{"country":"Belarus","state":"Minsk","city":"Minsk","confidence":"High","coordinates":{"latitude":53.9006,"longitude":27.5590},"explanation":"Matched Minsk center."}]})";
+                        } else if (req_raw.find("gemini-2.5-flash:generateContent") != std::string::npos) {
+                            status_line = "HTTP/1.1 404 Not Found";
+                            resp_body = R"({"error":{"code":404,"message":"This model models/gemini-2.5-flash is no longer available to new users."}})";
                         } else if (req_raw.find(":generateContent") != std::string::npos) {
                             if (req_raw.find("inline_data") != std::string::npos &&
                                 (req_raw.find("x-goog-api-key") != std::string::npos || req_raw.find("X-Goog-Api-Key") != std::string::npos)) {
@@ -1363,7 +1379,7 @@ void TestGeoIntelEngine() {
                             resp_body = R"({"error":"not found"})";
                         }
                         std::string http_resp =
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                            status_line + "\r\nContent-Type: application/json\r\nContent-Length: " +
                             std::to_string(resp_body.size()) + "\r\nConnection: close\r\n\r\n" + resp_body;
                         send(cli, http_resp.data(), static_cast<int>(http_resp.size()), 0);
                         closesocket(cli);
@@ -1400,6 +1416,7 @@ void TestGeoIntelEngine() {
                 cfg_gem.geointel_api_key = "test-gem-key";
                 auto r_gem = geointel::AnalyzeImageWithGeoIntel(mock_img, full_crop, gq, cfg_gem);
                 assert(r_gem.ok && r_gem.locations.size() == 1 && r_gem.locations[0].city == "Berlin");
+                assert(r_gem.model_used == "gemini-3-flash-preview");
                 assert(seen_gemini.load() == 1);
 
                 AppSettings cfg_oai;

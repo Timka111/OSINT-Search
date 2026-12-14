@@ -6424,30 +6424,36 @@ void AppGui::RenderGeoIntelConfigControls(const char* id_suffix) {
 
     static constexpr const char* kModeLabels[] = {
         "Native GeoIntel (Gemini API)",
-        "Vision API (OpenRouter / Ollama / LM Studio)",
+        "Vision API (Ollama / OpenRouter / LM Studio)",
         "External GeoIntel Web (geointel --web)",
-        "External GeoIntel CLI (pip install geointel)"
+        "External GeoIntel CLI (pip install geointel)",
+        "Auto — БЕЗ API (Локальный Ollama / Эвристика / API)"
     };
     const int prev_mode = settings_.geointel_mode;
-    ImGui::SetNextItemWidth(310.0f * ui_scale_);
-    if (ImGui::Combo("Движок GeoIntel", &settings_.geointel_mode, kModeLabels, 4)) {
+    ImGui::SetNextItemWidth(340.0f * ui_scale_);
+    if (ImGui::Combo("Движок GeoIntel", &settings_.geointel_mode, kModeLabels, 5)) {
         if (settings_.geointel_mode == 0 &&
             (settings_.geointel_endpoint.empty() || settings_.geointel_endpoint.find("googleapis.com") == std::string::npos)) {
             settings_.geointel_endpoint = "https://generativelanguage.googleapis.com/v1beta/models";
             if (settings_.geointel_model.empty() || settings_.geointel_model.find("gemini") == std::string::npos) {
-                settings_.geointel_model = "gemini-2.5-flash";
+                settings_.geointel_model = "gemini-3-flash-preview";
             }
             SyncGeoIntelBuffersFromSettings();
         } else if (settings_.geointel_mode == 1 && prev_mode != 1 &&
                    settings_.geointel_endpoint.find("googleapis.com") != std::string::npos) {
-            settings_.geointel_endpoint = "https://openrouter.ai/api/v1/chat/completions";
-            settings_.geointel_model = "google/gemini-2.5-flash";
+            settings_.geointel_endpoint = "http://127.0.0.1:11434/v1/chat/completions";
+            settings_.geointel_model = "gemma3:4b";
             SyncGeoIntelBuffersFromSettings();
         }
     }
     ImGui::SameLine();
     ImGui::SetNextItemWidth(100.0f * ui_scale_);
     ImGui::SliderInt("Таймаут (с)", &settings_.geointel_timeout_sec, 15, 180);
+
+    if (settings_.geointel_mode == 4) {
+        ImGui::TextColored(colors::NeonGreen,
+            "Авторежим БЕЗ API: автоматически ищет локальный Ollama (11434) -> LM Studio (1234) -> geointel --web -> GEMINI_API_KEY -> встроенная эвристика.");
+    }
 
     const std::string env_key = geointel::GetEnvApiKey();
     ImGui::SetNextItemWidth(270.0f * ui_scale_);
@@ -6473,18 +6479,18 @@ void AppGui::RenderGeoIntelConfigControls(const char* id_suffix) {
     }
     if (settings_.geointel_mode == 0 || settings_.geointel_mode == 2) {
         ImGui::SameLine();
-        if (ImGui::SmallButton("2.5-flash")) {
-            settings_.geointel_model = "gemini-2.5-flash";
-            SyncGeoIntelBuffersFromSettings();
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("2.5-pro")) {
-            settings_.geointel_model = "gemini-2.5-pro";
-            SyncGeoIntelBuffersFromSettings();
-        }
-        ImGui::SameLine();
         if (ImGui::SmallButton("3-flash-preview")) {
             settings_.geointel_model = "gemini-3-flash-preview";
+            SyncGeoIntelBuffersFromSettings();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("3.1-flash-lite")) {
+            settings_.geointel_model = "gemini-3.1-flash-lite";
+            SyncGeoIntelBuffersFromSettings();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("flash-lite-latest")) {
+            settings_.geointel_model = "gemini-flash-lite-latest";
             SyncGeoIntelBuffersFromSettings();
         }
         ImGui::SameLine();
@@ -6509,7 +6515,7 @@ void AppGui::RenderGeoIntelConfigControls(const char* id_suffix) {
             ImGui::SameLine();
             if (ImGui::SmallButton("Ollama Local")) {
                 settings_.geointel_endpoint = "http://127.0.0.1:11434/v1/chat/completions";
-                settings_.geointel_model = "qwen2.5vl:7b";
+                settings_.geointel_model = "gemma3:4b";
                 SyncGeoIntelBuffersFromSettings();
             }
             ImGui::SameLine();
@@ -6525,7 +6531,7 @@ void AppGui::RenderGeoIntelConfigControls(const char* id_suffix) {
         }
         ImGui::SameLine();
         ImGui::TextColored(colors::TextMuted, "Запуск сервера: geointel --web");
-    } else {
+    } else if (settings_.geointel_mode == 3) {
         ImGui::SetNextItemWidth(260.0f * ui_scale_);
         if (ImGui::InputTextWithHint("Команда CLI", "geointel", geointel_cli_buf_, sizeof(geointel_cli_buf_))) {
             settings_.geointel_cli_path = utils::Trim(geointel_cli_buf_);
@@ -6536,7 +6542,27 @@ void AppGui::RenderGeoIntelConfigControls(const char* id_suffix) {
 
     ImGui::Checkbox("Отправлять в GeoIntel только выделенный кроп (иначе всё фото)", &geo_geointel_use_crop_);
 
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.48f, 0.34f, 0.90f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.56f, 0.36f, 0.94f));
+    if (ImGui::SmallButton("Автонастройка (setup_geointel.bat)")) {
+        const std::string bat = geointel::ResolveSetupScriptPath();
+        if (!bat.empty() && utils::OpenUrlInBrowser(bat)) {
+            status_toast_ = "Запущен мастер настройки setup_geointel.bat";
+        } else {
+            status_toast_ = "Запустите setup_geointel.bat в папке проекта OSINT-Search";
+        }
+        toast_timer_ = 3.0f;
+    }
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Перезагрузить конфиг")) {
+        geointel::LoadGeoIntelConfig(settings_);
+        SyncGeoIntelBuffersFromSettings();
+        StartGeoIntelProbe();
+        status_toast_ = "Конфиг GeoIntel перезагружен";
+        toast_timer_ = 2.0f;
+    }
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.42f, 0.52f, 0.90f));
     if (ImGui::SmallButton("Сохранить конфиг")) {
         SyncGeoIntelSettingsFromBuffers();
         std::string err;
@@ -6554,11 +6580,11 @@ void AppGui::RenderGeoIntelConfigControls(const char* id_suffix) {
         StartGeoIntelProbe();
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Получить ключ (AI Studio)")) {
+    if (ImGui::SmallButton("Ключ AI Studio")) {
         utils::OpenUrlInBrowser("https://aistudio.google.com/apikey");
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Repo: atiilla/GeoIntel")) {
+    if (ImGui::SmallButton("atiilla/GeoIntel")) {
         utils::OpenUrlInBrowser("https://github.com/atiilla/GeoIntel");
     }
 
@@ -6682,10 +6708,11 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
         const bool key_ok = !geointel::EffectiveApiKey(settings_).empty() ||
                             settings_.geointel_mode == 1 ||
                             settings_.geointel_mode == 2 ||
-                            settings_.geointel_mode == 3;
-        static constexpr const char* kShortMode[] = {"Gemini API", "Vision API", "Web Bridge", "CLI Bridge"};
+                            settings_.geointel_mode == 3 ||
+                            settings_.geointel_mode == 4;
+        static constexpr const char* kShortMode[] = {"Gemini API", "Vision API", "Web Bridge", "CLI Bridge", "Auto (No API)"};
         DrawStatusPill(
-            kShortMode[std::clamp(settings_.geointel_mode, 0, 3)],
+            kShortMode[std::clamp(settings_.geointel_mode, 0, 4)],
             key_ok ? colors::NeonCyan : colors::NeonAmber);
 
         if (geo_show_geointel_cfg_) {
@@ -6896,6 +6923,18 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
         ImGui::BulletText("Прямой мост к atiilla/GeoIntel Web (geointel --web) или CLI (pip install geointel)");
         ImGui::BulletText("Автосверка координат с EXIF GPS, солнечной дугой и OpenStreetMap Nominatim");
         ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.56f, 0.36f, 0.94f));
+        if (ImGui::SmallButton("Автонастройка БЕЗ API (setup_geointel.bat)##WELCOME")) {
+            const std::string bat = geointel::ResolveSetupScriptPath();
+            if (!bat.empty() && utils::OpenUrlInBrowser(bat)) {
+                status_toast_ = "Запущен мастер настройки setup_geointel.bat";
+            } else {
+                status_toast_ = "Запустите setup_geointel.bat в папке проекта OSINT-Search";
+            }
+            toast_timer_ = 3.0f;
+        }
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
         if (ImGui::SmallButton("Открыть настройки GeoIntel##WELCOME")) {
             geo_show_geointel_cfg_ = true;
         }
@@ -6956,12 +6995,15 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
                 char lat_pill[48];
                 std::snprintf(lat_pill, sizeof(lat_pill), "OK %.1fs", static_cast<double>(g.geointel.latency_ms) / 1000.0);
                 DrawStatusPill(lat_pill, colors::NeonGreen);
-                ImGui::SameLine();
                 if (ImGui::SmallButton("Copy GeoIntel JSON")) {
                     CopyToClipboard(geointel::FormatGeoIntelJson(g.geointel), status_toast_, toast_timer_);
                 }
             } else {
                 DrawStatusPill("ERROR", colors::NeonRed);
+                if (ImGui::SmallButton("Автонастройка (setup_geointel.bat)##ERR")) {
+                    const std::string bat = geointel::ResolveSetupScriptPath();
+                    if (!bat.empty()) utils::OpenUrlInBrowser(bat);
+                }
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Настройки GeoIntel##ERR")) {
                     geo_show_geointel_cfg_ = true;
@@ -6970,9 +7012,12 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
             ImGui::Separator();
 
             if (!g.geointel.ok) {
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextColored(colors::NeonRed, "%s", g.geointel.error_message.c_str());
+                ImGui::Spacing();
                 ImGui::TextColored(colors::TextMuted,
-                    "Поддерживаются: Native Gemini API (GEMINI_API_KEY), OpenRouter/Ollama, локальный сервер 'geointel --web' или CLI 'geointel'.");
+                    "Поддерживаются: Native Gemini API (gemini-3-flash-preview / gemini-3.1-flash-lite), локальный Ollama без API, сервер 'geointel --web' или CLI 'geointel'.");
+                ImGui::PopTextWrapPos();
             } else {
                 if (!g.geointel.interpretation.empty()) {
                     ImGui::TextColored(colors::TextMuted, "Аналитическая сводка (8 категорий визуальных признаков):");

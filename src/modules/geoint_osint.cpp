@@ -1467,15 +1467,16 @@ GeoIntIntel AnalyzeGeoLocation(
     if (cancel_flag && cancel_flag->load()) return out;
 
     const bool has_visual_input = !img.rgba.empty() || !utils::Trim(req.image_url_input).empty();
-    if (req.run_geointel && has_visual_input) {
-        const auto mode = static_cast<geointel::EngineMode>(std::clamp(settings.geointel_mode, 0, 3));
+    if (req.run_geointel && (has_visual_input || !utils::Trim(req.text_clues).empty())) {
+        const auto mode = static_cast<geointel::EngineMode>(std::clamp(settings.geointel_mode, 0, 4));
         const bool key_ready = !geointel::EffectiveApiKey(settings).empty();
         const bool should_invoke =
             req.explicit_geointel_run ||
-            (mode == geointel::EngineMode::NativeGemini && key_ready) ||
-            (mode == geointel::EngineMode::OpenAiCompatible && !utils::Trim(settings.geointel_endpoint).empty()) ||
-            (mode == geointel::EngineMode::ExternalGeoIntelWeb && !utils::Trim(settings.geointel_web_url).empty()) ||
-            (mode == geointel::EngineMode::ExternalGeoIntelCli);
+            (mode == geointel::EngineMode::AutoZeroApi && has_visual_input) ||
+            (mode == geointel::EngineMode::NativeGemini && key_ready && has_visual_input) ||
+            (mode == geointel::EngineMode::OpenAiCompatible && !utils::Trim(settings.geointel_endpoint).empty() && has_visual_input) ||
+            (mode == geointel::EngineMode::ExternalGeoIntelWeb && !utils::Trim(settings.geointel_web_url).empty() && has_visual_input) ||
+            (mode == geointel::EngineMode::ExternalGeoIntelCli && has_visual_input);
 
         if (should_invoke) {
             geointel::GeoIntelQuery gq;
