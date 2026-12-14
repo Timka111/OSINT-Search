@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 #include "modules/geoint_osint.hpp"
+#include "modules/geointel_engine.hpp"
 #include "modules/graph_analytics.hpp"
 #include "modules/image_osint.hpp"
 
@@ -170,6 +171,10 @@ private:
     void RenderTabTelegram(const ScanSession& s, bool scanning);
     void RenderTabGeoInt(const ScanSession& s, bool scanning);
     void RenderGeoMiniMap(const GeoIntIntel& gi, float width, float height);
+    void RenderGeoIntelConfigControls(const char* id_suffix);
+    void SyncGeoIntelBuffersFromSettings();
+    void SyncGeoIntelSettingsFromBuffers();
+    void StartGeoIntelProbe();
     void RenderTabLinkGraph(const ScanSession& s, float time_sec);
     void RenderTabFullName(const ScanSession& s, bool scanning);
     void RenderTabBreachDatasets(const ScanSession& s);
@@ -234,6 +239,22 @@ private:
     float geo_manual_l_ = 1.0f;
     bool geo_run_ocr_ = true;
     bool geo_upload_crop_ = true;
+    bool geo_run_geointel_ = true;
+    bool geo_geointel_use_crop_ = false;
+    bool geo_show_geointel_cfg_ = false;
+    bool geo_show_api_key_ = false;
+    char geo_context_buf_[384]{};
+    char geo_guess_buf_[256]{};
+    char geo_img_url_buf_[512]{};
+    char geointel_key_buf_[256]{};
+    char geointel_model_buf_[128]{};
+    char geointel_endpoint_buf_[256]{};
+    char geointel_web_url_buf_[256]{};
+    char geointel_cli_buf_[256]{};
+    std::mutex geointel_probe_mtx_;
+    std::atomic<bool> geointel_probing_{false};
+    geointel::GeoIntelProbeResult geointel_probe_result_;
+    std::thread geointel_probe_thread_;
     GeoIntIntel geo_live_preview_;
 
     ImVec2 graph_pan_{0.0f, 0.0f};

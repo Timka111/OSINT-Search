@@ -380,6 +380,35 @@ struct GeoPoiPlace {
     std::string street_view_url;
 };
 
+struct GeoIntelLocation {
+    std::string country;
+    std::string state;
+    std::string city;
+    std::string confidence = "Medium";
+    int confidence_pct = 65;
+    double lat = 0.0;
+    double lon = 0.0;
+    bool has_coord = false;
+    std::string explanation;
+    std::string osm_verified_address;
+    std::string maps_url;
+    std::string yandex_url;
+    std::string street_view_url;
+};
+
+struct GeoIntelAnalysis {
+    bool attempted = false;
+    bool ok = false;
+    std::string backend_used;
+    std::string model_used;
+    std::string interpretation;
+    std::vector<GeoIntelLocation> locations;
+    std::string raw_json;
+    std::string error_message;
+    long long latency_ms = 0;
+    std::string cross_check_note;
+};
+
 struct GeoIntIntel {
     std::string file_path;
     std::string file_name;
@@ -441,6 +470,7 @@ struct GeoIntIntel {
 
     std::string uploaded_crop_url;
     std::string upload_error;
+    GeoIntelAnalysis geointel;
     std::vector<std::pair<std::string, std::string>> osint_links;
 };
 
@@ -802,6 +832,13 @@ struct AppSettings {
     bool show_only_hits = false;
     bool enable_query_cache = true;
     bool enable_local_datasets = true;
+    int geointel_mode = 4;
+    std::string geointel_api_key;
+    std::string geointel_model = "gemini-2.5-flash";
+    std::string geointel_endpoint = "https://generativelanguage.googleapis.com/v1beta/models";
+    std::string geointel_web_url = "http://127.0.0.1:5000";
+    std::string geointel_cli_path = "geointel";
+    int geointel_timeout_sec = 90;
     std::string user_agent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";

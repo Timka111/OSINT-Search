@@ -6,6 +6,7 @@
 #include "modules/email_osint.hpp"
 #include "modules/entity_resolution.hpp"
 #include "modules/geoint_osint.hpp"
+#include "modules/geointel_engine.hpp"
 #include "modules/graph_analytics.hpp"
 #include "modules/image_osint.hpp"
 #include "modules/name_osint.hpp"
@@ -25,6 +26,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 
 using namespace osint;
 
@@ -1182,6 +1189,239 @@ void TestEntityResolutionAndCrossCorrelation() {
     std::cout << "[PASS] TestEntityResolutionAndCrossCorrelation\n";
 }
 
+void TestGeoIntelEngine() {
+    const std::string prompt = geointel::BuildGeoIntelPrompt("Summer 2025", "Minsk", "OCR: Кафе Беларусбанк");
+    assert(prompt.find("TEXT & SIGNAGE") != std::string::npos);
+    assert(prompt.find("ROAD INFRASTRUCTURE") != std::string::npos);
+    assert(prompt.find("PHASE 3: CROSS-VALIDATION") != std::string::npos);
+    assert(prompt.find("Summer 2025") != std::string::npos);
+    assert(prompt.find("Minsk") != std::string::npos);
+    assert(prompt.find("Беларусбанк") != std::string::npos);
+
+    assert(geointel::DetectImageMimeType({0xFF, 0xD8, 0xFF, 0xE0}, "") == "image/jpeg");
+    assert(geointel::DetectImageMimeType({0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}, "") == "image/png");
+    assert(geointel::DetectImageMimeType({'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P'}, "") == "image/webp");
+    assert(geointel::DetectImageMimeType({'G', 'I', 'F', '8', '9', 'a'}, "") == "image/gif");
+    assert(geointel::DetectImageMimeType({1, 2, 3}, "photo.webp?x=1") == "image/webp");
+    assert(geointel::EncodeBase64(reinterpret_cast<const uint8_t*>("abc"), 3) == "YWJj");
+
+    const std::string gemini_thinking_resp =
+        R"({"candidates":[{"content":{"parts":[{"text":"Step 1 analyzing road signs...","thought":true},{"text":"```json\n{\"interpretation\":\"Cyrillic signage and trolleybus overhead wires match Minsk center.\",\"locations\":[{\"country\":\"Belarus\",\"state\":\"Minsk\",\"city\":\"Minsk\",\"confidence\":\"Low\",\"coordinates\":{\"latitude\":53.89,\"longitude\":27.55},\"explanation\":\"Secondary area.\"},{\"country\":\"Belarus\",\"state\":\"Minsk\",\"city\":\"Minsk\",\"confidence\":\"High\",\"coordinates\":{\"latitude\":53.9022,\"longitude\":27.5618},\"explanation\":\"Exact facade match on Nezalezhnastsi Ave.\"}]}\n```"}]}}]})";
+    std::string extracted;
+    std::string err;
+    assert(geointel::ExtractGeminiResponseText(gemini_thinking_resp, extracted, &err));
+    assert(extracted.find("Cyrillic signage") != std::string::npos);
+    assert(extracted.find("Step 1 analyzing") == std::string::npos);
+
+    GeoIntelAnalysis parsed;
+    assert(geointel::ParseGeoIntelResponse(extracted, parsed, &err));
+    assert(parsed.locations.size() == 2);
+    assert(parsed.locations[0].confidence == "High");
+    assert(parsed.locations[0].confidence_pct == 90);
+    assert(parsed.locations[0].has_coord);
+    assert(std::abs(parsed.locations[0].lat - 53.9022) < 0.001);
+    assert(!parsed.locations[0].maps_url.empty());
+    assert(!parsed.locations[0].street_view_url.empty());
+
+    const std::string roundtrip = geointel::FormatGeoIntelJson(parsed);
+    GeoIntelAnalysis parsed2;
+    assert(geointel::ParseGeoIntelResponse(roundtrip, parsed2, &err));
+    assert(parsed2.locations.size() == 2);
+
+    const std::string legacy_json =
+        R"({"interpretation":"Single legacy object.","country":"Poland","state":"Masovian","city":"Warsaw","confidence":"medium","latitude":52.2297,"longitude":21.0122,"explanation":"Tram livery."})";
+    GeoIntelAnalysis legacy_out;
+    assert(geointel::ParseGeoIntelResponse(legacy_json, legacy_out, &err));
+    assert(legacy_out.locations.size() == 1);
+    assert(legacy_out.locations[0].city == "Warsaw");
+    assert(legacy_out.locations[0].confidence == "Medium");
+    assert(legacy_out.locations[0].has_coord);
+
+    const std::string truncated_json =
+        R"({"interpretation":"Tower visible","locations":[{"country":"Turkey","state":"Istanbul","city":"Istanbul","confidence":"High","coordinates":{"latitude":41.0256,"longitude":28.9741},"explanation":"Galata Tower)";
+    GeoIntelAnalysis trunc_out;
+    assert(geointel::ParseGeoIntelResponse(truncated_json, trunc_out, &err));
+    assert(!trunc_out.locations.empty());
+    assert(trunc_out.locations[0].city == "Istanbul");
+
+    const std::string openai_resp =
+        R"({"choices":[{"message":{"content":"{\"interpretation\":\"Bridge in Kyiv.\",\"locations\":[{\"country\":\"Ukraine\",\"city\":\"Kyiv\",\"confidence\":\"High\",\"coordinates\":{\"latitude\":50.45,\"longitude\":30.52},\"explanation\":\"Dnipro bank.\"}]}"}}]})";
+    std::string oai_txt;
+    assert(geointel::ExtractOpenAiResponseText(openai_resp, oai_txt, &err));
+    GeoIntelAnalysis oai_out;
+    assert(geointel::ParseGeoIntelResponse(oai_txt, oai_out, &err));
+    assert(oai_out.locations.size() == 1 && oai_out.locations[0].city == "Kyiv");
+
+    const std::filesystem::path tmp_cfg = std::filesystem::temp_directory_path() / "osint_test_geointel_cfg.json";
+    AppSettings s_save;
+    s_save.geointel_mode = 2;
+    s_save.geointel_api_key = "test_key_12345";
+    s_save.geointel_model = "gemini-3-flash-preview";
+    s_save.geointel_web_url = "http://127.0.0.1:5055";
+    s_save.geointel_timeout_sec = 75;
+    assert(geointel::SaveGeoIntelConfig(s_save, utils::WideToUtf8(tmp_cfg.wstring()), &err));
+
+    AppSettings s_load;
+    assert(geointel::LoadGeoIntelConfig(s_load, utils::WideToUtf8(tmp_cfg.wstring())));
+    assert(s_load.geointel_mode == 2);
+    assert(s_load.geointel_api_key == "test_key_12345");
+    assert(s_load.geointel_model == "gemini-3-flash-preview");
+    assert(s_load.geointel_web_url == "http://127.0.0.1:5055");
+    assert(s_load.geointel_timeout_sec == 75);
+    std::error_code ec;
+    std::filesystem::remove(tmp_cfg, ec);
+
+    ScanSession rep_s;
+    rep_s.target = "photo.jpg";
+    rep_s.kind = TargetKind::GeoInt;
+    rep_s.has_geoint = true;
+    rep_s.geoint.geointel = parsed;
+    rep_s.geoint.geointel.ok = true;
+    rep_s.geoint.geointel.attempted = true;
+    rep_s.geoint.geointel.backend_used = "Native GeoIntel (gemini-2.5-flash)";
+    assert(report::RenderJson(rep_s).find("Cyrillic signage") != std::string::npos);
+    assert(report::RenderMarkdown(rep_s).find("GeoIntel Visual Geolocation") != std::string::npos);
+    assert(report::RenderHtml(rep_s).find("Nezalezhnastsi") != std::string::npos);
+
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+        SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (srv != INVALID_SOCKET) {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && listen(srv, 8) == 0) {
+                int alen = sizeof(addr);
+                getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen);
+                const unsigned short port = ntohs(addr.sin_port);
+
+                std::atomic<bool> stop_srv{false};
+                std::atomic<int> seen_web_analyze{0};
+                std::atomic<int> seen_gemini{0};
+                std::atomic<int> seen_openai{0};
+
+                std::thread srv_thr([&]() {
+                    while (!stop_srv.load()) {
+                        fd_set fds;
+                        FD_ZERO(&fds);
+                        FD_SET(srv, &fds);
+                        timeval tv{0, 50000};
+                        if (select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+                        SOCKET cli = accept(srv, nullptr, nullptr);
+                        if (cli == INVALID_SOCKET) continue;
+                        DWORD rto = 2000;
+                        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+                        std::string req_raw;
+                        char rbuf[4096];
+                        int content_len = 0;
+                        size_t hdr_end = std::string::npos;
+                        while (true) {
+                            int n = recv(cli, rbuf, sizeof(rbuf), 0);
+                            if (n <= 0) break;
+                            req_raw.append(rbuf, n);
+                            if (hdr_end == std::string::npos) {
+                                hdr_end = req_raw.find("\r\n\r\n");
+                                if (hdr_end != std::string::npos) {
+                                    std::string low_h = utils::ToLowerAscii(req_raw.substr(0, hdr_end));
+                                    size_t clp = low_h.find("content-length:");
+                                    if (clp != std::string::npos) {
+                                        content_len = std::atoi(low_h.c_str() + clp + 15);
+                                    }
+                                }
+                            }
+                            if (hdr_end != std::string::npos &&
+                                req_raw.size() >= hdr_end + 4 + static_cast<size_t>(content_len)) {
+                                break;
+                            }
+                        }
+
+                        std::string resp_body;
+                        if (req_raw.find("GET /api/health") == 0) {
+                            resp_body = R"({"status":"ok","message":"GeoIntel Web API is running"})";
+                        } else if (req_raw.find("GET /api/models") == 0) {
+                            resp_body = R"({"models":{"gemini-3-flash-preview":"Gemini 3 Flash","gemini-2.5-flash":"Gemini 2.5 Flash"}})";
+                        } else if (req_raw.find("POST /api/analyze") == 0) {
+                            if (req_raw.find("x-api-key") != std::string::npos || req_raw.find("X-Api-Key") != std::string::npos) {
+                                if (req_raw.find("data:image/jpeg;base64,") != std::string::npos) {
+                                    ++seen_web_analyze;
+                                }
+                            }
+                            resp_body = R"({"interpretation":"Mock GeoIntel Web response.","locations":[{"country":"Belarus","state":"Minsk","city":"Minsk","confidence":"High","coordinates":{"latitude":53.9006,"longitude":27.5590},"explanation":"Matched Minsk center."}]})";
+                        } else if (req_raw.find(":generateContent") != std::string::npos) {
+                            if (req_raw.find("inline_data") != std::string::npos &&
+                                (req_raw.find("x-goog-api-key") != std::string::npos || req_raw.find("X-Goog-Api-Key") != std::string::npos)) {
+                                ++seen_gemini;
+                            }
+                            resp_body = R"({"candidates":[{"content":{"parts":[{"text":"{\"interpretation\":\"Native Gemini mock.\",\"locations\":[{\"country\":\"Germany\",\"state\":\"Berlin\",\"city\":\"Berlin\",\"confidence\":\"High\",\"coordinates\":{\"latitude\":52.52,\"longitude\":13.405},\"explanation\":\"Fernsehturm silhouette.\"}]}"}]}}]})";
+                        } else if (req_raw.find("POST /v1/chat/completions") == 0) {
+                            if (req_raw.find("image_url") != std::string::npos && req_raw.find("Bearer test-oai-key") != std::string::npos) {
+                                ++seen_openai;
+                            }
+                            resp_body = R"({"choices":[{"message":{"content":"{\"interpretation\":\"OpenAI vision mock.\",\"locations\":[{\"country\":\"France\",\"state\":\"Ile-de-France\",\"city\":\"Paris\",\"confidence\":\"Medium\",\"coordinates\":{\"latitude\":48.8566,\"longitude\":2.3522},\"explanation\":\"Haussmann facades.\"}]}"}}]})";
+                        } else {
+                            resp_body = R"({"error":"not found"})";
+                        }
+                        std::string http_resp =
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                            std::to_string(resp_body.size()) + "\r\nConnection: close\r\n\r\n" + resp_body;
+                        send(cli, http_resp.data(), static_cast<int>(http_resp.size()), 0);
+                        closesocket(cli);
+                    }
+                });
+
+                image::LoadedImage mock_img;
+                mock_img.file_name = "mock.jpg";
+                mock_img.width = 16;
+                mock_img.height = 16;
+                mock_img.rgba.assign(16 * 16 * 4, 180);
+                image::CropRectNorm full_crop{0.0f, 0.0f, 1.0f, 1.0f};
+                geointel::GeoIntelQuery gq;
+                gq.context_info = "Test context";
+                gq.location_guess = "Europe";
+
+                const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+                AppSettings cfg_web;
+                cfg_web.geointel_mode = static_cast<int>(geointel::EngineMode::ExternalGeoIntelWeb);
+                cfg_web.geointel_web_url = base;
+                cfg_web.geointel_api_key = "test-web-key";
+                auto probe = geointel::ProbeGeoIntelBackend(cfg_web);
+                assert(probe.available);
+                assert(probe.models.size() >= 2);
+                auto r_web = geointel::AnalyzeImageWithGeoIntel(mock_img, full_crop, gq, cfg_web);
+                assert(r_web.ok && r_web.locations.size() == 1 && r_web.locations[0].city == "Minsk");
+                assert(seen_web_analyze.load() == 1);
+
+                AppSettings cfg_gem;
+                cfg_gem.geointel_mode = static_cast<int>(geointel::EngineMode::NativeGemini);
+                cfg_gem.geointel_endpoint = base + "/v1beta/models";
+                cfg_gem.geointel_model = "gemini-2.5-flash";
+                cfg_gem.geointel_api_key = "test-gem-key";
+                auto r_gem = geointel::AnalyzeImageWithGeoIntel(mock_img, full_crop, gq, cfg_gem);
+                assert(r_gem.ok && r_gem.locations.size() == 1 && r_gem.locations[0].city == "Berlin");
+                assert(seen_gemini.load() == 1);
+
+                AppSettings cfg_oai;
+                cfg_oai.geointel_mode = static_cast<int>(geointel::EngineMode::OpenAiCompatible);
+                cfg_oai.geointel_endpoint = base + "/v1/chat/completions";
+                cfg_oai.geointel_model = "qwen2.5vl:7b";
+                cfg_oai.geointel_api_key = "test-oai-key";
+                auto r_oai = geointel::AnalyzeImageWithGeoIntel(mock_img, full_crop, gq, cfg_oai);
+                assert(r_oai.ok && r_oai.locations.size() == 1 && r_oai.locations[0].city == "Paris");
+                assert(seen_openai.load() == 1);
+
+                stop_srv.store(true);
+                if (srv_thr.joinable()) srv_thr.join();
+            }
+            closesocket(srv);
+        }
+        WSACleanup();
+    }
+
+    std::cout << "[PASS] TestGeoIntelEngine\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1198,6 +1438,7 @@ int main(int argc, char** argv) {
     TestTelegramOsint();
     TestEmailOsint();
     TestGeoIntOsint();
+    TestGeoIntelEngine();
     TestReportExporter();
 
     if (argc > 1 && std::string(argv[1]) == "--live") {

@@ -16,3 +16,4 @@ cmake-build-*/
 reports/
 *.html
 !docs/*.html
+config/geointel_config.json

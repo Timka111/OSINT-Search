@@ -29,7 +29,16 @@ struct HttpRequestOptions {
     const std::atomic<bool>* cancel_flag = nullptr;
 };
 
-HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts = {});
+HttpResponse HttpGet(
+    std::string_view url,
+    const HttpRequestOptions& opts = {},
+    const std::vector<std::pair<std::string, std::string>>& extra_headers = {});
+
+HttpResponse HttpPostJson(
+    std::string_view url,
+    std::string_view json_body,
+    const std::vector<std::pair<std::string, std::string>>& extra_headers = {},
+    const HttpRequestOptions& opts = {});
 
 HttpResponse HttpPostMultipart(
     std::string_view url,

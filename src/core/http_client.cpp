@@ -269,11 +269,41 @@ HttpResponse ExecuteWinHttp(
 
 }
 
-HttpResponse HttpGet(std::string_view url, const HttpRequestOptions& opts) {
+HttpResponse HttpGet(
+    std::string_view url,
+    const HttpRequestOptions& opts,
+    const std::vector<std::pair<std::string, std::string>>& extra_headers) {
     std::wstring headers =
         L"Accept: " + utils::Utf8ToWide(opts.accept) + L"\r\n"
         L"Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7\r\n";
+    for (const auto& [k, v] : extra_headers) {
+        if (!k.empty()) {
+            headers += utils::Utf8ToWide(k) + L": " + utils::Utf8ToWide(v) + L"\r\n";
+        }
+    }
     return ExecuteWinHttp(url, L"GET", headers, WINHTTP_NO_REQUEST_DATA, 0, opts);
+}
+
+HttpResponse HttpPostJson(
+    std::string_view url,
+    std::string_view json_body,
+    const std::vector<std::pair<std::string, std::string>>& extra_headers,
+    const HttpRequestOptions& opts) {
+    std::wstring headers =
+        L"Content-Type: application/json; charset=utf-8\r\n"
+        L"Accept: application/json, text/plain, */*\r\n";
+    for (const auto& [k, v] : extra_headers) {
+        if (!k.empty()) {
+            headers += utils::Utf8ToWide(k) + L": " + utils::Utf8ToWide(v) + L"\r\n";
+        }
+    }
+    return ExecuteWinHttp(
+        url,
+        L"POST",
+        headers,
+        json_body.data(),
+        static_cast<DWORD>(json_body.size()),
+        opts);
 }
 
 HttpResponse HttpPostMultipart(

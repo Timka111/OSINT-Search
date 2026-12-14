@@ -1,4 +1,5 @@
 #include "modules/geoint_osint.hpp"
+#include "modules/geointel_engine.hpp"
 #include "core/crypto_utils.hpp"
 #include "core/http_client.hpp"
 #include "core/json_utils.hpp"
@@ -1460,6 +1461,135 @@ GeoIntIntel AnalyzeGeoLocation(
             out.confidence_note = out.shadow_measured
                 ? "Совпадение по тексту/OCR в OpenStreetMap + проверка по солнечной дуге"
                 : "Совпадение по текстовой подсказке / OCR в OpenStreetMap";
+        }
+    }
+
+    if (cancel_flag && cancel_flag->load()) return out;
+
+    const bool has_visual_input = !img.rgba.empty() || !utils::Trim(req.image_url_input).empty();
+    if (req.run_geointel && has_visual_input) {
+        const auto mode = static_cast<geointel::EngineMode>(std::clamp(settings.geointel_mode, 0, 3));
+        const bool key_ready = !geointel::EffectiveApiKey(settings).empty();
+        const bool should_invoke =
+            req.explicit_geointel_run ||
+            (mode == geointel::EngineMode::NativeGemini && key_ready) ||
+            (mode == geointel::EngineMode::OpenAiCompatible && !utils::Trim(settings.geointel_endpoint).empty()) ||
+            (mode == geointel::EngineMode::ExternalGeoIntelWeb && !utils::Trim(settings.geointel_web_url).empty()) ||
+            (mode == geointel::EngineMode::ExternalGeoIntelCli);
+
+        if (should_invoke) {
+            geointel::GeoIntelQuery gq;
+            gq.image_url = req.image_url_input;
+            gq.context_info = req.geointel_context;
+            gq.location_guess = req.geointel_guess;
+            if (gq.location_guess.empty() && !utils::Trim(req.text_clues).empty()) {
+                gq.location_guess = utils::Trim(req.text_clues);
+            }
+            gq.use_crop = req.geointel_use_crop;
+
+            std::string hints;
+            if (!out.ocr_lines.empty()) {
+                hints += "OCR text on photo: ";
+                for (size_t i = 0; i < std::min<size_t>(out.ocr_lines.size(), 6); ++i) {
+                    if (i > 0) hints += " | ";
+                    hints += out.ocr_lines[i];
+                }
+                hints += ". ";
+            }
+            if (!out.extracted_phone_hints.empty()) {
+                hints += "Phone/region clues: " + out.extracted_phone_hints.front() + ". ";
+            }
+            if (!out.exif_datetime.empty()) {
+                hints += "EXIF timestamp: " + out.exif_datetime + " " + out.exif_utc_offset + ". ";
+            }
+            if (!out.camera_info.empty()) {
+                hints += "Camera: " + out.camera_info + ". ";
+            }
+            if (out.shadow_measured) {
+                char sb[96];
+                std::snprintf(sb, sizeof(sb), "Measured solar elevation: %.1f deg. ", out.solar_elevation_deg);
+                hints += sb;
+            }
+            if (!out.lighting_verdict.empty()) {
+                hints += "Lighting: " + out.lighting_verdict + ". ";
+            }
+            gq.osint_hints = utils::Trim(hints);
+
+            out.geointel = geointel::AnalyzeImageWithGeoIntel(img, crop, gq, settings, cancel_flag);
+
+            if (out.geointel.ok && !out.geointel.locations.empty()) {
+                const size_t verify_cap = std::min<size_t>(out.geointel.locations.size(), 2);
+                for (size_t i = 0; i < verify_cap; ++i) {
+                    auto& loc = out.geointel.locations[i];
+                    if (!loc.has_coord || (cancel_flag && cancel_flag->load())) continue;
+                    char rev_url[256];
+                    std::snprintf(rev_url, sizeof(rev_url),
+                                  "https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=16&addressdetails=1&lat=%.6f&lon=%.6f&accept-language=ru",
+                                  loc.lat, loc.lon);
+                    HttpResponse rr = HttpGet(rev_url, opts);
+                    if (rr.ok && rr.status_code == 200) {
+                        std::string ver_addr;
+                        std::vector<GeoPoiPlace> dummy_pois;
+                        ParseNominatimReverseJson(rr.body, loc.lat, loc.lon, ver_addr, dummy_pois);
+                        if (!ver_addr.empty()) loc.osm_verified_address = ver_addr;
+                    }
+                }
+
+                const auto& top = out.geointel.locations.front();
+                std::string xcheck;
+                if (out.has_exif_gps && top.has_coord) {
+                    const double dk = HaversineKm(out.exif_lat, out.exif_lon, top.lat, top.lon);
+                    char xb[128];
+                    std::snprintf(xb, sizeof(xb), "Сверка с EXIF GPS: расстояние %.1f км (%s)",
+                                  dk, dk < 5.0 ? "точное совпадение" : (dk < 50.0 ? "в пределах региона" : "расхождение"));
+                    xcheck = xb;
+                }
+                if (out.shadow_measured && top.has_coord) {
+                    const SolarEphemeris eph = ComputeSolarEphemerisUtc(
+                        req.year, req.month, req.day, req.utc_hour, req.utc_minute, req.utc_second);
+                    double pred_el = 0.0, pred_az = 0.0;
+                    ComputeObserverSolar(eph, top.lat, top.lon, pred_el, pred_az);
+                    const double diff = std::abs(pred_el - out.solar_elevation_deg);
+                    char sb[140];
+                    std::snprintf(sb, sizeof(sb), "Сверка с Солнцем: расчёт %.1f° vs тень %.1f° (Δ %.1f° — %s)",
+                                  pred_el, out.solar_elevation_deg, diff, diff <= 10.0 ? "согласуется" : "проверить время/тень");
+                    if (!xcheck.empty()) xcheck += " | ";
+                    xcheck += sb;
+                }
+                out.geointel.cross_check_note = xcheck;
+
+                for (const auto& loc : out.geointel.locations) {
+                    if (!loc.has_coord) continue;
+                    GeoPoiPlace gp;
+                    gp.name = loc.city;
+                    if (!loc.state.empty() && loc.state != loc.city) gp.name += ", " + loc.state;
+                    gp.country = loc.country;
+                    gp.city = loc.city;
+                    gp.category = "GeoIntel [" + loc.confidence + "]";
+                    gp.address = !loc.osm_verified_address.empty()
+                        ? loc.osm_verified_address
+                        : (loc.city + (loc.state.empty() ? "" : (", " + loc.state)) + ", " + loc.country);
+                    gp.lat = loc.lat;
+                    gp.lon = loc.lon;
+                    AddUniquePoi(out.matched_places, std::move(gp),
+                                 out.has_solved_coord ? out.solved_lat : top.lat,
+                                 out.has_solved_coord ? out.solved_lon : top.lon,
+                                 true);
+                }
+
+                if (!out.has_exif_gps && top.has_coord) {
+                    out.has_solved_coord = true;
+                    out.solved_lat = top.lat;
+                    out.solved_lon = top.lon;
+                    out.resolved_address = !top.osm_verified_address.empty()
+                        ? top.osm_verified_address
+                        : (top.city + (top.state.empty() ? "" : (", " + top.state)) + ", " + top.country);
+                    out.confidence_note = "GeoIntel [" + top.confidence + "] — " + out.geointel.backend_used;
+                    if (out.matched_places.size() <= out.geointel.locations.size() && !(cancel_flag && cancel_flag->load())) {
+                        fetch_nearby_universal(top.lat, top.lon);
+                    }
+                }
+            }
         }
     }
 

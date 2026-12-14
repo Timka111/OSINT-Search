@@ -42,6 +42,13 @@ struct GeoIntRequest {
     bool run_ocr = true;
     bool upload_crop_reverse = true;
     std::string text_clues;
+
+    bool run_geointel = true;
+    bool explicit_geointel_run = false;
+    bool geointel_use_crop = false;
+    std::string geointel_context;
+    std::string geointel_guess;
+    std::string image_url_input;
 };
 
 SolarEphemeris ComputeSolarEphemerisUtc(int year, int month, int day, int hour, int minute, int second);

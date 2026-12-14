@@ -8,6 +8,7 @@
 #include "modules/email_osint.hpp"
 #include "modules/entity_resolution.hpp"
 #include "modules/geoint_osint.hpp"
+#include "modules/geointel_engine.hpp"
 #include "modules/graph_analytics.hpp"
 #include "modules/name_osint.hpp"
 #include "modules/phone_osint.hpp"
@@ -84,6 +85,7 @@ size_t ComputeSessionGraphSig(const ScanSession& s) {
     mix(s.telegram.extracted_locations.size());
     mix(static_cast<size_t>(s.has_geoint));
     mix(s.geoint.matched_places.size());
+    mix(s.geoint.geointel.locations.size());
     mix(s.geo_clues.size());
     mix(static_cast<size_t>(s.has_city_social));
     mix(s.city_social.github_users.size() + s.city_social.bluesky_users.size() + s.city_social.mastodon_users.size());
@@ -290,6 +292,23 @@ void PopulateSessionGeoClues(
 
     if (s.has_geoint) {
         const auto& g = s.geoint;
+        if (g.geointel.ok) {
+            for (size_t i = 0; i < std::min<size_t>(g.geointel.locations.size(), 3); ++i) {
+                const auto& loc = g.geointel.locations[i];
+                GeoLocationClue gc;
+                gc.place_name = (loc.city != "Unknown" && !loc.city.empty()) ? loc.city : loc.country;
+                gc.source_label = "GeoIntel [" + loc.confidence + "]";
+                gc.parent_key = "geo_coord";
+                gc.relation = "Визуальная геолокация";
+                gc.lat = loc.lat;
+                gc.lon = loc.lon;
+                gc.has_coord = loc.has_coord;
+                gc.maps_url = loc.maps_url;
+                gc.details = loc.city + (loc.state.empty() ? "" : (", " + loc.state)) + ", " + loc.country +
+                             (loc.explanation.empty() ? "" : (" — " + loc.explanation));
+                AppendUniqueGeoClue(s.geo_clues, std::move(gc));
+            }
+        }
         for (size_t i = 0; i < std::min<size_t>(g.matched_places.size(), 3); ++i) {
             const auto& pl = g.matched_places[i];
             GeoLocationClue gc;
@@ -980,8 +999,10 @@ AppGui::AppGui(HWND hwnd, ID3D11Device* d3d_device, float ui_scale, ImFont* ui_f
       mono_big_font_(mono_big_font) {
     platforms_ = username::LoadPlatforms();
     datasets::EnsureSyntheticDemoDatasetLoaded();
+    geointel::LoadGeoIntelConfig(settings_);
+    SyncGeoIntelBuffersFromSettings();
     std::snprintf(input_buf_, sizeof(input_buf_), "torvalds");
-    PushLog(LogLevel::Sys, "CORE", "OSINT-Search v2.0 initialized. Loaded " + std::to_string(platforms_.size()) + " recon signatures.");
+    PushLog(LogLevel::Sys, "CORE", "OSINT-Search v2.5 initialized. Loaded " + std::to_string(platforms_.size()) + " recon signatures + GeoIntel engine.");
 }
 
 AppGui::~AppGui() {
@@ -992,8 +1013,45 @@ AppGui::~AppGui() {
         }
     }
     tasks_.clear();
+    if (geointel_probe_thread_.joinable()) {
+        geointel_probe_thread_.join();
+    }
     ReleasePreviewTexture();
     ReleaseGraphThumbs();
+}
+
+void AppGui::SyncGeoIntelBuffersFromSettings() {
+    std::snprintf(geointel_key_buf_, sizeof(geointel_key_buf_), "%s", settings_.geointel_api_key.c_str());
+    std::snprintf(geointel_model_buf_, sizeof(geointel_model_buf_), "%s", settings_.geointel_model.c_str());
+    std::snprintf(geointel_endpoint_buf_, sizeof(geointel_endpoint_buf_), "%s", settings_.geointel_endpoint.c_str());
+    std::snprintf(geointel_web_url_buf_, sizeof(geointel_web_url_buf_), "%s", settings_.geointel_web_url.c_str());
+    std::snprintf(geointel_cli_buf_, sizeof(geointel_cli_buf_), "%s", settings_.geointel_cli_path.c_str());
+}
+
+void AppGui::SyncGeoIntelSettingsFromBuffers() {
+    settings_.geointel_api_key = utils::Trim(geointel_key_buf_);
+    settings_.geointel_model = utils::Trim(geointel_model_buf_);
+    settings_.geointel_endpoint = utils::Trim(geointel_endpoint_buf_);
+    settings_.geointel_web_url = utils::Trim(geointel_web_url_buf_);
+    settings_.geointel_cli_path = utils::Trim(geointel_cli_buf_);
+}
+
+void AppGui::StartGeoIntelProbe() {
+    if (geointel_probing_.exchange(true)) return;
+    SyncGeoIntelSettingsFromBuffers();
+    if (geointel_probe_thread_.joinable()) {
+        geointel_probe_thread_.join();
+    }
+    const AppSettings cfg = settings_;
+    geointel_probe_thread_ = std::thread([this, cfg]() {
+        geointel::GeoIntelProbeResult res = geointel::ProbeGeoIntelBackend(cfg);
+        {
+            std::lock_guard<std::mutex> lock(geointel_probe_mtx_);
+            geointel_probe_result_ = res;
+        }
+        PushLog(res.available ? LogLevel::Hit : LogLevel::Warn, "GEOINTEL", res.status_text);
+        geointel_probing_.store(false);
+    });
 }
 
 void AppGui::PushLog(LogLevel level, const std::string& module, const std::string& msg) {
@@ -1220,6 +1278,11 @@ geoint::GeoIntRequest AppGui::BuildGeoIntRequest() const {
     req.run_ocr = geo_run_ocr_;
     req.upload_crop_reverse = geo_upload_crop_;
     req.text_clues = geo_clues_buf_;
+    req.run_geointel = geo_run_geointel_;
+    req.geointel_use_crop = geo_geointel_use_crop_;
+    req.geointel_context = geo_context_buf_;
+    req.geointel_guess = geo_guess_buf_;
+    req.image_url_input = geo_img_url_buf_;
     return req;
 }
 
@@ -2381,18 +2444,25 @@ void AppGui::StartImageScan(bool upload_reverse_search, const std::string& local
 }
 
 void AppGui::StartGeoIntScan(const geoint::GeoIntRequest& req) {
-    if (loaded_image_.rgba.empty() && utils::Trim(req.text_clues).empty()) {
-        status_toast_ = "Загрузите фото или введите подсказку (вывеска, бренд, город)";
+    SyncGeoIntelSettingsFromBuffers();
+    if (loaded_image_.rgba.empty() && utils::Trim(req.text_clues).empty() && utils::Trim(req.image_url_input).empty()) {
+        status_toast_ = "Загрузите фото, укажите URL фото или введите текстовую подсказку";
         toast_timer_ = 2.5f;
         return;
     }
 
     auto task = std::make_shared<ScanTask>();
     task->id = next_session_id_++;
-    task->target = !loaded_image_.file_name.empty() ? loaded_image_.file_name : utils::Trim(req.text_clues);
+    if (!loaded_image_.file_name.empty()) {
+        task->target = loaded_image_.file_name;
+    } else if (!utils::Trim(req.image_url_input).empty()) {
+        task->target = utils::Trim(req.image_url_input);
+    } else {
+        task->target = utils::Trim(req.text_clues);
+    }
     task->kind = TargetKind::GeoInt;
-    task->phase = "SOLAR / OCR / OSM GEOINT RECON";
-    task->total.store(4);
+    task->phase = req.run_geointel ? "GEOINTEL / SOLAR / OCR / OSM RECON" : "SOLAR / OCR / OSM GEOINT RECON";
+    task->total.store(5);
     task->session.id = task->id;
     task->session.timestamp = utils::NowTimestamp();
     task->session.target = task->target;
@@ -2413,7 +2483,7 @@ void AppGui::StartGeoIntScan(const geoint::GeoIntRequest& req) {
         const auto t0 = std::chrono::steady_clock::now();
         try {
             GeoIntIntel gi = geoint::AnalyzeGeoLocation(img_copy, crop_copy, req, cfg, &task->cancel);
-            task->done.store(4);
+            task->done.store(5);
             {
                 std::lock_guard<std::mutex> lock(task->mtx);
                 task->session.has_geoint = true;
@@ -2431,6 +2501,14 @@ void AppGui::StartGeoIntScan(const geoint::GeoIntRequest& req) {
             }
             std::string log_msg = "Places=" + std::to_string(gi.matched_places.size()) +
                                   " | OCR=" + std::to_string(gi.ocr_lines.size());
+            if (gi.geointel.attempted) {
+                if (gi.geointel.ok) {
+                    log_msg += " | GeoIntel=OK (" + std::to_string(gi.geointel.locations.size()) +
+                               " locs, " + std::to_string(gi.geointel.latency_ms) + " ms)";
+                } else {
+                    log_msg += " | GeoIntel=ERR (" + gi.geointel.error_message + ")";
+                }
+            }
             if (gi.has_solved_coord) {
                 char cb[64];
                 std::snprintf(cb, sizeof(cb), " | Coord=%.5f,%.5f", gi.solved_lat, gi.solved_lon);
@@ -3428,6 +3506,28 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             cn.radius = 17.0f;
             cn.kind_tag = "city";
             ensure_node("geo_coord", std::move(cn), 0, "Координата");
+        }
+        if (g.geointel.ok) {
+            for (size_t i = 0; i < std::min<size_t>(g.geointel.locations.size(), 3); ++i) {
+                const auto& loc = g.geointel.locations[i];
+                GraphNode gn;
+                gn.label = loc.city + (loc.country.empty() ? "" : (", " + loc.country));
+                gn.sublabel = "GEOINTEL [" + loc.confidence + "]";
+                gn.url = loc.maps_url;
+                char cb[64]{};
+                if (loc.has_coord) std::snprintf(cb, sizeof(cb), "%.5f, %.5f\n", loc.lat, loc.lon);
+                gn.details = std::string(cb) +
+                             (!loc.osm_verified_address.empty() ? (loc.osm_verified_address + "\n") : "") +
+                             loc.explanation;
+                gn.color = (loc.confidence == "High") ? colors::NeonGreen
+                         : (loc.confidence == "Medium" ? colors::NeonAmber : colors::NeonCyan);
+                gn.radius = (i == 0) ? 18.0f : 15.0f;
+                gn.kind_tag = "city";
+                gn.entity_type = "Location";
+                gn.source_label = g.geointel.backend_used;
+                gn.confidence_pct = loc.confidence_pct;
+                ensure_node("geointel_loc:" + std::to_string(i), std::move(gn), 0, "GeoIntel [" + loc.confidence + "]");
+            }
         }
         for (size_t i = 0; i < std::min<size_t>(g.matched_places.size(), 5); ++i) {
             const auto& p = g.matched_places[i];
@@ -6267,6 +6367,34 @@ void AppGui::RenderGeoMiniMap(const GeoIntIntel& gi, float width, float height) 
         dl->AddCircleFilled(mpt, 4.5f * ui_scale_, IM_COL32(0, 255, 156, 255));
     }
 
+    if (gi.geointel.ok) {
+        for (size_t i = 0; i < gi.geointel.locations.size(); ++i) {
+            const auto& gl = gi.geointel.locations[i];
+            if (!gl.has_coord) continue;
+            ImVec2 gp = project(gl.lat, gl.lon);
+            ImU32 col = (gl.confidence == "High")
+                ? IM_COL32(0, 255, 156, 255)
+                : (gl.confidence == "Medium" ? IM_COL32(255, 184, 0, 255) : IM_COL32(255, 95, 118, 255));
+            const float r = (i == 0 ? 7.0f : 5.5f) * ui_scale_;
+            dl->AddQuadFilled(
+                ImVec2(gp.x, gp.y - r),
+                ImVec2(gp.x + r, gp.y),
+                ImVec2(gp.x, gp.y + r),
+                ImVec2(gp.x - r, gp.y),
+                col);
+            dl->AddQuad(
+                ImVec2(gp.x, gp.y - r - 2.0f),
+                ImVec2(gp.x + r + 2.0f, gp.y),
+                ImVec2(gp.x, gp.y + r + 2.0f),
+                ImVec2(gp.x - r - 2.0f, gp.y),
+                IM_COL32(255, 255, 255, 200),
+                1.2f);
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "#%zu %s", i + 1, gl.city.c_str());
+            dl->AddText(ImVec2(gp.x + r + 4.0f, gp.y - 6.0f), col, tag);
+        }
+    }
+
     if (std::abs(gi.subsolar_lat) > 0.001 || std::abs(gi.subsolar_lon) > 0.001) {
         ImVec2 sun_p = project(gi.subsolar_lat, gi.subsolar_lon);
         dl->AddCircleFilled(sun_p, 6.0f * ui_scale_, IM_COL32(255, 220, 40, 235));
@@ -6287,13 +6415,170 @@ void AppGui::RenderGeoMiniMap(const GeoIntIntel& gi, float width, float height) 
     dl->PopClipRect();
     ImGui::InvisibleButton("##GEO_MINIMAP_BTN", sz);
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Cyan: дуга равных высот солнца | Amber: зона страны | SUN: зенит | Crosshair: цель");
+        ImGui::SetTooltip("Cyan: дуга Солнца | Amber: зона страны | Ромбы #1..#3: GeoIntel | SUN: зенит | Crosshair: цель");
     }
+}
+
+void AppGui::RenderGeoIntelConfigControls(const char* id_suffix) {
+    ImGui::PushID(id_suffix);
+
+    static constexpr const char* kModeLabels[] = {
+        "Native GeoIntel (Gemini API)",
+        "Vision API (OpenRouter / Ollama / LM Studio)",
+        "External GeoIntel Web (geointel --web)",
+        "External GeoIntel CLI (pip install geointel)"
+    };
+    const int prev_mode = settings_.geointel_mode;
+    ImGui::SetNextItemWidth(310.0f * ui_scale_);
+    if (ImGui::Combo("Движок GeoIntel", &settings_.geointel_mode, kModeLabels, 4)) {
+        if (settings_.geointel_mode == 0 &&
+            (settings_.geointel_endpoint.empty() || settings_.geointel_endpoint.find("googleapis.com") == std::string::npos)) {
+            settings_.geointel_endpoint = "https://generativelanguage.googleapis.com/v1beta/models";
+            if (settings_.geointel_model.empty() || settings_.geointel_model.find("gemini") == std::string::npos) {
+                settings_.geointel_model = "gemini-2.5-flash";
+            }
+            SyncGeoIntelBuffersFromSettings();
+        } else if (settings_.geointel_mode == 1 && prev_mode != 1 &&
+                   settings_.geointel_endpoint.find("googleapis.com") != std::string::npos) {
+            settings_.geointel_endpoint = "https://openrouter.ai/api/v1/chat/completions";
+            settings_.geointel_model = "google/gemini-2.5-flash";
+            SyncGeoIntelBuffersFromSettings();
+        }
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(100.0f * ui_scale_);
+    ImGui::SliderInt("Таймаут (с)", &settings_.geointel_timeout_sec, 15, 180);
+
+    const std::string env_key = geointel::GetEnvApiKey();
+    ImGui::SetNextItemWidth(270.0f * ui_scale_);
+    ImGuiInputTextFlags key_flags = geo_show_api_key_ ? ImGuiInputTextFlags_None : ImGuiInputTextFlags_Password;
+    if (ImGui::InputTextWithHint(
+            "API ключ",
+            env_key.empty() ? "AIza... / sk-or-... (или задайте GEMINI_API_KEY)" : "Используется GEMINI_API_KEY из окружения",
+            geointel_key_buf_,
+            sizeof(geointel_key_buf_),
+            key_flags)) {
+        settings_.geointel_api_key = utils::Trim(geointel_key_buf_);
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("Показать", &geo_show_api_key_);
+    if (!env_key.empty() && utils::Trim(geointel_key_buf_).empty()) {
+        ImGui::SameLine();
+        DrawStatusPill("ENV: GEMINI_API_KEY", colors::NeonGreen);
+    }
+
+    ImGui::SetNextItemWidth(230.0f * ui_scale_);
+    if (ImGui::InputTextWithHint("Модель", "gemini-2.5-flash / qwen2.5vl:7b", geointel_model_buf_, sizeof(geointel_model_buf_))) {
+        settings_.geointel_model = utils::Trim(geointel_model_buf_);
+    }
+    if (settings_.geointel_mode == 0 || settings_.geointel_mode == 2) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("2.5-flash")) {
+            settings_.geointel_model = "gemini-2.5-flash";
+            SyncGeoIntelBuffersFromSettings();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("2.5-pro")) {
+            settings_.geointel_model = "gemini-2.5-pro";
+            SyncGeoIntelBuffersFromSettings();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("3-flash-preview")) {
+            settings_.geointel_model = "gemini-3-flash-preview";
+            SyncGeoIntelBuffersFromSettings();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("3.1-pro-preview")) {
+            settings_.geointel_model = "gemini-3.1-pro-preview";
+            SyncGeoIntelBuffersFromSettings();
+        }
+    }
+
+    if (settings_.geointel_mode == 0 || settings_.geointel_mode == 1) {
+        ImGui::SetNextItemWidth(350.0f * ui_scale_);
+        if (ImGui::InputTextWithHint("API Endpoint", "https://...", geointel_endpoint_buf_, sizeof(geointel_endpoint_buf_))) {
+            settings_.geointel_endpoint = utils::Trim(geointel_endpoint_buf_);
+        }
+        if (settings_.geointel_mode == 1) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("OpenRouter")) {
+                settings_.geointel_endpoint = "https://openrouter.ai/api/v1/chat/completions";
+                settings_.geointel_model = "google/gemini-2.5-flash";
+                SyncGeoIntelBuffersFromSettings();
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Ollama Local")) {
+                settings_.geointel_endpoint = "http://127.0.0.1:11434/v1/chat/completions";
+                settings_.geointel_model = "qwen2.5vl:7b";
+                SyncGeoIntelBuffersFromSettings();
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("LM Studio")) {
+                settings_.geointel_endpoint = "http://127.0.0.1:1234/v1/chat/completions";
+                SyncGeoIntelBuffersFromSettings();
+            }
+        }
+    } else if (settings_.geointel_mode == 2) {
+        ImGui::SetNextItemWidth(300.0f * ui_scale_);
+        if (ImGui::InputTextWithHint("GeoIntel Web URL", "http://127.0.0.1:5000", geointel_web_url_buf_, sizeof(geointel_web_url_buf_))) {
+            settings_.geointel_web_url = utils::Trim(geointel_web_url_buf_);
+        }
+        ImGui::SameLine();
+        ImGui::TextColored(colors::TextMuted, "Запуск сервера: geointel --web");
+    } else {
+        ImGui::SetNextItemWidth(260.0f * ui_scale_);
+        if (ImGui::InputTextWithHint("Команда CLI", "geointel", geointel_cli_buf_, sizeof(geointel_cli_buf_))) {
+            settings_.geointel_cli_path = utils::Trim(geointel_cli_buf_);
+        }
+        ImGui::SameLine();
+        ImGui::TextColored(colors::TextMuted, "Fallback: python -m geointel");
+    }
+
+    ImGui::Checkbox("Отправлять в GeoIntel только выделенный кроп (иначе всё фото)", &geo_geointel_use_crop_);
+
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.48f, 0.34f, 0.90f));
+    if (ImGui::SmallButton("Сохранить конфиг")) {
+        SyncGeoIntelSettingsFromBuffers();
+        std::string err;
+        if (geointel::SaveGeoIntelConfig(settings_, "", &err)) {
+            status_toast_ = "Конфиг GeoIntel сохранён в config/geointel_config.json";
+        } else {
+            status_toast_ = "Ошибка сохранения: " + err;
+        }
+        toast_timer_ = 2.5f;
+    }
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    const bool probing = geointel_probing_.load();
+    if (ImGui::SmallButton(probing ? "Проверка..." : "Проверить связь")) {
+        StartGeoIntelProbe();
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Получить ключ (AI Studio)")) {
+        utils::OpenUrlInBrowser("https://aistudio.google.com/apikey");
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Repo: atiilla/GeoIntel")) {
+        utils::OpenUrlInBrowser("https://github.com/atiilla/GeoIntel");
+    }
+
+    geointel::GeoIntelProbeResult probe_copy;
+    {
+        std::lock_guard<std::mutex> lock(geointel_probe_mtx_);
+        probe_copy = geointel_probe_result_;
+    }
+    if (!probe_copy.status_text.empty()) {
+        ImGui::SameLine();
+        DrawStatusPill(probe_copy.available ? "ONLINE" : "CHECK", probe_copy.available ? colors::NeonGreen : colors::NeonAmber);
+        ImGui::TextColored(probe_copy.available ? colors::NeonGreen : colors::NeonAmber, "%s", probe_copy.status_text.c_str());
+    }
+
+    ImGui::PopID();
 }
 
 void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
     if (active_tab_ == NavTab::GeoInt) {
-        DrawSectionHeader("08", "GEOINT, SOLAR SHADOW CHRONOLOCATION & POI FINDER", mono_font_);
+        DrawSectionHeader("08", "GEOINT, GEOINTEL VISION ENGINE, SOLAR CHRONOLOCATION & POI FINDER", mono_font_);
 
         if (ImGui::Button("Выбрать фото...##GEO")) {
             pending_dialog_ = PendingDialog::OpenImage;
@@ -6330,32 +6615,44 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
             geo_time_[2] = tm_loc.tm_sec;
             RefreshLiveGeoPreview();
         }
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, geo_show_geointel_cfg_ ? ImVec4(0.06f, 0.36f, 0.48f, 0.92f) : ImVec4(0.10f, 0.16f, 0.24f, 0.90f));
+        if (ImGui::Button(geo_show_geointel_cfg_ ? "Скрыть GeoIntel API" : "Настройки GeoIntel")) {
+            geo_show_geointel_cfg_ = !geo_show_geointel_cfg_;
+        }
+        ImGui::PopStyleColor();
 
-        ImGui::SetNextItemWidth(340.0f * ui_scale_);
+        ImGui::SetNextItemWidth(300.0f * ui_scale_);
         bool enter_go = ImGui::InputTextWithHint(
             "##GEO_CLUES",
-            "Любая зацепка: вывеска, улица, здание, ориентир, город...",
+            "Зацепка: вывеска, улица, здание, ориентир, город...",
             geo_clues_buf_,
             sizeof(geo_clues_buf_),
             ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
-        bool country_chg = RenderCountryCombo("##GEO_COUNTRY", settings_.country, 150.0f * ui_scale_);
+        bool country_chg = RenderCountryCombo("##GEO_COUNTRY", settings_.country, 140.0f * ui_scale_);
         if (country_chg) RefreshLiveGeoPreview();
         ImGui::SameLine();
-        ImGui::Checkbox("OCR текста", &geo_run_ocr_);
+        ImGui::Checkbox("GeoIntel", &geo_run_geointel_);
         ImGui::SameLine();
-        ImGui::Checkbox("Обратный поиск", &geo_upload_crop_);
+        ImGui::Checkbox("OCR", &geo_run_ocr_);
         ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.55f, 0.36f, 0.90f));
-        if (ImGui::Button(scanning ? "Поиск локации..." : "Определить локацию") || enter_go) {
-            StartGeoIntScan(BuildGeoIntRequest());
+        ImGui::Checkbox("Reverse", &geo_upload_crop_);
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.55f, 0.36f, 0.92f));
+        if (ImGui::Button(scanning ? "Анализ..." : "Определить локацию") || enter_go) {
+            geoint::GeoIntRequest req = BuildGeoIntRequest();
+            req.explicit_geointel_run = geo_run_geointel_;
+            StartGeoIntScan(req);
         }
         ImGui::PopStyleColor();
         ImGui::SameLine();
-        if (ImGui::Button("Город -> Соцсети / Граф [09]")) {
+        if (ImGui::Button("Город -> Граф [09]")) {
             std::string city_q = utils::Trim(geo_clues_buf_);
             if (city_q.empty() && s.has_geoint) {
-                if (!s.geoint.matched_places.empty()) {
+                if (s.geoint.geointel.ok && !s.geoint.geointel.locations.empty()) {
+                    city_q = s.geoint.geointel.locations.front().city;
+                } else if (!s.geoint.matched_places.empty()) {
                     city_q = !s.geoint.matched_places.front().city.empty()
                         ? s.geoint.matched_places.front().city
                         : s.geoint.matched_places.front().name;
@@ -6371,6 +6668,34 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
                 status_toast_ = "Введите город или выполните GEOINT-поиск";
                 toast_timer_ = 2.0f;
             }
+        }
+
+        ImGui::SetNextItemWidth(250.0f * ui_scale_);
+        ImGui::InputTextWithHint("##GEO_CTX", "Контекст GeoIntel (--context): лето 2024, Европа...", geo_context_buf_, sizeof(geo_context_buf_));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(205.0f * ui_scale_);
+        ImGui::InputTextWithHint("##GEO_GUESS", "Предположение (--guess): Минск / СНГ", geo_guess_buf_, sizeof(geo_guess_buf_));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(240.0f * ui_scale_);
+        ImGui::InputTextWithHint("##GEO_URL", "Или URL фото (https://...)", geo_img_url_buf_, sizeof(geo_img_url_buf_));
+        ImGui::SameLine();
+        const bool key_ok = !geointel::EffectiveApiKey(settings_).empty() ||
+                            settings_.geointel_mode == 1 ||
+                            settings_.geointel_mode == 2 ||
+                            settings_.geointel_mode == 3;
+        static constexpr const char* kShortMode[] = {"Gemini API", "Vision API", "Web Bridge", "CLI Bridge"};
+        DrawStatusPill(
+            kShortMode[std::clamp(settings_.geointel_mode, 0, 3)],
+            key_ok ? colors::NeonCyan : colors::NeonAmber);
+
+        if (geo_show_geointel_cfg_) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCardAccent);
+            ImGui::BeginChild("##GEOINTEL_CFG_BOX", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+            ImGui::TextColored(colors::NeonCyan, "GEOINTEL ENGINE // НАСТРОЙКИ ПОДКЛЮЧЕНИЯ (atiilla/GeoIntel)");
+            ImGui::Separator();
+            RenderGeoIntelConfigControls("##GEO_TAB");
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
         }
 
         bool solar_dirty = false;
@@ -6444,9 +6769,10 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
             ImGui::BeginChild("##GEO_NO_IMG", ImVec2(0, img_area_h), ImGuiChildFlags_None);
             ImGui::TextColored(colors::TextMuted, "Работает для любого места с минимальными данными (даже без EXIF/GPS):");
             ImGui::Spacing();
-            ImGui::BulletText("1) Выделите любой фрагмент кадра (вывеску, дом, фон) -> OCR текста + Google Lens + OSM.");
-            ImGui::BulletText("2) Укажите 3 точки тени по объекту (или H:L сверху) + время -> города и дуга Солнца.");
-            ImGui::BulletText("3) Или введите минимальную зацепку (слово с вывески, телефон, ориентир) в строку выше.");
+            ImGui::BulletText("1) GeoIntel Vision (atiilla/GeoIntel): 8 категорий визуальных признаков -> топ-3 локации с координатами.");
+            ImGui::BulletText("2) Поддерживаются Native Gemini API, OpenRouter/Ollama, сервер 'geointel --web' и CLI 'geointel'.");
+            ImGui::BulletText("3) Кроп-область (вывеска/дом) -> WinRT OCR + Google Lens + OSM, или 3 точки тени -> солнечная дуга.");
+            ImGui::BulletText("4) Можно вставить URL фото (https://...), задать --context / --guess или ввести текстовую зацепку.");
             ImGui::EndChild();
         } else {
             const float max_w = std::max(64.0f, ImGui::GetContentRegionAvail().x - 8.0f);
@@ -6562,45 +6888,173 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
     ImGui::Separator();
 
     if (!has_any) {
-        ImGui::TextColored(colors::TextMuted, "Откройте фото или укажите текстовую подсказку, затем нажмите «Определить локацию».");
+        ImGui::TextColored(colors::TextMuted, "Откройте фото (файл, Ctrl+V или URL) или укажите текстовую подсказку, затем нажмите «Определить локацию».");
+        ImGui::Spacing();
+        ImGui::TextColored(colors::NeonCyan, "Встроенный движок GeoIntel (методология atiilla/GeoIntel):");
+        ImGui::BulletText("Native Gemini API (GEMINI_API_KEY / gemini-2.5-flash / gemini-3-flash-preview)");
+        ImGui::BulletText("Vision API (OpenRouter, локальный Ollama qwen2.5vl / LM Studio)");
+        ImGui::BulletText("Прямой мост к atiilla/GeoIntel Web (geointel --web) или CLI (pip install geointel)");
+        ImGui::BulletText("Автосверка координат с EXIF GPS, солнечной дугой и OpenStreetMap Nominatim");
+        ImGui::Spacing();
+        if (ImGui::SmallButton("Открыть настройки GeoIntel##WELCOME")) {
+            geo_show_geointel_cfg_ = true;
+        }
         ImGui::EndChild();
         ImGui::PopStyleColor();
         return;
     }
 
-    if (g.has_solved_coord) {
-        if (mono_big_font_) ImGui::PushFont(mono_big_font_);
-        ImGui::TextColored(colors::NeonGreen, "%.5f, %.5f", g.solved_lat, g.solved_lon);
-        if (mono_big_font_) ImGui::PopFont();
-        ImGui::SameLine();
-        DrawStatusPill(g.has_exif_gps ? "EXIF GPS" : (g.shadow_measured ? "SOLAR ESTIMATE" : "OSM POI"),
-                       g.has_exif_gps ? colors::NeonGreen : colors::NeonAmber);
-        if (!g.confidence_note.empty()) {
-            ImGui::TextColored(colors::TextMuted, "%s", g.confidence_note.c_str());
+        if (g.has_solved_coord) {
+            if (mono_big_font_) ImGui::PushFont(mono_big_font_);
+            ImGui::TextColored(colors::NeonGreen, "%.5f, %.5f", g.solved_lat, g.solved_lon);
+            if (mono_big_font_) ImGui::PopFont();
+            ImGui::SameLine();
+            const char* pill_lbl = g.has_exif_gps ? "EXIF GPS"
+                : (g.geointel.ok ? "GEOINTEL VISION"
+                : (g.shadow_measured ? "SOLAR ESTIMATE" : "OSM POI"));
+            DrawStatusPill(pill_lbl, (g.has_exif_gps || g.geointel.ok) ? colors::NeonGreen : colors::NeonAmber);
+            if (!g.confidence_note.empty()) {
+                ImGui::TextColored(colors::TextMuted, "%s", g.confidence_note.c_str());
+            }
+            char coord_buf[64];
+            std::snprintf(coord_buf, sizeof(coord_buf), "%.6f, %.6f", g.solved_lat, g.solved_lon);
+            if (ImGui::SmallButton("Открыть в Google Maps")) {
+                utils::OpenUrlInBrowser(geoint::BuildGoogleMapsUrl(g.solved_lat, g.solved_lon));
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Street View")) {
+                utils::OpenUrlInBrowser(geoint::BuildStreetViewUrl(g.solved_lat, g.solved_lon));
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Yandex Maps")) {
+                utils::OpenUrlInBrowser(geoint::BuildYandexMapsUrl(g.solved_lat, g.solved_lon));
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("SunCalc 3D")) {
+                utils::OpenUrlInBrowser(geoint::BuildSunCalcUrl(
+                    g.solved_lat, g.solved_lon, geo_date_[0], geo_date_[1], geo_date_[2], geo_time_[0], geo_time_[1]));
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Copy Lat,Lon")) {
+                CopyToClipboard(coord_buf, status_toast_, toast_timer_);
+            }
         }
-        char coord_buf[64];
-        std::snprintf(coord_buf, sizeof(coord_buf), "%.6f, %.6f", g.solved_lat, g.solved_lon);
-        if (ImGui::SmallButton("Открыть в Google Maps")) {
-            utils::OpenUrlInBrowser(geoint::BuildGoogleMapsUrl(g.solved_lat, g.solved_lon));
+
+        if (g.geointel.attempted) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCardAccent);
+            ImGui::BeginChild("##GEOINTEL_RES_CARD", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+            const ImVec2 cp0 = ImGui::GetWindowPos();
+            const ImVec2 csz = ImGui::GetWindowSize();
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                cp0, ImVec2(cp0.x + 4.0f, cp0.y + csz.y),
+                g.geointel.ok ? IM_COL32(0, 232, 150, 255) : IM_COL32(255, 95, 118, 255), 2.0f);
+
+            ImGui::TextColored(colors::NeonCyan, "GEOINTEL ANALYSIS // %s", g.geointel.backend_used.c_str());
+            ImGui::SameLine();
+            if (g.geointel.ok) {
+                char lat_pill[48];
+                std::snprintf(lat_pill, sizeof(lat_pill), "OK %.1fs", static_cast<double>(g.geointel.latency_ms) / 1000.0);
+                DrawStatusPill(lat_pill, colors::NeonGreen);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Copy GeoIntel JSON")) {
+                    CopyToClipboard(geointel::FormatGeoIntelJson(g.geointel), status_toast_, toast_timer_);
+                }
+            } else {
+                DrawStatusPill("ERROR", colors::NeonRed);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Настройки GeoIntel##ERR")) {
+                    geo_show_geointel_cfg_ = true;
+                }
+            }
+            ImGui::Separator();
+
+            if (!g.geointel.ok) {
+                ImGui::TextColored(colors::NeonRed, "%s", g.geointel.error_message.c_str());
+                ImGui::TextColored(colors::TextMuted,
+                    "Поддерживаются: Native Gemini API (GEMINI_API_KEY), OpenRouter/Ollama, локальный сервер 'geointel --web' или CLI 'geointel'.");
+            } else {
+                if (!g.geointel.interpretation.empty()) {
+                    ImGui::TextColored(colors::TextMuted, "Аналитическая сводка (8 категорий визуальных признаков):");
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextUnformatted(g.geointel.interpretation.c_str());
+                    ImGui::PopTextWrapPos();
+                }
+                if (!g.geointel.cross_check_note.empty()) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(colors::NeonCyan, ">> %s", g.geointel.cross_check_note.c_str());
+                }
+                ImGui::Spacing();
+                for (size_t i = 0; i < g.geointel.locations.size(); ++i) {
+                    const auto& loc = g.geointel.locations[i];
+                    ImGui::PushID(static_cast<int>(9400 + i));
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+                    ImGui::BeginChild("##GILOC_ITEM", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+
+                    const ImVec4 ccol = (loc.confidence == "High")
+                        ? colors::NeonGreen
+                        : (loc.confidence == "Medium" ? colors::NeonAmber : colors::NeonRed);
+                    char badge[32];
+                    std::snprintf(badge, sizeof(badge), "#%zu %s (%d%%)", i + 1, loc.confidence.c_str(), loc.confidence_pct);
+                    DrawStatusPill(badge, ccol);
+                    ImGui::SameLine();
+                    std::string title = loc.city;
+                    if (!loc.state.empty() && loc.state != loc.city) title += ", " + loc.state;
+                    if (!loc.country.empty()) title += ", " + loc.country;
+                    ImGui::TextColored(colors::TextPrimary, "%s", title.c_str());
+
+                    if (loc.has_coord) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(colors::NeonCyan, " [%.5f, %.5f]", loc.lat, loc.lon);
+                    }
+                    if (!loc.osm_verified_address.empty()) {
+                        ImGui::TextColored(colors::NeonGreen, "OSM: %s", loc.osm_verified_address.c_str());
+                    }
+                    if (!loc.explanation.empty()) {
+                        ImGui::PushTextWrapPos(0.0f);
+                        ImGui::TextColored(colors::TextMuted, "%s", loc.explanation.c_str());
+                        ImGui::PopTextWrapPos();
+                    }
+                    if (loc.has_coord) {
+                        if (ImGui::SmallButton("Google Maps")) utils::OpenUrlInBrowser(loc.maps_url);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Street View")) utils::OpenUrlInBrowser(loc.street_view_url);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Yandex Maps")) utils::OpenUrlInBrowser(loc.yandex_url);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("SunCalc 3D")) {
+                            utils::OpenUrlInBrowser(geoint::BuildSunCalcUrl(
+                                loc.lat, loc.lon, geo_date_[0], geo_date_[1], geo_date_[2], geo_time_[0], geo_time_[1]));
+                        }
+                        ImGui::SameLine();
+                        char ctmp[64];
+                        std::snprintf(ctmp, sizeof(ctmp), "%.6f, %.6f", loc.lat, loc.lon);
+                        if (ImGui::SmallButton("Copy")) {
+                            CopyToClipboard(ctmp, status_toast_, toast_timer_);
+                        }
+                        ImGui::SameLine();
+                    }
+                    if (ImGui::SmallButton("В граф / Соцсети")) {
+                        const std::string city_pivot = (loc.city != "Unknown" && !loc.city.empty()) ? loc.city : loc.country;
+                        StartChainPivot(TargetKind::GeoInt, city_pivot, SessionRootNodeKey(s), "GeoIntel локация");
+                    }
+
+                    ImGui::EndChild();
+                    ImGui::PopStyleColor();
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        } else if (active_tab_ == NavTab::GeoInt && settings_.geointel_mode == 0 && geointel::EffectiveApiKey(settings_).empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(colors::NeonAmber,
+                "GeoIntel Vision готов: укажите Gemini API ключ, локальный Ollama или сервер 'geointel --web'.");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Настроить GeoIntel##HINT")) {
+                geo_show_geointel_cfg_ = true;
+            }
         }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Street View")) {
-            utils::OpenUrlInBrowser(geoint::BuildStreetViewUrl(g.solved_lat, g.solved_lon));
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Yandex Maps")) {
-            utils::OpenUrlInBrowser(geoint::BuildYandexMapsUrl(g.solved_lat, g.solved_lon));
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("SunCalc 3D")) {
-            utils::OpenUrlInBrowser(geoint::BuildSunCalcUrl(
-                g.solved_lat, g.solved_lon, geo_date_[0], geo_date_[1], geo_date_[2], geo_time_[0], geo_time_[1]));
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Copy Lat,Lon")) {
-            CopyToClipboard(coord_buf, status_toast_, toast_timer_);
-        }
-    }
 
     ImGui::Spacing();
     if (ImGui::BeginTable("##GEO_TBL", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
@@ -8068,6 +8522,11 @@ void AppGui::RenderTabHistoryConfig() {
         status_toast_ = "Кэш запросов очищен";
         toast_timer_ = 2.0f;
     }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::TextColored(colors::NeonCyan, "GEOINTEL ENGINE (atiilla/GeoIntel)");
+    RenderGeoIntelConfigControls("##CFG_TAB");
 
     ImGui::Spacing();
     ImGui::Separator();

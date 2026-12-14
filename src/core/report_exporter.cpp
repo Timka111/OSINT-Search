@@ -580,6 +580,20 @@ std::string RenderJson(const ScanSession& session) {
                 {"maps_url", c.maps_url}
             });
         }
+        nlohmann::json jgi_locs = nlohmann::json::array();
+        for (const auto& gl : g.geointel.locations) {
+            jgi_locs.push_back({
+                {"country", gl.country},
+                {"state", gl.state},
+                {"city", gl.city},
+                {"confidence", gl.confidence},
+                {"confidence_pct", gl.confidence_pct},
+                {"coordinates", {{"latitude", gl.lat}, {"longitude", gl.lon}}},
+                {"explanation", gl.explanation},
+                {"osm_verified_address", gl.osm_verified_address},
+                {"maps_url", gl.maps_url}
+            });
+        }
         root["geoint_intel"] = {
             {"file_path", g.file_path},
             {"has_exif_gps", g.has_exif_gps},
@@ -598,6 +612,16 @@ std::string RenderJson(const ScanSession& session) {
             {"ocr_lines", g.ocr_lines},
             {"extracted_phone_hints", g.extracted_phone_hints},
             {"query_used", g.query_used},
+            {"geointel", {
+                {"attempted", g.geointel.attempted},
+                {"ok", g.geointel.ok},
+                {"backend_used", g.geointel.backend_used},
+                {"model_used", g.geointel.model_used},
+                {"interpretation", g.geointel.interpretation},
+                {"cross_check_note", g.geointel.cross_check_note},
+                {"latency_ms", g.geointel.latency_ms},
+                {"locations", jgi_locs}
+            }},
             {"regional_candidates", jreg},
             {"matched_cities", jcities},
             {"matched_places", jplaces}
@@ -857,6 +881,25 @@ std::string RenderMarkdown(const ScanSession& session) {
         if (!g.lighting_verdict.empty()) {
             os << "- **Lighting / Temp:** " << g.lighting_verdict << " (~" << static_cast<int>(g.color_temp_kelvin) << " K)\n";
         }
+        if (g.geointel.ok) {
+            os << "\n### GeoIntel Visual Geolocation (" << g.geointel.backend_used << ")\n";
+            if (!g.geointel.interpretation.empty()) {
+                os << "- **Interpretation:** " << g.geointel.interpretation << "\n";
+            }
+            if (!g.geointel.cross_check_note.empty()) {
+                os << "- **Cross-Check:** " << g.geointel.cross_check_note << "\n";
+            }
+            for (const auto& loc : g.geointel.locations) {
+                os << "- **[" << loc.confidence << "] " << loc.city;
+                if (!loc.state.empty()) os << ", " << loc.state;
+                os << ", " << loc.country << "**";
+                if (loc.has_coord) {
+                    os << " (`" << loc.lat << ", " << loc.lon << "`) — [Google Maps](" << loc.maps_url << ")";
+                }
+                if (!loc.explanation.empty()) os << " — " << loc.explanation;
+                os << "\n";
+            }
+        }
         for (const auto& p : g.matched_places) {
             os << "- **POI:** " << p.name << " (" << p.address << ") — [Google Maps](" << p.maps_url << ")\n";
         }
@@ -1079,6 +1122,29 @@ std::string RenderHtml(const ScanSession& session) {
             os << "<tr><th>Lighting</th><td>" << HtmlEscape(g.lighting_verdict) << "</td></tr>";
         }
         os << "</table>";
+        if (g.geointel.ok) {
+            os << "<p><b>GeoIntel (" << HtmlEscape(g.geointel.backend_used) << "):</b> "
+               << HtmlEscape(g.geointel.interpretation) << "</p>";
+            if (!g.geointel.cross_check_note.empty()) {
+                os << "<p><b>Cross-Check:</b> " << HtmlEscape(g.geointel.cross_check_note) << "</p>";
+            }
+            os << "<table><tr><th>Confidence</th><th>Location</th><th>Coordinates</th><th>Evidence</th></tr>";
+            for (const auto& loc : g.geointel.locations) {
+                const char* cls = (loc.confidence == "High") ? "ok" : "prob";
+                std::string place = loc.city + (loc.state.empty() ? "" : (", " + loc.state)) + ", " + loc.country;
+                char cbuf[64]{};
+                if (loc.has_coord) std::snprintf(cbuf, sizeof(cbuf), "%.5f, %.5f", loc.lat, loc.lon);
+                os << "<tr><td><span class=\"badge " << cls << "\">" << HtmlEscape(loc.confidence) << "</span></td><td>"
+                   << HtmlEscape(place) << "</td><td>";
+                if (loc.has_coord) {
+                    os << "<a href=\"" << HtmlEscape(loc.maps_url) << "\" target=\"_blank\">" << HtmlEscape(cbuf) << "</a>";
+                } else {
+                    os << "-";
+                }
+                os << "</td><td>" << HtmlEscape(loc.explanation) << "</td></tr>";
+            }
+            os << "</table>";
+        }
         if (!g.matched_places.empty()) {
             os << "<p><b>Matched POIs:</b><br>";
             for (const auto& p : g.matched_places) {
