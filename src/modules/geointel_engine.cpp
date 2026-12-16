@@ -12,7 +12,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-
+#include <iostream>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -226,7 +226,7 @@ bool TryRepairTruncatedJson(std::string_view cleaned, GeoIntelAnalysis& out) {
             loc.explanation = "Extracted from partial response";
 
             size_t seg_start = static_cast<size_t>(it->position());
-            size_t seg_end = std::min(text.size(), seg_start + 500);
+            size_t seg_end = (std::min)(text.size(), seg_start + 500);
             std::string seg = text.substr(seg_start, seg_end - seg_start);
             std::smatch lm1, lm2;
             if (std::regex_search(seg, lm1, lat_re) && std::regex_search(seg, lm2, lon_re2)) {
