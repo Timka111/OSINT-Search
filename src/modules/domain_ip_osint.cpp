@@ -223,7 +223,7 @@ void AddUniqDomStr(std::vector<std::string>& dst, std::string val, size_t cap) {
 
 void QueryHackerTargetSubdomains(const std::string& domain, const HttpRequestOptions& req_opts, std::set<std::string>& uniq) {
     HttpRequestOptions ht_opts = req_opts;
-    ht_opts.timeout_ms = std::min(req_opts.timeout_ms, 5500);
+    ht_opts.timeout_ms = (std::min)(req_opts.timeout_ms, 5500);
     HttpResponse r = HttpGet("https://api.hackertarget.com/hostsearch/?q=" + utils::UrlEncode(domain), ht_opts);
     if (!r.ok || r.status_code != 200 || utils::ContainsInsensitive(r.body, "API count exceeded") ||
         utils::ContainsInsensitive(r.body, "error check")) {
@@ -248,7 +248,7 @@ void QueryCrtShSubdomains(const std::string& domain, const HttpRequestOptions& r
     std::string cs_body;
     std::thread t_crt([&]() {
         HttpRequestOptions crt_opts = req_opts;
-        crt_opts.timeout_ms = std::max(req_opts.timeout_ms, 7000);
+        crt_opts.timeout_ms = (std::max)(req_opts.timeout_ms, 7000);
         crt_opts.max_body_bytes = 512 * 1024;
         const std::string url = "https://crt.sh/?q=%25." + utils::UrlEncode(domain) + "&output=json";
         HttpResponse r = HttpGet(url, crt_opts);
@@ -256,7 +256,7 @@ void QueryCrtShSubdomains(const std::string& domain, const HttpRequestOptions& r
     });
     std::thread t_cs([&]() {
         HttpRequestOptions cs_opts = req_opts;
-        cs_opts.timeout_ms = std::min(req_opts.timeout_ms, 5500);
+        cs_opts.timeout_ms = (std::min)(req_opts.timeout_ms, 5500);
         cs_opts.max_body_bytes = 512 * 1024;
         const std::string url =
             "https://api.certspotter.com/v1/issuances?domain=" +
@@ -472,7 +472,7 @@ void QueryDomainStealerIntel(
     const std::atomic<bool>* cancel_flag) {
     if (domain.empty() || (cancel_flag && cancel_flag->load())) return;
     HttpRequestOptions opts;
-    opts.timeout_ms = std::min(settings.timeout_ms, 5500);
+    opts.timeout_ms = (std::min)(settings.timeout_ms, 5500);
     opts.user_agent = settings.user_agent;
     opts.cancel_flag = cancel_flag;
     HttpResponse r = HttpGet(
@@ -570,7 +570,7 @@ NetworkIntel AnalyzeDomainOrIp(
 
         if (!out.geo_ok && !(cancel_flag && cancel_flag->load())) {
             HttpRequestOptions fb_opts = req_opts;
-            fb_opts.timeout_ms = std::max(req_opts.timeout_ms, 9000);
+            fb_opts.timeout_ms = (std::max)(req_opts.timeout_ms, 9000);
             HttpResponse fb_resp = HttpGet("https://ipwho.is/" + utils::UrlEncode(geo_target), fb_opts);
             if (fb_resp.ok && fb_resp.status_code == 200) {
                 auto j = nlohmann::json::parse(fb_resp.body, nullptr, false);
@@ -623,7 +623,7 @@ NetworkIntel AnalyzeDomainOrIp(
     std::string urlscan_body;
 
     HttpRequestOptions fast_opts = req_opts;
-    fast_opts.timeout_ms = std::min(settings.timeout_ms, 5500);
+    fast_opts.timeout_ms = (std::min)(settings.timeout_ms, 5500);
 
     std::vector<std::thread> threat_workers;
     if (!primary_ip.empty() && primary_ip.find(':') == std::string::npos) {

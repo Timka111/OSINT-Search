@@ -498,7 +498,7 @@ std::vector<std::string> BuildSmartQueries(
 
     if (!useful_lines.empty()) {
         std::string top_joined;
-        for (size_t i = 0; i < std::min<size_t>(useful_lines.size(), 3); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(useful_lines.size(), 3); ++i) {
             if (!top_joined.empty()) top_joined += " ";
             top_joined += useful_lines[i];
         }
@@ -936,7 +936,7 @@ void AnalyzeImageLighting(
     GeoIntIntel& out) {
     if (img.width <= 0 || img.height <= 0 || img.rgba.empty()) return;
 
-    float x0 = std::clamp(std::min(region.x0, region.x1), 0.0f, 1.0f);
+    float x0 = std::clamp((std::min)(region.x0, region.x1), 0.0f, 1.0f);
     float y0 = std::clamp(std::min(region.y0, region.y1), 0.0f, 1.0f);
     float x1 = std::clamp(std::max(region.x0, region.x1), 0.0f, 1.0f);
     float y1 = std::clamp(std::max(region.y0, region.y1), 0.0f, 1.0f);
@@ -946,20 +946,20 @@ void AnalyzeImageLighting(
 
     const int rx = std::clamp(static_cast<int>(x0 * img.width), 0, img.width - 1);
     const int ry = std::clamp(static_cast<int>(y0 * img.height), 0, img.height - 1);
-    const int rw = std::max(1, std::min(img.width - rx, static_cast<int>((x1 - x0) * img.width)));
-    const int rh = std::max(1, std::min(img.height - ry, static_cast<int>((y1 - y0) * img.height)));
+    const int rw = (std::max)(1, (std::min)(img.width - rx, static_cast<int>((x1 - x0) * img.width)));
+    const int rh = (std::max)(1, (std::min)(img.height - ry, static_cast<int>((y1 - y0) * img.height)));
 
-    const int step_x = std::max(1, rw / 96);
-    const int step_y = std::max(1, rh / 96);
+    const int step_x = (std::max)(1, rw / 96);
+    const int step_y = (std::max)(1, rh / 96);
 
     double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0, sum_lum = 0.0;
     double wx = 0.0, wy = 0.0;
     size_t count = 0;
 
     for (int y = 0; y < rh; y += step_y) {
-        const double ny = (static_cast<double>(y) / std::max(1, rh - 1)) * 2.0 - 1.0;
+        const double ny = (static_cast<double>(y) / (std::max)(1, rh - 1)) * 2.0 - 1.0;
         for (int x = 0; x < rw; x += step_x) {
-            const double nx = (static_cast<double>(x) / std::max(1, rw - 1)) * 2.0 - 1.0;
+            const double nx = (static_cast<double>(x) / (std::max)(1, rw - 1)) * 2.0 - 1.0;
             const size_t idx = static_cast<size_t>((ry + y) * img.width + (rx + x)) * 4;
             const double r = img.rgba[idx + 0];
             const double g = img.rgba[idx + 1];
@@ -990,7 +990,7 @@ void AnalyzeImageLighting(
     const double X = 0.4124 * lin_r + 0.3576 * lin_g + 0.1805 * lin_b;
     const double Y = 0.2126 * lin_r + 0.7152 * lin_g + 0.0722 * lin_b;
     const double Z = 0.0193 * lin_r + 0.1192 * lin_g + 0.9505 * lin_b;
-    const double xyz_sum = std::max(1e-5, X + Y + Z);
+    const double xyz_sum = (std::max)(1e-5, X + Y + Z);
     const double xc = X / xyz_sum;
     const double yc = Y / xyz_sum;
     const double n = (xc - 0.3320) / (std::abs(0.1858 - yc) < 1e-4 ? 1e-4 : (0.1858 - yc));
@@ -1392,7 +1392,7 @@ GeoIntIntel AnalyzeGeoLocation(
         const bool has_ref = out.has_solved_coord || has_cbox;
 
         std::vector<GeoPoiPlace> text_places;
-        const size_t q_cap = std::min<size_t>(queries.size(), 2);
+        const size_t q_cap = (std::min<size_t>)(queries.size(), 2);
         for (size_t qi = 0; qi < q_cap; ++qi) {
             if (cancel_flag && cancel_flag->load()) break;
             std::string nom_url =
@@ -1491,7 +1491,7 @@ GeoIntIntel AnalyzeGeoLocation(
             std::string hints;
             if (!out.ocr_lines.empty()) {
                 hints += "OCR text on photo: ";
-                for (size_t i = 0; i < std::min<size_t>(out.ocr_lines.size(), 6); ++i) {
+                for (size_t i = 0; i < (std::min<size_t>)(out.ocr_lines.size(), 6); ++i) {
                     if (i > 0) hints += " | ";
                     hints += out.ocr_lines[i];
                 }
@@ -1519,7 +1519,7 @@ GeoIntIntel AnalyzeGeoLocation(
             out.geointel = geointel::AnalyzeImageWithGeoIntel(img, crop, gq, settings, cancel_flag);
 
             if (out.geointel.ok && !out.geointel.locations.empty()) {
-                const size_t verify_cap = std::min<size_t>(out.geointel.locations.size(), 2);
+                const size_t verify_cap = (std::min<size_t>)(out.geointel.locations.size(), 2);
                 for (size_t i = 0; i < verify_cap; ++i) {
                     auto& loc = out.geointel.locations[i];
                     if (!loc.has_coord || (cancel_flag && cancel_flag->load())) continue;
@@ -1873,7 +1873,7 @@ bool ResolvePlaceNameOnline(
     if (cancel_flag && cancel_flag->load()) return !out_coord.label.empty();
 
     HttpRequestOptions opts;
-    opts.timeout_ms = std::min(settings.timeout_ms, 5500);
+    opts.timeout_ms = (std::min)(settings.timeout_ms, 5500);
     opts.user_agent = "OSINT-Search/2.0 (desktop-geoint)";
     opts.cancel_flag = cancel_flag;
 
@@ -1937,7 +1937,7 @@ CitySocialResult SearchSocialsByCity(
     if (cancel_flag && cancel_flag->load()) return res;
 
     HttpRequestOptions opts;
-    opts.timeout_ms = std::min(settings.timeout_ms, 5500);
+    opts.timeout_ms = (std::min)(settings.timeout_ms, 5500);
     opts.user_agent = settings.user_agent;
     opts.cancel_flag = cancel_flag;
 

@@ -284,6 +284,36 @@ HttpResponse HttpGet(
     return ExecuteWinHttp(url, L"GET", headers, WINHTTP_NO_REQUEST_DATA, 0, opts);
 }
 
+HttpResponse HttpRequest(
+    std::string_view method,
+    std::string_view url,
+    std::string_view body,
+    const std::vector<std::pair<std::string, std::string>>& extra_headers,
+    const HttpRequestOptions& opts) {
+    std::string verb_str = utils::Trim(method);
+    if (verb_str.empty()) verb_str = "GET";
+    for (char& c : verb_str) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    const std::wstring wverb = utils::Utf8ToWide(verb_str);
+
+    bool has_accept = false;
+    std::wstring headers;
+    for (const auto& [k, v] : extra_headers) {
+        std::string kt = utils::Trim(k);
+        if (kt.empty()) continue;
+        if (utils::ToLowerAscii(kt) == "accept") has_accept = true;
+        headers += utils::Utf8ToWide(kt) + L": " + utils::Utf8ToWide(utils::Trim(v)) + L"\r\n";
+    }
+    if (!has_accept && !opts.accept.empty()) {
+        headers += L"Accept: " + utils::Utf8ToWide(opts.accept) + L"\r\n";
+    }
+
+    const void* data_ptr = body.empty() ? WINHTTP_NO_REQUEST_DATA : body.data();
+    const DWORD data_sz = static_cast<DWORD>(body.size());
+    return ExecuteWinHttp(url, wverb.c_str(), headers, data_ptr, data_sz, opts);
+}
+
 HttpResponse HttpPostJson(
     std::string_view url,
     std::string_view json_body,

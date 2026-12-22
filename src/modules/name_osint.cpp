@@ -660,13 +660,13 @@ int ComputeDamerauLevenshtein(std::string_view a, std::string_view b) {
     for (size_t i = 1; i <= n; ++i) {
         for (size_t j = 1; j <= m; ++j) {
             const int cost = (ca[i - 1] == cb[j - 1]) ? 0 : 1;
-            int best = std::min({
+            int best = (std::min)({
                 dp[i - 1][j] + 1,
                 dp[i][j - 1] + 1,
                 dp[i - 1][j - 1] + cost
             });
             if (i > 1 && j > 1 && ca[i - 1] == cb[j - 2] && ca[i - 2] == cb[j - 1]) {
-                best = std::min(best, dp[i - 2][j - 2] + 1);
+                best = (std::min)(best, dp[i - 2][j - 2] + 1);
             }
             dp[i][j] = best;
         }
@@ -744,7 +744,7 @@ int ComputeFioMatchScore(
 
     int avg = sum_score / matched;
     if (q_exp.size() == 1 && c_toks.size() >= 2) {
-        avg = std::min(avg, 86);
+        avg = (std::min)(avg, 86);
         if (out_basis) {
             *out_basis = any_typo ? "Частичное совпадение с опечаткой" : "Частичное совпадение по части ФИО";
         }
@@ -753,7 +753,7 @@ int ComputeFioMatchScore(
 
     int final_score = static_cast<int>(std::lround(static_cast<double>(avg) * (0.75 + 0.25 * q_cov)));
     if (q_exp.size() == 3 && matched == 3 && !any_typo && !any_initial) {
-        final_score = std::min(100, final_score + 4);
+        final_score = (std::min)(100, final_score + 4);
     }
     if (out_basis) {
         if (final_score >= 96 && !any_alias && !any_typo && !any_initial) {
@@ -949,7 +949,7 @@ std::vector<NameCandidate> ExtractValidNamesFromText(
                 c3.parent_key = std::string(parent_key);
                 c3.obtained_at = ts;
                 c3.match_basis = "Извлечено из текста (" + std::string(source_label) + ")";
-                c3.confidence_pct = std::min(95, (c3.confidence_pct + base_confidence) / 2 + 12);
+                c3.confidence_pct = (std::min)(95, (c3.confidence_pct + base_confidence) / 2 + 12);
                 MergeCandidateName(res, std::move(c3));
                 i += 2;
                 continue;
@@ -963,7 +963,7 @@ std::vector<NameCandidate> ExtractValidNamesFromText(
                 c2.parent_key = std::string(parent_key);
                 c2.obtained_at = ts;
                 c2.match_basis = "Извлечено из текста (" + std::string(source_label) + ")";
-                c2.confidence_pct = std::min(92, (c2.confidence_pct + base_confidence) / 2);
+                c2.confidence_pct = (std::min)(92, (c2.confidence_pct + base_confidence) / 2);
                 MergeCandidateName(res, std::move(c2));
                 ++i;
             }
@@ -1015,7 +1015,7 @@ std::vector<NameCandidate> InferValidNamesFromHandle(
                 cand.parent_key = std::string(parent_key);
                 cand.obtained_at = ts;
                 cand.match_basis = "Разбор идентификатора (" + camel_parts[0] + " + " + camel_parts[1] + ")";
-                cand.confidence_pct = std::min(78, cand.confidence_pct);
+                cand.confidence_pct = (std::min)(78, cand.confidence_pct);
                 MergeCandidateName(res, std::move(cand));
                 return res;
             }
@@ -1056,7 +1056,7 @@ std::vector<NameCandidate> InferValidNamesFromHandle(
                 cand.parent_key = std::string(parent_key);
                 cand.obtained_at = ts;
                 cand.match_basis = "Разбор идентификатора (имя + инициал + фамилия)";
-                cand.confidence_pct = std::min(76, cand.confidence_pct);
+                cand.confidence_pct = (std::min)(76, cand.confidence_pct);
                 MergeCandidateName(res, std::move(cand));
                 return res;
             }
@@ -1142,12 +1142,12 @@ void MergeCandidateName(std::vector<NameCandidate>& dest, NameCandidate cand) {
             }
             if (ex.source_label.find(cand.source_label) == std::string::npos && !cand.source_label.empty()) {
                 ex.source_label += " + " + cand.source_label;
-                ex.confidence_pct = std::min(99, std::max(ex.confidence_pct, cand.confidence_pct) + 10);
+                ex.confidence_pct = (std::min)(99, (std::max)(ex.confidence_pct, cand.confidence_pct) + 10);
                 if (!cand.match_basis.empty() && ex.match_basis.find(cand.match_basis) == std::string::npos) {
                     ex.match_basis += (ex.match_basis.empty() ? "" : "; ") + cand.match_basis;
                 }
             } else {
-                ex.confidence_pct = std::max(ex.confidence_pct, cand.confidence_pct);
+                ex.confidence_pct = (std::max)(ex.confidence_pct, cand.confidence_pct);
             }
             return;
         }
@@ -1250,7 +1250,7 @@ FullNameIntel AnalyzeFullName(
     if (cancel_flag && cancel_flag->load()) return out;
 
     HttpRequestOptions opts;
-    opts.timeout_ms = std::min(settings.timeout_ms, 5500);
+    opts.timeout_ms = (std::min)(settings.timeout_ms, 5500);
     opts.user_agent = settings.user_agent;
     opts.cancel_flag = cancel_flag;
 
@@ -1418,7 +1418,7 @@ FullNameIntel AnalyzeFullName(
     });
     workers.emplace_back([&]() {
         HttpRequestOptions tg_opts = opts;
-        tg_opts.timeout_ms = std::min(settings.timeout_ms, 3500);
+        tg_opts.timeout_ms = (std::min)(settings.timeout_ms, 3500);
         for (size_t hi = 0; hi < tg_probes.size(); ++hi) {
             if (cancel_flag && cancel_flag->load()) break;
             std::string h = out.handle_variants[hi];
@@ -1530,7 +1530,7 @@ FullNameIntel AnalyzeFullName(
                 PushRankedMatch(out.ranked_matches, {
                     nm.empty() ? ("@" + login) : nm, "Профиль GitHub", "GitHub Profile API", "Официальный API",
                     "@" + login + (em.empty() ? "" : (" | " + em)), url, comp, loc, now_ts,
-                    basis.empty() ? "Поиск GitHub (in:name)" : basis, std::max(sim, 50), std::min(96, std::max(sim, 58)), false
+                    basis.empty() ? "Поиск GitHub (in:name)" : basis, (std::max)(sim, 50), (std::min)(96, (std::max)(sim, 58)), false
                 });
             }
         }
@@ -1582,7 +1582,7 @@ FullNameIntel AnalyzeFullName(
                     PushRankedMatch(out.ranked_matches, {
                         aname, "Автор коммита GitHub", "GitHub Commits API", "Официальный API",
                         !login.empty() ? ("@" + login + (aem.empty() ? "" : (" | " + aem))) : aem, html_url, repo, "", now_ts,
-                        basis.empty() ? "Автор публичного коммита" : basis, sim, std::min(95, sim), false
+                        basis.empty() ? "Автор публичного коммита" : basis, sim, (std::min)(95, sim), false
                     });
                 }
             }
@@ -1615,7 +1615,7 @@ FullNameIntel AnalyzeFullName(
                 PushRankedMatch(out.ranked_matches, {
                     disp, "Профиль Habr", "Habr Users API", "IT-сообщество СНГ",
                     "@" + alias, url, spec, "", now_ts,
-                    basis.empty() ? "Совпадение в каталоге Habr" : basis, sim, std::min(93, sim), false
+                    basis.empty() ? "Совпадение в каталоге Habr" : basis, sim, (std::min)(93, sim), false
                 });
                 ++added;
             }
@@ -1640,7 +1640,7 @@ FullNameIntel AnalyzeFullName(
                 PushRankedMatch(out.ranked_matches, {
                     dn.empty() ? h : dn, "Публичный аккаунт", "Bluesky API", "Социальная сеть",
                     "@" + h, "https://bsky.app/profile/" + h, "", "", now_ts,
-                    basis.empty() ? "Поиск Bluesky" : basis, sim, std::min(90, sim), false
+                    basis.empty() ? "Поиск Bluesky" : basis, sim, (std::min)(90, sim), false
                 });
             }
         }
@@ -1665,7 +1665,7 @@ FullNameIntel AnalyzeFullName(
                 PushRankedMatch(out.ranked_matches, {
                     dn.empty() ? acct : dn, "Публичный аккаунт", "Mastodon API", "Социальная сеть",
                     "@" + acct, url, "", "", now_ts,
-                    basis.empty() ? "Поиск Mastodon" : basis, sim, std::min(88, sim), false
+                    basis.empty() ? "Поиск Mastodon" : basis, sim, (std::min)(88, sim), false
                 });
             }
         }
@@ -1690,7 +1690,7 @@ FullNameIntel AnalyzeFullName(
                 PushRankedMatch(out.ranked_matches, {
                     dn, "Профиль разработчика", label, "Официальный API",
                     dn, lnk, "", loc, now_ts,
-                    basis.empty() ? "Совпадение в StackOverflow" : basis, sim, std::min(90, sim), false
+                    basis.empty() ? "Совпадение в StackOverflow" : basis, sim, (std::min)(90, sim), false
                 });
                 if (!loc.empty()) PushUniqStr(out.extracted_locations, loc, 10);
             }
@@ -1708,7 +1708,7 @@ FullNameIntel AnalyzeFullName(
             PushRankedMatch(out.ranked_matches, {
                 tp.title, "Публичный Telegram", "Telegram Handle Check", "Мессенджер",
                 "@" + tp.handle, tp.url, tp.desc, "", now_ts,
-                basis.empty() ? "Прямая проверка никнейма t.me" : basis, sim, std::min(92, sim), false
+                basis.empty() ? "Прямая проверка никнейма t.me" : basis, sim, (std::min)(92, sim), false
             });
         }
     }
@@ -1736,7 +1736,7 @@ FullNameIntel AnalyzeFullName(
                         PushRankedMatch(out.ranked_matches, {
                             dn, "Автор / Специалист", "OpenAlex Registry", "Открытый каталог",
                             orcid.empty() ? oaid : orcid, orcid.empty() ? oaid : orcid, inst, cc, now_ts,
-                            basis.empty() ? "Открытый каталог OpenAlex" : basis, sim, std::min(92, sim), false
+                            basis.empty() ? "Открытый каталог OpenAlex" : basis, sim, (std::min)(92, sim), false
                         });
                     }
                 }
@@ -1762,7 +1762,7 @@ FullNameIntel AnalyzeFullName(
                         PushRankedMatch(out.ranked_matches, {
                             nm, "Автор (OpenLibrary)", "OpenLibrary API", "Открытый справочник",
                             key, key.empty() ? "" : ("https://openlibrary.org/authors/" + key), det, "", now_ts,
-                            basis.empty() ? "Каталог OpenLibrary" : basis, sim, std::min(88, sim), false
+                            basis.empty() ? "Каталог OpenLibrary" : basis, sim, (std::min)(88, sim), false
                         });
                     }
                 }
@@ -1814,7 +1814,7 @@ FullNameIntel AnalyzeFullName(
                         PushRankedMatch(out.ranked_matches, {
                             lbl, "Публичная запись", "Wikidata API", "Открытый справочник",
                             qid, uri, desc, "", now_ts,
-                            basis.empty() ? "Справочник Wikidata" : basis, sim, std::min(94, sim), false
+                            basis.empty() ? "Справочник Wikidata" : basis, sim, (std::min)(94, sim), false
                         });
                     }
                 }
@@ -1856,7 +1856,7 @@ FullNameIntel AnalyzeFullName(
                     PushRankedMatch(out.ranked_matches, {
                         matched_author, "Автор публикации", "Crossref API", "Публичный каталог",
                         doi, doi.empty() ? "" : ("https://doi.org/" + doi), affil, "", now_ts,
-                        basis.empty() ? "Каталог публикаций Crossref" : basis, sim, std::min(90, sim), false
+                        basis.empty() ? "Каталог публикаций Crossref" : basis, sim, (std::min)(90, sim), false
                     });
                 }
             }
@@ -1897,7 +1897,7 @@ FullNameIntel AnalyzeFullName(
                         PushRankedMatch(out.ranked_matches, {
                             ttl, "Справочная запись", "Wikipedia API", "Открытый справочник",
                             ttl, "https://" + wk_host + "/wiki/" + utils::UrlEncode(ttl), "", "", now_ts,
-                            basis.empty() ? "Статья Wikipedia" : basis, sim, std::min(90, sim), false
+                            basis.empty() ? "Статья Wikipedia" : basis, sim, (std::min)(90, sim), false
                         });
                     }
                 }

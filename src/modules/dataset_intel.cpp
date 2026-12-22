@@ -811,7 +811,7 @@ std::vector<BreachIncidentInfo> SearchKnownBreachIncidents(
 
     if (need_fetch && !(cancel_flag && cancel_flag->load())) {
         HttpRequestOptions opts;
-        opts.timeout_ms = std::min(settings.timeout_ms, 5500);
+        opts.timeout_ms = (std::min)(settings.timeout_ms, 5500);
         opts.max_body_bytes = 8 * 1024 * 1024;
         opts.user_agent = settings.user_agent;
         opts.cancel_flag = cancel_flag;
@@ -836,7 +836,7 @@ std::vector<BreachIncidentInfo> SearchKnownBreachIncidents(
                     bi.verification_status = verified ? "Подтверждено (HIBP)" : "Неподтвержденный отчет";
                     bi.reference_url = "https://haveibeenpwned.com/PwnedWebsites#" + jutil::GetStr(item, "Name", 60);
                     if (item.contains("DataClasses") && item["DataClasses"].is_array()) {
-                        for (size_t i = 0; i < std::min<size_t>(item["DataClasses"].size(), 8); ++i) {
+                        for (size_t i = 0; i < (std::min<size_t>)(item["DataClasses"].size(), 8); ++i) {
                             if (item["DataClasses"][i].is_string()) {
                                 if (!bi.categories.empty()) bi.categories += ", ";
                                 bi.categories += item["DataClasses"][i].get<std::string>();

@@ -715,7 +715,7 @@ std::string RenderMarkdown(const ScanSession& session) {
                 }
                 os << "\n";
             }
-            for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 30); ++i) {
+            for (size_t i = 0; i < (std::min<size_t>)(e.breaches.size(), 30); ++i) {
                 os << "  - **" << e.breaches[i].source << "**";
                 if (!e.breaches[i].date.empty()) os << " (" << e.breaches[i].date << ")";
                 if (e.breaches[i].record_count > 0) os << " [" << e.breaches[i].record_count << " records]";
@@ -1028,7 +1028,7 @@ std::string RenderHtml(const ScanSession& session) {
         os << "</table>";
         if (!e.breaches.empty()) {
             os << "<table><tr><th>Breach DB</th><th>Date</th><th>Records</th><th>Exposed Data</th><th>Details</th></tr>";
-            for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 40); ++i) {
+            for (size_t i = 0; i < (std::min<size_t>)(e.breaches.size(), 40); ++i) {
                 const auto& br = e.breaches[i];
                 os << "<tr><td>" << HtmlEscape(br.source) << "</td><td>"
                    << HtmlEscape(br.date.empty() ? "-" : br.date) << "</td><td>"

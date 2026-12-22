@@ -1,6 +1,10 @@
 #include "core/crypto_utils.hpp"
 #include "core/http_client.hpp"
 #include "core/report_exporter.hpp"
+#include "modules/ctf_crypto.hpp"
+#include "modules/ctf_forensics.hpp"
+#include "modules/ctf_misc.hpp"
+#include "modules/ctf_web.hpp"
 #include "modules/dataset_intel.hpp"
 #include "modules/domain_ip_osint.hpp"
 #include "modules/email_osint.hpp"
@@ -630,7 +634,7 @@ void TestConcurrentTasks() {
     cfg.threads = 4;
     cfg.timeout_ms = 4000;
     auto all = username::LoadPlatforms();
-    std::vector<PlatformSpec> sub(all.begin(), all.begin() + std::min<size_t>(6, all.size()));
+    std::vector<PlatformSpec> sub(all.begin(), all.begin() + (std::min<size_t>)(6, all.size()));
 
     std::thread t1([&]() {
         auto p = phone::AnalyzePhoneNumber("+7 916 555 01 99");
@@ -864,7 +868,7 @@ void RunLiveSmokeTest() {
               << " reg=" << fn_ru.registry_public_hits.size()
               << " emails=" << fn_ru.extracted_emails.size()
               << " orgs=" << fn_ru.extracted_orgs.size() << "\n";
-    for (size_t k = 0; k < std::min<size_t>(fn_ru.ranked_matches.size(), 5); ++k) {
+    for (size_t k = 0; k < (std::min<size_t>)(fn_ru.ranked_matches.size(), 5); ++k) {
         const auto& m = fn_ru.ranked_matches[k];
         std::cout << "      #" << (k + 1) << " [" << m.similarity_pct << "%] " << m.full_name
                   << " | " << m.source_name << " | " << m.identifier << "\n";
@@ -1439,6 +1443,131 @@ void TestGeoIntelEngine() {
     std::cout << "[PASS] TestGeoIntelEngine\n";
 }
 
+void TestCtfWebForensicsCryptoMisc() {
+    const std::string hdr_b64 = ctf_web::Base64UrlEncode(
+        reinterpret_cast<const uint8_t*>(R"({"alg":"HS256","typ":"JWT"})"), 27);
+    const std::string pay_str = R"({"sub":"42","role":"analyst","exp":4102444800})";
+    const std::string pay_b64 = ctf_web::Base64UrlEncode(
+        reinterpret_cast<const uint8_t*>(pay_str.data()), pay_str.size());
+    const std::string sig_input = hdr_b64 + "." + pay_b64;
+    const std::string raw_mac = ctf_web::ComputeHmacSha256Raw("unit_test_secret", sig_input);
+    const std::string sig_b64 = ctf_web::Base64UrlEncode(
+        reinterpret_cast<const uint8_t*>(raw_mac.data()), raw_mac.size());
+    const std::string jwt = sig_input + "." + sig_b64;
+
+    auto jres_ok = ctf_web::InspectJwtToken(jwt, "unit_test_secret");
+    assert(jres_ok.valid_structure);
+    assert(jres_ok.algorithm == "HS256");
+    assert(jres_ok.signature_checked && jres_ok.signature_valid);
+
+    auto jres_bad = ctf_web::InspectJwtToken(jwt, "wrong_secret");
+    assert(jres_bad.signature_checked && !jres_bad.signature_valid);
+
+    auto qp = ctf_web::ParseUrlQueryParams("https://example.org/search?q=hello%20world&id=7#frag");
+    assert(qp.size() == 2 && qp[0].first == "q" && qp[1].second == "7");
+
+    std::vector<uint8_t> fake_png = {
+        0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+    const uint32_t ihdr_crc = ctf_forensics::ComputeCrc32(fake_png.data() + 12, 17);
+    fake_png[29] = static_cast<uint8_t>((ihdr_crc >> 24) & 0xFF);
+    fake_png[30] = static_cast<uint8_t>((ihdr_crc >> 16) & 0xFF);
+    fake_png[31] = static_cast<uint8_t>((ihdr_crc >> 8) & 0xFF);
+    fake_png[32] = static_cast<uint8_t>(ihdr_crc & 0xFF);
+
+    const std::string text_chunk_data = std::string("Author") + '\0' + "flag{png_meta_ok}";
+    const uint32_t tlen = static_cast<uint32_t>(text_chunk_data.size());
+    fake_png.push_back(static_cast<uint8_t>((tlen >> 24) & 0xFF));
+    fake_png.push_back(static_cast<uint8_t>((tlen >> 16) & 0xFF));
+    fake_png.push_back(static_cast<uint8_t>((tlen >> 8) & 0xFF));
+    fake_png.push_back(static_cast<uint8_t>(tlen & 0xFF));
+    const size_t ttype_pos = fake_png.size();
+    fake_png.insert(fake_png.end(), {'t', 'E', 'X', 't'});
+    fake_png.insert(fake_png.end(), text_chunk_data.begin(), text_chunk_data.end());
+    const uint32_t tcrc = ctf_forensics::ComputeCrc32(fake_png.data() + ttype_pos, 4 + text_chunk_data.size());
+    fake_png.push_back(static_cast<uint8_t>((tcrc >> 24) & 0xFF));
+    fake_png.push_back(static_cast<uint8_t>((tcrc >> 16) & 0xFF));
+    fake_png.push_back(static_cast<uint8_t>((tcrc >> 8) & 0xFF));
+    fake_png.push_back(static_cast<uint8_t>(tcrc & 0xFF));
+
+    const uint8_t iend[] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+    fake_png.insert(fake_png.end(), std::begin(iend), std::end(iend));
+    const std::string trail = "PK\x03\x04trailing_zip_flag{carve_ok}";
+    fake_png.insert(fake_png.end(), trail.begin(), trail.end());
+
+    auto frep = ctf_forensics::AnalyzeBytesForensics(fake_png, "suspicious.jpg", "", 5);
+    assert(frep.loaded);
+    assert(frep.detected_type == "PNG Image");
+    assert(frep.extension_mismatch);
+    assert(frep.png_chunks.size() == 3);
+    assert(frep.png_chunks[0].crc_ok && frep.png_chunks[1].crc_ok && frep.png_chunks[2].crc_ok);
+    assert(frep.trailing_bytes == trail.size());
+    assert(!frep.embedded.empty() && frep.embedded[0].extension == "zip");
+    assert(frep.flag_hits.size() >= 2);
+    auto hits = ctf_forensics::SearchBytes(frep.bytes, "50 4B 03 04", true);
+    assert(!hits.empty());
+
+    image::LoadedImage lsb_img;
+    lsb_img.width = 32;
+    lsb_img.height = 4;
+    lsb_img.rgba.assign(32 * 4 * 4, 200);
+    const std::string secret_msg = "flag{lsb_test}!!";
+    for (size_t bi = 0; bi < secret_msg.size() * 8; ++bi) {
+        const uint8_t bit = (static_cast<uint8_t>(secret_msg[bi / 8]) >> (7 - (bi % 8))) & 1u;
+        lsb_img.rgba[bi * 4 + 0] = static_cast<uint8_t>((lsb_img.rgba[bi * 4 + 0] & 0xFEu) | bit);
+    }
+    auto lsb_out = ctf_forensics::ExtractLsbText(lsb_img, 0, 0, 64);
+    assert(lsb_out.printable_preview.find("flag{lsb_test}") != std::string::npos);
+    assert(!lsb_out.flag_hits.empty());
+
+    int pw = 0, ph = 0;
+    std::vector<uint8_t> plane_rgba;
+    ctf_forensics::BuildBitPlanePreviewRgba(lsb_img, 0, 128, pw, ph, plane_rgba);
+    assert(pw == 32 && ph == 4 && plane_rgba.size() == 32 * 4 * 4);
+
+    const std::string plain = "flag{magic_chain_ok}";
+    const std::string layered = ctf_crypto::HexEncodeStr(ctf_crypto::Base64EncodeStr(ctf_crypto::Base32EncodeStr(plain)), false);
+    auto mdec = ctf_crypto::MagicAutoDecode(layered);
+    assert(mdec.steps.size() >= 3);
+    assert(mdec.final_text == plain);
+
+    assert(ctf_crypto::Base58DecodeStr(ctf_crypto::Base58EncodeStr("hello_ctf")) == "hello_ctf");
+    assert(ctf_crypto::MorseDecodeStr(ctf_crypto::MorseEncodeStr("SOS CTF")) == "SOS CTF");
+    assert(ctf_crypto::VigenereTransform(ctf_crypto::VigenereTransform("AttackAtDawn", "LEMON", false), "LEMON", true) == "AttackAtDawn");
+    auto rot_all = ctf_crypto::CaesarAllShifts(ctf_crypto::CaesarShift("flag{caesar_works}", 7));
+    assert(!rot_all.empty() && rot_all.front().has_flag);
+
+    const std::string xored = ctf_crypto::XorTransform("flag{single_byte_xor}", "K", false, false, true);
+    auto xcands = ctf_crypto::AnalyzeSingleByteXor(xored, true, 5);
+    assert(!xcands.empty() && xcands.front().text == "flag{single_byte_xor}");
+
+    auto hashes = ctf_crypto::ComputeAllHashes("abc", "key");
+    assert(hashes.md5 == "900150983cd24fb0d6963f7d28e17f72");
+    assert(hashes.sha1 == "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert(hashes.sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert(hashes.sha512.size() == 128 && hashes.hmac_sha256.size() == 64);
+    assert(!ctf_crypto::IdentifyHashFormat(hashes.sha256).empty());
+
+    auto bconv = ctf_crypto::ConvertNumberBase("0x666c6167");
+    assert(bconv.ok && bconv.ascii_str == "flag");
+    auto rsa = ctf_crypto::ComputeRsaMath(61, 53, 17, 2790, true);
+    assert(rsa.ok && rsa.n == 3233 && rsa.d == 2753 && rsa.decrypted_m == 65);
+
+    auto pat = ctf_misc::ExtractPatternsFromText("Contact admin@ctf.local at 10.0.0.5 https://ctf.local/a MYCTF{pattern_ok} " + jwt, "MYCTF");
+    assert(pat.flags.size() == 1 && pat.ips.size() == 1 && pat.emails.size() == 1 && pat.urls.size() == 1 && pat.jwts.size() == 1);
+
+    std::vector<uint8_t> elf_hdr(64, 0);
+    elf_hdr[0] = 0x7F; elf_hdr[1] = 'E'; elf_hdr[2] = 'L'; elf_hdr[3] = 'F';
+    elf_hdr[4] = 2; elf_hdr[5] = 1; elf_hdr[16] = 3; elf_hdr[18] = 0x3E;
+    auto bin_r = ctf_misc::InspectBinaryHeaders(elf_hdr);
+    assert(bin_r.ok && bin_r.architecture == "x86-64" && bin_r.format.find("ELF64") != std::string::npos);
+
+    std::cout << "[PASS] TestCtfWebForensicsCryptoMisc\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1456,6 +1585,7 @@ int main(int argc, char** argv) {
     TestEmailOsint();
     TestGeoIntOsint();
     TestGeoIntelEngine();
+    TestCtfWebForensicsCryptoMisc();
     TestReportExporter();
 
     if (argc > 1 && std::string(argv[1]) == "--live") {

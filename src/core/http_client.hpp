@@ -34,6 +34,13 @@ HttpResponse HttpGet(
     const HttpRequestOptions& opts = {},
     const std::vector<std::pair<std::string, std::string>>& extra_headers = {});
 
+HttpResponse HttpRequest(
+    std::string_view method,
+    std::string_view url,
+    std::string_view body = "",
+    const std::vector<std::pair<std::string, std::string>>& extra_headers = {},
+    const HttpRequestOptions& opts = {});
+
 HttpResponse HttpPostJson(
     std::string_view url,
     std::string_view json_body,

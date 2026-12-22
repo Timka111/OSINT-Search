@@ -255,7 +255,7 @@ void ExtractCrossSignalsFromText(std::string_view text, UsernameHit& hit) {
     while (pos < text.size()) {
         size_t hp = text.find("http://", pos);
         size_t hsp = text.find("https://", pos);
-        size_t u0 = std::min(hp, hsp);
+        size_t u0 = (std::min)(hp, hsp);
         if (u0 == std::string_view::npos) break;
         size_t u1 = u0;
         while (u1 < text.size() && !std::isspace(static_cast<unsigned char>(text[u1])) &&

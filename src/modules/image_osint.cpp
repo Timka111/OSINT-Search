@@ -370,8 +370,8 @@ void ComputeCropPixels(const LoadedImage& img, const CropRectNorm& crop, int& rx
         return;
     }
 
-    rx = std::clamp(static_cast<int>(x0 * img.width), 0, std::max(0, img.width - 1));
-    ry = std::clamp(static_cast<int>(y0 * img.height), 0, std::max(0, img.height - 1));
+    rx = std::clamp(static_cast<int>(x0 * img.width), 0, (std::max)(0, img.width - 1));
+    ry = std::clamp(static_cast<int>(y0 * img.height), 0, (std::max)(0, img.height - 1));
     int end_x = std::clamp(static_cast<int>(x1 * img.width), rx + 1, img.width);
     int end_y = std::clamp(static_cast<int>(y1 * img.height), ry + 1, img.height);
     rw = end_x - rx;
@@ -381,9 +381,9 @@ void ComputeCropPixels(const LoadedImage& img, const CropRectNorm& crop, int& rx
 std::vector<float> BuildGrayDownscaled(const uint8_t* rgba, int w, int h, int rx, int ry, int rw, int rh, int dst_w, int dst_h) {
     std::vector<float> gray(static_cast<size_t>(dst_w * dst_h), 0.0f);
     for (int y = 0; y < dst_h; ++y) {
-        int sy = std::clamp(ry + (y * rh) / std::max(1, dst_h), 0, h - 1);
+        int sy = std::clamp(ry + (y * rh) / (std::max)(1, dst_h), 0, h - 1);
         for (int x = 0; x < dst_w; ++x) {
-            int sx = std::clamp(rx + (x * rw) / std::max(1, dst_w), 0, w - 1);
+            int sx = std::clamp(rx + (x * rw) / (std::max)(1, dst_w), 0, w - 1);
             size_t idx = static_cast<size_t>((sy * w + sx) * 4);
             float lum = 0.299f * rgba[idx] + 0.587f * rgba[idx + 1] + 0.114f * rgba[idx + 2];
             gray[static_cast<size_t>(y * dst_w + x)] = lum;
@@ -457,7 +457,7 @@ std::string UploadTempImageForReverseSearch(
     const std::atomic<bool>* cancel_flag,
     std::string& err_out) {
     HttpRequestOptions opts;
-    opts.timeout_ms = std::max(settings.timeout_ms, 10000);
+    opts.timeout_ms = (std::max)(settings.timeout_ms, 10000);
     opts.user_agent = settings.user_agent;
     opts.cancel_flag = cancel_flag;
 
@@ -554,7 +554,7 @@ bool DownloadImageFromUrl(
     }
 
     HttpRequestOptions opts;
-    opts.timeout_ms = std::max(settings.timeout_ms, 8000);
+    opts.timeout_ms = (std::max)(settings.timeout_ms, 8000);
     opts.user_agent = settings.user_agent;
     opts.cancel_flag = cancel_flag;
     opts.max_body_bytes = 8 * 1024 * 1024;
@@ -733,8 +733,8 @@ void BuildPreviewRgba(const LoadedImage& img, int max_dim, int& out_w, int& out_
     }
 
     const float scale = static_cast<float>(max_dim) / static_cast<float>(std::max(img.width, img.height));
-    out_w = std::max(1, static_cast<int>(std::round(img.width * scale)));
-    out_h = std::max(1, static_cast<int>(std::round(img.height * scale)));
+    out_w = (std::max)(1, static_cast<int>(std::round(img.width * scale)));
+    out_h = (std::max)(1, static_cast<int>(std::round(img.height * scale)));
     out_rgba.resize(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4);
 
     for (int y = 0; y < out_h; ++y) {
@@ -785,12 +785,12 @@ std::unique_ptr<Gdiplus::Bitmap> BuildCropBitmapScaled(
         } else {
             const float fy = (static_cast<float>(y) + 0.5f) * static_cast<float>(rh) / static_cast<float>(out_h) - 0.5f;
             const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, rh - 1);
-            const int y1 = std::min(y0 + 1, rh - 1);
+            const int y1 = (std::min)(y0 + 1, rh - 1);
             const float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
             for (int x = 0; x < out_w; ++x) {
                 const float fx = (static_cast<float>(x) + 0.5f) * static_cast<float>(rw) / static_cast<float>(out_w) - 0.5f;
                 const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, rw - 1);
-                const int x1 = std::min(x0 + 1, rw - 1);
+                const int x1 = (std::min)(x0 + 1, rw - 1);
                 const float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
 
                 const uint8_t* p00 = img.rgba.data() + static_cast<size_t>((ry + y0) * img.width + (rx + x0)) * 4;
@@ -873,10 +873,10 @@ std::vector<uint8_t> EncodeRgbaRegionForUploadJpeg(
 
     int out_w = rw;
     int out_h = rh;
-    if (max_dim > 0 && std::max(rw, rh) > max_dim) {
+    if (max_dim > 0 && (std::max)(rw, rh) > max_dim) {
         const float scale = static_cast<float>(max_dim) / static_cast<float>(std::max(rw, rh));
-        out_w = std::max(1, static_cast<int>(std::lround(rw * scale)));
-        out_h = std::max(1, static_cast<int>(std::lround(rh * scale)));
+        out_w = (std::max)(1, static_cast<int>(std::lround(rw * scale)));
+        out_h = (std::max)(1, static_cast<int>(std::lround(rh * scale)));
     }
 
     auto bmp = BuildCropBitmapScaled(img, rx, ry, rw, rh, out_w, out_h, false);
@@ -891,9 +891,9 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
     if (img.rgba.size() < expected) return out;
 
     const int max_side = 240;
-    const float scale = std::min(1.0f, static_cast<float>(max_side) / static_cast<float>(std::max(img.width, img.height)));
-    const int gw = std::max(24, static_cast<int>(std::lround(img.width * scale)));
-    const int gh = std::max(24, static_cast<int>(std::lround(img.height * scale)));
+    const float scale = (std::min)(1.0f, static_cast<float>(max_side) / static_cast<float>(std::max(img.width, img.height)));
+    const int gw = (std::max)(24, static_cast<int>(std::lround(img.width * scale)));
+    const int gh = (std::max)(24, static_cast<int>(std::lround(img.height * scale)));
     const size_t total = static_cast<size_t>(gw) * static_cast<size_t>(gh);
 
     std::vector<uint8_t> raw_skin(total, 0);
@@ -912,8 +912,8 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
             luma[gi] = 0.299f * r + 0.587f * g + 0.114f * b;
             const float cb = 128.0f - 0.168736f * r - 0.331264f * g + 0.5f * b;
             const float cr = 128.0f + 0.5f * r - 0.418688f * g - 0.081312f * b;
-            const float mx = std::max(r, std::max(g, b));
-            const float mn = std::min(r, std::min(g, b));
+            const float mx = (std::max)(r, (std::max)(g, b));
+            const float mn = (std::min)(r, (std::min)(g, b));
 
             const bool rgb_ok = (r > 65.0f && g > 30.0f && b > 16.0f &&
                                  (mx - mn) > 10.0f && std::abs(r - g) > 8.0f &&
@@ -946,9 +946,9 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
 
     std::vector<uint8_t> visited(total, 0);
     std::vector<int> q;
-    const int min_bw = std::max(6, gw / 28);
-    const int min_bh = std::max(7, gh / 24);
-    const int min_area = std::max(28, static_cast<int>(total / 900));
+    const int min_bw = (std::max)(6, gw / 28);
+    const int min_bh = (std::max)(7, gh / 24);
+    const int min_area = (std::max)(28, static_cast<int>(total / 900));
 
     std::vector<FaceCandidate> raw_candidates;
     for (int sy = 0; sy < gh; ++sy) {
@@ -967,10 +967,10 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
                 const int cx = cur % gw;
                 const int cy = cur / gw;
                 ++area;
-                min_x = std::min(min_x, cx);
-                max_x = std::max(max_x, cx);
-                min_y = std::min(min_y, cy);
-                max_y = std::max(max_y, cy);
+                min_x = (std::min)(min_x, cx);
+                max_x = (std::max)(max_x, cx);
+                min_y = (std::min)(min_y, cy);
+                max_y = (std::max)(max_y, cy);
 
                 for (int dy = -1; dy <= 1; ++dy) {
                     const int ny = cy + dy;
@@ -997,15 +997,15 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
 
             int head_bh = bh;
             if (static_cast<float>(bh) / static_cast<float>(bw) > 1.75f) {
-                head_bh = std::max(bw, static_cast<int>(std::lround(static_cast<float>(bw) * 1.42f)));
+                head_bh = (std::max)(bw, static_cast<int>(std::lround(static_cast<float>(bw) * 1.42f)));
             }
-            const int head_max_y = std::min(max_y, min_y + head_bh - 1);
+            const int head_max_y = (std::min)(max_y, min_y + head_bh - 1);
             const float aspect = static_cast<float>(head_bh) / static_cast<float>(bw);
             if (aspect < 0.62f || aspect > 2.30f) continue;
 
             const int box_area = bw * head_bh;
             int detail_hits = 0;
-            const int detail_y_end = std::min(gh - 2, min_y + (head_bh * 4) / 5);
+            const int detail_y_end = (std::min)(gh - 2, min_y + (head_bh * 4) / 5);
             double luma_sum = 0.0;
             double luma_sq = 0.0;
             int luma_cnt = 0;
@@ -1013,10 +1013,10 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
             int sym_cnt = 0;
 
             const int eye_y0 = min_y + head_bh / 5;
-            const int eye_y1 = std::min(head_max_y, min_y + (head_bh * 3) / 5);
+            const int eye_y1 = (std::min)(head_max_y, min_y + (head_bh * 3) / 5);
 
             for (int y = min_y; y <= detail_y_end; ++y) {
-                for (int x = min_x; x < std::min(gw - 1, max_x); ++x) {
+                for (int x = min_x; x < (std::min)(gw - 1, max_x); ++x) {
                     const size_t gi = static_cast<size_t>(y * gw + x);
                     const float lval = luma[gi];
                     luma_sum += lval;
@@ -1039,16 +1039,16 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
             const float detail_ratio = static_cast<float>(detail_hits) / static_cast<float>(std::max(1, box_area));
             const float area_frac = static_cast<float>(box_area) / static_cast<float>(total);
             const double luma_mean = luma_cnt > 0 ? (luma_sum / luma_cnt) : 0.0;
-            const double luma_var = luma_cnt > 0 ? std::max(0.0, (luma_sq / luma_cnt) - luma_mean * luma_mean) : 0.0;
+            const double luma_var = luma_cnt > 0 ? (std::max)(0.0, (luma_sq / luma_cnt) - luma_mean * luma_mean) : 0.0;
             if (area_frac > 0.70f && detail_ratio < 0.015f) continue;
             if (luma_var < 36.0 && detail_ratio < 0.012f) continue;
 
             const float avg_sym_diff = sym_cnt > 0 ? static_cast<float>(sym_diff_sum / sym_cnt) : 45.0f;
             const float sym_score = std::clamp(1.0f - (avg_sym_diff / 65.0f), 0.1f, 1.0f);
-            const float aspect_score = 1.0f - std::min(1.0f, std::abs(aspect - 1.25f) / 1.10f);
-            const float density_score = 1.0f - std::min(1.0f, std::abs(raw_fill - 0.65f) / 0.55f);
-            const float scale_score = std::min(1.0f, std::sqrt(area_frac) * 2.5f);
-            const float detail_score = std::min(1.0f, detail_ratio * 8.0f);
+            const float aspect_score = 1.0f - (std::min)(1.0f, std::abs(aspect - 1.25f) / 1.10f);
+            const float density_score = 1.0f - (std::min)(1.0f, std::abs(raw_fill - 0.65f) / 0.55f);
+            const float scale_score = (std::min)(1.0f, std::sqrt(area_frac) * 2.5f);
+            const float detail_score = (std::min)(1.0f, detail_ratio * 8.0f);
             const float conf = std::clamp(
                 0.28f * aspect_score + 0.24f * density_score + 0.18f * scale_score + 0.16f * detail_score + 0.14f * sym_score,
                 0.35f,
@@ -1075,10 +1075,10 @@ std::vector<FaceCandidate> DetectFaceCandidates(const LoadedImage& img) {
     });
 
     auto calc_iou = [](const FaceCandidate& a, const FaceCandidate& b) -> float {
-        const float ix0 = std::max(a.x0, b.x0);
-        const float iy0 = std::max(a.y0, b.y0);
-        const float ix1 = std::min(a.x1, b.x1);
-        const float iy1 = std::min(a.y1, b.y1);
+        const float ix0 = (std::max)(a.x0, b.x0);
+        const float iy0 = (std::max)(a.y0, b.y0);
+        const float ix1 = (std::min)(a.x1, b.x1);
+        const float iy1 = (std::min)(a.y1, b.y1);
         if (ix1 <= ix0 || iy1 <= iy0) return 0.0f;
         const float inter = (ix1 - ix0) * (iy1 - iy0);
         const float ua = (a.x1 - a.x0) * (a.y1 - a.y0);
@@ -1220,7 +1220,7 @@ std::vector<FragmentMatch> SearchFragmentInFolder(
 
     const float aspect = static_cast<float>(rw) / static_cast<float>(std::max(1, rh));
     const int base_tw = std::clamp(static_cast<int>(std::round(40.0f * std::sqrt(aspect))), 12, 80);
-    const int base_th = std::clamp(static_cast<int>(std::round(static_cast<float>(base_tw) / std::max(0.2f, aspect))), 12, 80);
+    const int base_th = std::clamp(static_cast<int>(std::round(static_cast<float>(base_tw) / (std::max)(0.2f, aspect))), 12, 80);
 
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (cancel_flag && cancel_flag->load()) break;
@@ -1232,9 +1232,9 @@ std::vector<FragmentMatch> SearchFragmentInFolder(
         if (!LoadImageRgba(utils::WideToUtf8(entry.path().wstring()), cand)) continue;
 
         const float scale_max = 220.0f;
-        const float cand_scale = std::min(1.0f, scale_max / static_cast<float>(std::max(cand.width, cand.height)));
-        const int dw = std::max(16, static_cast<int>(cand.width * cand_scale));
-        const int dh = std::max(16, static_cast<int>(cand.height * cand_scale));
+        const float cand_scale = (std::min)(1.0f, scale_max / static_cast<float>(std::max(cand.width, cand.height)));
+        const int dw = (std::max)(16, static_cast<int>(cand.width * cand_scale));
+        const int dh = (std::max)(16, static_cast<int>(cand.height * cand_scale));
         std::vector<float> cand_gray = BuildGrayDownscaled(cand.rgba.data(), cand.width, cand.height, 0, 0, cand.width, cand.height, dw, dh);
 
         double best_zncc = -1.0;
@@ -1407,7 +1407,7 @@ std::vector<FragmentMatch> SearchFaceInFolder(
             const FaceDescriptor c_desc = BuildFaceDescriptor(cand, box, false);
             const double s1 = ScoreFaceDescriptors(q_desc, c_desc);
             const double s2 = ScoreFaceDescriptors(q_flip, c_desc);
-            const double sc = std::max(s1, s2);
+            const double sc = (std::max)(s1, s2);
             if (sc > best_score) {
                 best_score = sc;
                 best_box = box;

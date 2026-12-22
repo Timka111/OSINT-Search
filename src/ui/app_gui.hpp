@@ -1,6 +1,10 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "modules/ctf_crypto.hpp"
+#include "modules/ctf_forensics.hpp"
+#include "modules/ctf_misc.hpp"
+#include "modules/ctf_web.hpp"
 #include "modules/geoint_osint.hpp"
 #include "modules/geointel_engine.hpp"
 #include "modules/graph_analytics.hpp"
@@ -24,6 +28,15 @@ struct ID3D11Device;
 struct ID3D11ShaderResourceView;
 
 namespace osint::ui {
+
+enum class AppDomain {
+    Osint = 0,
+    Web,
+    Forensics,
+    Crypto,
+    Misc,
+    Config
+};
 
 enum class NavTab {
     FullRecon = 0,
@@ -114,7 +127,9 @@ private:
         ExportReport,
         AddGraphPhoto,
         ImportDataset,
-        ExportGraphJson
+        ExportGraphJson,
+        OpenAnyFile,
+        SaveExtractedSlice
     };
 
     void StartScan(TargetKind forced_kind, const std::string& raw_target);
@@ -155,12 +170,25 @@ private:
     std::shared_ptr<ScanTask> FindActiveTask();
 
     void RebuildLinkGraph(const ScanSession& s);
+    void ResetWorkspaceLayout();
 
+    void RenderTopCategoryBar(float time_sec);
     void RenderTopHud(float time_sec);
     void RenderTaskStrip();
     void RenderSidebar();
     void RenderActiveWorkspace(float time_sec);
     void RenderBottomConsole();
+
+    void RenderDomainWeb();
+    void RenderDomainForensics();
+    void RenderDomainCrypto();
+    void RenderDomainMisc();
+    bool LoadForensicsFile(const std::string& utf8_path);
+    void UpdateForensicsBitPlaneTexture();
+    void ReleaseForensicsTexture();
+    void StartWebInspectRequest();
+    void StartWebMetaRequest();
+    void StartBannerCheckRequest();
 
     void RenderTabFullRecon(const ScanSession& s, bool scanning);
     void RenderTabPhone(const ScanSession& s);
@@ -194,7 +222,96 @@ private:
     ImFont* mono_font_ = nullptr;
     ImFont* mono_big_font_ = nullptr;
 
+    AppDomain active_domain_ = AppDomain::Osint;
     NavTab active_tab_ = NavTab::FullRecon;
+    bool sidebar_visible_ = true;
+    bool show_full_recon_presets_ = false;
+    float sidebar_width_ = 212.0f;
+    float console_height_ = 148.0f;
+    float user_split_left_w_ = 0.0f;
+    float photo_split_left_w_ = 0.0f;
+    float geo_split_left_w_ = 0.0f;
+    float geo_img_area_h_ = 0.0f;
+    float graph_canvas_w_ = 0.0f;
+    float web_split_left_w_ = 0.0f;
+    float for_split_left_w_ = 0.0f;
+    float cry_split_left_w_ = 0.0f;
+    float misc_split_left_w_ = 0.0f;
+
+    int web_subtab_ = 0;
+    int web_method_idx_ = 0;
+    bool web_follow_redirects_ = true;
+    char web_url_buf_[512]{};
+    char web_headers_buf_[2048]{};
+    char web_body_buf_[4096]{};
+    char web_jwt_buf_[4096]{};
+    char web_jwt_secret_buf_[256]{};
+    ctf_web::JwtInspectResult web_jwt_res_;
+    std::mutex web_mtx_;
+    std::atomic<bool> web_running_{false};
+    std::thread web_worker_;
+    ctf_web::WebInspectorResult web_res_;
+    ctf_web::PublicMetaResult web_meta_res_;
+
+    int for_subtab_ = 0;
+    int for_min_str_len_ = 5;
+    int for_plane_mode_ = 0;
+    int for_lsb_channel_ = 4;
+    int for_lsb_bit_ = 0;
+    bool for_search_hex_ = false;
+    char for_path_buf_[512]{};
+    char for_search_buf_[256]{};
+    char for_str_filter_buf_[128]{};
+    size_t for_hex_jump_offset_ = 0;
+    bool for_hex_need_scroll_ = false;
+    size_t for_extract_offset_ = 0;
+    size_t for_extract_len_ = 0;
+    std::string for_extract_default_name_;
+    std::vector<size_t> for_search_hits_;
+    ctf_forensics::ForensicsReport for_report_;
+    image::LoadedImage for_image_;
+    ID3D11ShaderResourceView* for_plane_srv_ = nullptr;
+    int for_plane_w_ = 0;
+    int for_plane_h_ = 0;
+    ctf_forensics::LsbExtractResult for_lsb_res_;
+
+    int cry_subtab_ = 0;
+    char cry_input_buf_[8192]{};
+    char cry_output_buf_[8192]{};
+    char cry_key_buf_[256]{};
+    char cry_hmac_key_buf_[256]{};
+    char cry_hash_id_buf_[512]{};
+    char cry_base_in_buf_[128]{};
+    char cry_rsa_p_buf_[64]{};
+    char cry_rsa_q_buf_[64]{};
+    char cry_rsa_e_buf_[64]{};
+    char cry_rsa_c_buf_[64]{};
+    int cry_caesar_shift_ = 13;
+    int cry_rail_count_ = 3;
+    bool cry_xor_in_hex_ = false;
+    bool cry_xor_key_hex_ = false;
+    bool cry_xor_out_hex_ = false;
+    ctf_crypto::MagicDecodeResult cry_magic_res_;
+    std::vector<ctf_crypto::ScoredCandidate> cry_candidates_;
+    ctf_crypto::MultiHashResult cry_hashes_;
+    std::vector<std::string> cry_hash_id_res_;
+    ctf_crypto::BaseConvertResult cry_base_res_;
+    ctf_crypto::RsaMathResult cry_rsa_res_;
+
+    int misc_subtab_ = 0;
+    char misc_pattern_in_buf_[8192]{};
+    char misc_flag_prefix_buf_[64]{};
+    char misc_banner_host_buf_[256]{};
+    int misc_banner_port_ = 80;
+    char misc_banner_send_buf_[512]{};
+    char misc_notes_buf_[8192]{};
+    ctf_misc::BinaryInspectResult misc_bin_res_;
+    ctf_misc::PatternExtractResult misc_pat_res_;
+    std::mutex misc_mtx_;
+    std::atomic<bool> misc_banner_running_{false};
+    std::thread misc_banner_worker_;
+    ctf_misc::ServiceBannerResult misc_banner_res_;
+
     char input_buf_[512]{};
     char user_filter_buf_[128]{};
     char image_path_buf_[512]{};

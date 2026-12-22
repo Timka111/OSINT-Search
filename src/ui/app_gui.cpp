@@ -293,7 +293,7 @@ void PopulateSessionGeoClues(
     if (s.has_geoint) {
         const auto& g = s.geoint;
         if (g.geointel.ok) {
-            for (size_t i = 0; i < std::min<size_t>(g.geointel.locations.size(), 3); ++i) {
+            for (size_t i = 0; i < (std::min<size_t>)(g.geointel.locations.size(), 3); ++i) {
                 const auto& loc = g.geointel.locations[i];
                 GeoLocationClue gc;
                 gc.place_name = (loc.city != "Unknown" && !loc.city.empty()) ? loc.city : loc.country;
@@ -309,7 +309,7 @@ void PopulateSessionGeoClues(
                 AppendUniqueGeoClue(s.geo_clues, std::move(gc));
             }
         }
-        for (size_t i = 0; i < std::min<size_t>(g.matched_places.size(), 3); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(g.matched_places.size(), 3); ++i) {
             const auto& pl = g.matched_places[i];
             GeoLocationClue gc;
             gc.place_name = !pl.city.empty() ? pl.city : pl.name;
@@ -354,7 +354,7 @@ void PopulateSessionNames(ScanSession& s) {
         if (names::ValidateHumanName(raw, cand, allow_single, structured)) {
             cand.source_label = std::string(src);
             cand.parent_key = std::string(pkey);
-            cand.confidence_pct = std::max(conf, cand.confidence_pct > 0 ? (conf + cand.confidence_pct) / 2 : conf);
+            cand.confidence_pct = (std::max)(conf, cand.confidence_pct > 0 ? (conf + cand.confidence_pct) / 2 : conf);
             if (!basis.empty()) cand.match_basis = std::string(basis);
             names::MergeCandidateName(s.candidate_names, std::move(cand));
             return true;
@@ -372,7 +372,7 @@ void PopulateSessionNames(ScanSession& s) {
     if (s.has_fullname && !s.fullname.query.empty()) {
         const std::string fkey = "fio:" + utils::ToLowerAscii(utils::Trim(s.fullname.query));
         push_if_valid(s.fullname.query, "Запрос ФИО", fkey, 95, false, true, "Исходный запрос ФИО");
-        for (size_t i = 0; i < std::min<size_t>(s.fullname.ranked_matches.size(), 8); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(s.fullname.ranked_matches.size(), 8); ++i) {
             const auto& rm = s.fullname.ranked_matches[i];
             if (rm.similarity_pct >= 65) {
                 push_if_valid(rm.full_name, rm.source_name, fkey, rm.confidence_pct, false, true, rm.match_basis);
@@ -711,8 +711,8 @@ image::LoadedImage BuildSubImageFromCrop(const image::LoadedImage& src, const im
     const float y0 = std::clamp(std::min(crop.y0, crop.y1), 0.0f, 1.0f);
     const float x1 = std::clamp(std::max(crop.x0, crop.x1), 0.0f, 1.0f);
     const float y1 = std::clamp(std::max(crop.y0, crop.y1), 0.0f, 1.0f);
-    const int rx = std::clamp(static_cast<int>(x0 * src.width), 0, std::max(0, src.width - 1));
-    const int ry = std::clamp(static_cast<int>(y0 * src.height), 0, std::max(0, src.height - 1));
+    const int rx = std::clamp(static_cast<int>(x0 * src.width), 0, (std::max)(0, src.width - 1));
+    const int ry = std::clamp(static_cast<int>(y0 * src.height), 0, (std::max)(0, src.height - 1));
     const int ex = std::clamp(static_cast<int>(x1 * src.width), rx + 1, src.width);
     const int ey = std::clamp(static_cast<int>(y1 * src.height), ry + 1, src.height);
     const int rw = ex - rx;
@@ -807,7 +807,7 @@ void RenderBreachRecordsSection(
         selected_idx = 0;
     }
 
-    const float tbl_h = std::min(220.0f, 40.0f + static_cast<float>(breaches.size()) * 28.0f) * ui_scale;
+    const float tbl_h = (std::min)(220.0f, 40.0f + static_cast<float>(breaches.size()) * 28.0f) * ui_scale;
     if (ImGui::BeginTable(table_id, 5,
             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
             ImVec2(0.0f, tbl_h))) {
@@ -1002,7 +1002,15 @@ AppGui::AppGui(HWND hwnd, ID3D11Device* d3d_device, float ui_scale, ImFont* ui_f
     geointel::LoadGeoIntelConfig(settings_);
     SyncGeoIntelBuffersFromSettings();
     std::snprintf(input_buf_, sizeof(input_buf_), "torvalds");
-    PushLog(LogLevel::Sys, "CORE", "OSINT-Search v2.5 initialized. Loaded " + std::to_string(platforms_.size()) + " recon signatures + GeoIntel engine.");
+    std::snprintf(web_url_buf_, sizeof(web_url_buf_), "https://example.com");
+    std::snprintf(misc_banner_host_buf_, sizeof(misc_banner_host_buf_), "127.0.0.1");
+    std::snprintf(cry_rsa_p_buf_, sizeof(cry_rsa_p_buf_), "61");
+    std::snprintf(cry_rsa_q_buf_, sizeof(cry_rsa_q_buf_), "53");
+    std::snprintf(cry_rsa_e_buf_, sizeof(cry_rsa_e_buf_), "17");
+    std::snprintf(cry_rsa_c_buf_, sizeof(cry_rsa_c_buf_), "2790");
+    sidebar_width_ = 212.0f * ui_scale_;
+    console_height_ = 148.0f * ui_scale_;
+    PushLog(LogLevel::Sys, "CORE", "OSINT // CTF Workstation v3.0 initialized. Loaded " + std::to_string(platforms_.size()) + " recon signatures + GeoIntel + CTF Suite.");
 }
 
 AppGui::~AppGui() {
@@ -1016,8 +1024,32 @@ AppGui::~AppGui() {
     if (geointel_probe_thread_.joinable()) {
         geointel_probe_thread_.join();
     }
+    if (web_worker_.joinable()) {
+        web_worker_.join();
+    }
+    if (misc_banner_worker_.joinable()) {
+        misc_banner_worker_.join();
+    }
     ReleasePreviewTexture();
     ReleaseGraphThumbs();
+    ReleaseForensicsTexture();
+}
+
+void AppGui::ResetWorkspaceLayout() {
+    sidebar_visible_ = true;
+    sidebar_width_ = 212.0f * ui_scale_;
+    console_height_ = 148.0f * ui_scale_;
+    user_split_left_w_ = 0.0f;
+    photo_split_left_w_ = 0.0f;
+    geo_split_left_w_ = 0.0f;
+    geo_img_area_h_ = 0.0f;
+    graph_canvas_w_ = 0.0f;
+    web_split_left_w_ = 0.0f;
+    for_split_left_w_ = 0.0f;
+    cry_split_left_w_ = 0.0f;
+    misc_split_left_w_ = 0.0f;
+    status_toast_ = "Разметка панелей сброшена";
+    toast_timer_ = 1.8f;
 }
 
 void AppGui::SyncGeoIntelBuffersFromSettings() {
@@ -1353,12 +1385,18 @@ void AppGui::ProcessPendingActions() {
     if (!pending_dropped_path_.empty()) {
         std::string path = std::move(pending_dropped_path_);
         pending_dropped_path_.clear();
-        if (active_tab_ == NavTab::LinkGraph) {
+        if (active_domain_ == AppDomain::Forensics || active_domain_ == AppDomain::Misc) {
+            LoadForensicsFile(path);
+        } else if (active_domain_ == AppDomain::Osint && active_tab_ == NavTab::LinkGraph) {
             AttachPhotoToGraph(path, graph_parent_key_, "Фото цели");
         } else if (LoadPreviewImage(path)) {
+            active_domain_ = AppDomain::Osint;
             if (active_tab_ != NavTab::GeoInt) active_tab_ = NavTab::PhotoIntel;
             status_toast_ = "Фото загружено";
             toast_timer_ = 2.0f;
+        } else {
+            active_domain_ = AppDomain::Forensics;
+            LoadForensicsFile(path);
         }
     }
 
@@ -1439,6 +1477,43 @@ void AppGui::ProcessPendingActions() {
         if (GetSaveFileNameW(&ofn)) {
             std::string path = utils::WideToUtf8(file_buf);
             ExportGraphToJsonFile(path);
+        }
+    } else if (dlg == PendingDialog::OpenAnyFile) {
+        wchar_t file_buf[MAX_PATH]{};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"All Files (*.*)\0*.*\0Images & Archives\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.zip;*.pdf;*.pcap;*.exe;*.dll;*.elf\0";
+        ofn.lpstrFile = file_buf;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&ofn)) {
+            LoadForensicsFile(utils::WideToUtf8(file_buf));
+        }
+    } else if (dlg == PendingDialog::SaveExtractedSlice) {
+        if (!for_report_.bytes.empty() && for_extract_len_ > 0) {
+            wchar_t file_buf[MAX_PATH]{};
+            std::wstring wdef = utils::Utf8ToWide(for_extract_default_name_.empty() ? "extracted.bin" : for_extract_default_name_);
+            wcsncpy_s(file_buf, wdef.c_str(), MAX_PATH - 1);
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd_;
+            ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
+            ofn.lpstrFile = file_buf;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+            if (GetSaveFileNameW(&ofn)) {
+                std::string err;
+                std::string dst = utils::WideToUtf8(file_buf);
+                if (ctf_forensics::ExtractSliceToFile(for_report_.bytes, for_extract_offset_, for_extract_len_, dst, &err)) {
+                    status_toast_ = "Фрагмент извлечён";
+                    toast_timer_ = 2.0f;
+                    PushLog(LogLevel::Hit, "FORENSICS", "Extracted " + std::to_string(for_extract_len_) + " B -> " + dst);
+                } else {
+                    status_toast_ = err;
+                    toast_timer_ = 2.5f;
+                }
+            }
         }
     }
 }
@@ -1683,7 +1758,7 @@ void AppGui::StartScan(TargetKind forced_kind, const std::string& raw_target) {
                 for (auto& gh : hits) {
                     if (gh.platform == "GitHub" && gh.status == MatchStatus::Confirmed) {
                         HttpRequestOptions ev_opts;
-                        ev_opts.timeout_ms = std::min(cfg.timeout_ms, 3800);
+                        ev_opts.timeout_ms = (std::min)(cfg.timeout_ms, 3800);
                         ev_opts.user_agent = cfg.user_agent;
                         ev_opts.cancel_flag = &task->cancel;
                         HttpResponse er = HttpGet("https://api.github.com/users/" + utils::UrlEncode(clean_u) + "/events/public?per_page=10", ev_opts);
@@ -3177,7 +3252,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                         {"", p.region, "REGION // " + p.country_name, "", p.timezone, {}, colors::NeonCyan, 14.0f, false, 0, "", ""},
                         phone_hub, "Регион");
         }
-        for (size_t i = 0; i < std::min<size_t>(p.breaches.size(), 8); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(p.breaches.size(), 8); ++i) {
             const auto& br = p.breaches[i];
             GraphNode bn;
             bn.label = br.source;
@@ -3219,7 +3294,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                             tg_hub, "Найден в TG");
             }
         }
-        for (size_t i = 0; i < std::min<size_t>(tg.extracted_mentions.size(), 5); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(tg.extracted_mentions.size(), 5); ++i) {
             const std::string& m = tg.extracted_mentions[i];
             GraphNode mn;
             mn.label = m;
@@ -3230,7 +3305,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             mn.kind_tag = "tg";
             ensure_node("tg_ment:" + utils::ToLowerAscii(m), std::move(mn), tg_hub, "Упоминание");
         }
-        for (size_t i = 0; i < std::min<size_t>(tg.forwarded_from.size(), 6); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(tg.forwarded_from.size(), 6); ++i) {
             const std::string& f = tg.forwarded_from[i];
             GraphNode fn;
             fn.label = f;
@@ -3241,7 +3316,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             fn.kind_tag = "tg";
             ensure_node("tg_fwd:" + utils::ToLowerAscii(f), std::move(fn), tg_hub, "Пересылка из");
         }
-        for (size_t i = 0; i < std::min<size_t>(tg.linked_chats.size(), 6); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(tg.linked_chats.size(), 6); ++i) {
             const std::string& ch = tg.linked_chats[i];
             if (key_to_idx.find("tg_fwd:" + utils::ToLowerAscii(ch)) != key_to_idx.end()) continue;
             GraphNode cn;
@@ -3253,23 +3328,23 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             cn.kind_tag = "tg";
             ensure_node("tg_chat:" + utils::ToLowerAscii(ch), std::move(cn), tg_hub, "Сообщество");
         }
-        for (size_t i = 0; i < std::min<size_t>(tg.invite_links.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(tg.invite_links.size(), 4); ++i) {
             ensure_node("tg_inv:" + tg.invite_links[i],
                         {"", tg.invite_links[i], "TG INVITE LINK", tg.invite_links[i], tg.invite_links[i], {}, colors::NeonAmber, 13.0f, false, 0, "", ""},
                         tg_hub, "Инвайт");
         }
-        for (size_t i = 0; i < std::min<size_t>(tg.mentioned_bots.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(tg.mentioned_bots.size(), 4); ++i) {
             const std::string& bt = tg.mentioned_bots[i];
             ensure_node("tg_bot:" + utils::ToLowerAscii(bt),
                         {"", bt, "TG BOT", "https://t.me/" + CleanHandleString(bt), bt, {}, colors::NeonPurple, 13.0f, false, 0, "", "tg"},
                         tg_hub, "Бот");
         }
-        for (size_t i = 0; i < std::min<size_t>(tg.crypto_addresses.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(tg.crypto_addresses.size(), 4); ++i) {
             ensure_node("tg_cry:" + tg.crypto_addresses[i],
                         {"", tg.crypto_addresses[i], "CRYPTO WALLET", "", tg.crypto_addresses[i], {}, colors::NeonRed, 14.0f, false, 0, "", ""},
                         tg_hub, "Кошелёк");
         }
-        for (size_t i = 0; i < std::min<size_t>(tg.external_domains.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(tg.external_domains.size(), 4); ++i) {
             const std::string& dm = tg.external_domains[i];
             ensure_node("domain:" + utils::ToLowerAscii(dm),
                         {"", dm, "TG EXTERNAL SITE", "https://" + dm, dm, {}, colors::NeonCyan, 13.0f, false, 0, "", "domain"},
@@ -3291,7 +3366,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                         user_hub, h.category);
             ++shown_hits;
         }
-        for (size_t i = 0; i < std::min<size_t>(s.username_breaches.size(), 8); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(s.username_breaches.size(), 8); ++i) {
             const auto& br = s.username_breaches[i];
             GraphNode bn;
             bn.label = br.source;
@@ -3344,7 +3419,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                         {"", "GitHub: " + gh, "PUBLIC USER", "", gh, {}, colors::NeonGreen, 15.0f, false, 0, "", ""},
                         email_hub, "GitHub");
         }
-        for (size_t i = 0; i < std::min<size_t>(e.github_commit_handles.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(e.github_commit_handles.size(), 4); ++i) {
             ensure_node("ghc:" + e.github_commit_handles[i],
                         {"", e.github_commit_handles[i], "GITHUB COMMIT", "", "", {}, colors::NeonGreen, 14.0f, false, 0, "", ""},
                         email_hub, "Коммит");
@@ -3354,12 +3429,12 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                         {"", "Proton Account", e.proton_key_created, "", "Найден ключ Proton HKP", {}, colors::NeonGreen, 14.0f, false, 0, "", ""},
                         email_hub, "Proton HKP");
         }
-        for (size_t i = 0; i < std::min<size_t>(e.pgp_keys.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(e.pgp_keys.size(), 4); ++i) {
             ensure_node("pgp:" + e.pgp_keys[i].key_id,
                         {"", "PGP " + e.pgp_keys[i].key_id, e.pgp_keys[i].keyserver, "", "", {}, colors::NeonPurple, 13.0f, false, 0, "", ""},
                         email_hub, "PGP");
         }
-        for (size_t i = 0; i < std::min<size_t>(e.breaches.size(), 12); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(e.breaches.size(), 12); ++i) {
             const auto& br = e.breaches[i];
             GraphNode bn;
             bn.label = br.source;
@@ -3383,7 +3458,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                         {"", "Corporate Stealers (" + std::to_string(e.domain_stealer_total) + ")", e.domain_stealer_summary, "", e.domain_stealer_summary, {}, colors::NeonRed, 15.0f, false, 0, "", ""},
                         email_hub, "Стиллеры домена");
         }
-        for (size_t i = 0; i < std::min<size_t>(e.github_gists.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(e.github_gists.size(), 4); ++i) {
             ensure_node("gist:" + e.github_gists[i],
                         {"", "GitHub Gist", e.github_gists[i], "", e.github_gists[i], {}, colors::NeonGreen, 13.0f, false, 0, "", ""},
                         email_hub, "Gist");
@@ -3403,7 +3478,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         if (!n.registrar.empty()) {
             ensure_node("reg:" + n.registrar, {"", n.registrar, "WHOIS REGISTRAR", "", n.creation_date, {}, colors::NeonPurple, 14.0f, false, 0, "", ""}, domain_hub, "WHOIS");
         }
-        for (size_t i = 0; i < std::min<size_t>(n.subdomains.size(), 6); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(n.subdomains.size(), 6); ++i) {
             ensure_node("sub:" + n.subdomains[i], {"", n.subdomains[i], "SUBDOMAIN (CT/HT)", "", "", {}, colors::NeonCyan, 12.0f, false, 0, "", ""}, domain_hub, "Поддомен");
         }
         if (!n.shodan_open_ports.empty() || !n.shodan_vulns.empty()) {
@@ -3414,7 +3489,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             }
             if (!n.shodan_vulns.empty()) {
                 p_det += "\nCVEs: ";
-                for (size_t i = 0; i < std::min<size_t>(n.shodan_vulns.size(), 6); ++i) {
+                for (size_t i = 0; i < (std::min<size_t>)(n.shodan_vulns.size(), 6); ++i) {
                     if (i > 0) p_det += ", ";
                     p_det += n.shodan_vulns[i];
                 }
@@ -3478,7 +3553,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                         {"", "GPS EXIF", gbuf, geoint::BuildGoogleMapsUrl(im.gps_lat, im.gps_lon), gbuf, {}, colors::NeonRed, 15.0f, false, 0, "", "city"},
                         img_idx, "GPS");
         }
-        for (size_t i = 0; i < std::min<size_t>(im.reverse_links.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(im.reverse_links.size(), 4); ++i) {
             ensure_node(pkey + "_rev:" + im.reverse_links[i].first,
                         {"", im.reverse_links[i].first, "IMAGE SEARCH", im.reverse_links[i].second, im.reverse_links[i].second, {}, colors::NeonCyan, 12.0f, false, 0, "", ""},
                         img_idx, "Reverse");
@@ -3508,7 +3583,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             ensure_node("geo_coord", std::move(cn), 0, "Координата");
         }
         if (g.geointel.ok) {
-            for (size_t i = 0; i < std::min<size_t>(g.geointel.locations.size(), 3); ++i) {
+            for (size_t i = 0; i < (std::min<size_t>)(g.geointel.locations.size(), 3); ++i) {
                 const auto& loc = g.geointel.locations[i];
                 GraphNode gn;
                 gn.label = loc.city + (loc.country.empty() ? "" : (", " + loc.country));
@@ -3529,7 +3604,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                 ensure_node("geointel_loc:" + std::to_string(i), std::move(gn), 0, "GeoIntel [" + loc.confidence + "]");
             }
         }
-        for (size_t i = 0; i < std::min<size_t>(g.matched_places.size(), 5); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(g.matched_places.size(), 5); ++i) {
             const auto& p = g.matched_places[i];
             GraphNode pln;
             pln.label = p.name;
@@ -3591,7 +3666,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             for (const auto& note : cs.correlated_notes) chub.details += "\n" + note;
         }
         const size_t cidx = ensure_node(ckey, std::move(chub), pidx, prel);
-        for (size_t i = 0; i < std::min<size_t>(cs.github_users.size(), 5); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(cs.github_users.size(), 5); ++i) {
             std::string u_line = cs.github_users[i];
             std::string url;
             const size_t lp = u_line.find(" (");
@@ -3601,13 +3676,13 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
             }
             ensure_node("cs_gh:" + u_line, {"", "GH: " + u_line, "GITHUB IN CITY", url, cs.github_users[i], {}, colors::NeonGreen, 13.0f, false, 0, "", ""}, cidx, "GitHub город");
         }
-        for (size_t i = 0; i < std::min<size_t>(cs.bluesky_users.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(cs.bluesky_users.size(), 4); ++i) {
             ensure_node("cs_bs:" + cs.bluesky_users[i], {"", "BSky: " + cs.bluesky_users[i], "BLUESKY MATCH", "", cs.bluesky_users[i], {}, colors::NeonCyan, 13.0f, false, 0, "", ""}, cidx, "Bluesky");
         }
-        for (size_t i = 0; i < std::min<size_t>(cs.mastodon_users.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(cs.mastodon_users.size(), 4); ++i) {
             ensure_node("cs_ma:" + cs.mastodon_users[i], {"", "Mast: " + cs.mastodon_users[i], "MASTODON MATCH", "", cs.mastodon_users[i], {}, colors::NeonPurple, 13.0f, false, 0, "", ""}, cidx, "Mastodon");
         }
-        for (size_t i = 0; i < std::min<size_t>(cs.osint_links.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(cs.osint_links.size(), 4); ++i) {
             ensure_node("cs_lnk:" + cs.osint_links[i].first,
                         {"", cs.osint_links[i].first, "CITY SOCIAL DORK", cs.osint_links[i].second, cs.osint_links[i].second, {}, colors::NeonAmber, 12.0f, false, 0, "", ""},
                         cidx, "Поиск");
@@ -3616,7 +3691,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
 
     if (s.has_fullname && fio_hub != SIZE_MAX) {
         const auto& fn = s.fullname;
-        for (size_t i = 0; i < std::min<size_t>(fn.github_matches.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(fn.github_matches.size(), 4); ++i) {
             std::string gh_line = fn.github_matches[i];
             std::string url;
             const size_t lp = gh_line.find(" (");
@@ -3628,18 +3703,18 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
                         {"", "GH: " + gh_line, "GITHUB MATCH", url, fn.github_matches[i], {}, colors::NeonGreen, 14.0f, false, 0, "", ""},
                         fio_hub, "GitHub FIO");
         }
-        for (size_t i = 0; i < std::min<size_t>(fn.social_matches.size(), 6); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(fn.social_matches.size(), 6); ++i) {
             ensure_node("fio_soc:" + std::to_string(i),
                         {"", fn.social_matches[i], "PUBLIC PROFILE", "", fn.social_matches[i], {}, colors::NeonCyan, 13.0f, false, 0, "", ""},
                         fio_hub, "Совпадение");
         }
-        for (size_t i = 0; i < std::min<size_t>(fn.extracted_emails.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(fn.extracted_emails.size(), 4); ++i) {
             const std::string ek = "email:" + utils::ToLowerAscii(fn.extracted_emails[i]);
             ensure_node(ek,
                         {"", fn.extracted_emails[i], "FIO EMAIL", "", "", {}, colors::NeonAmber, 15.0f, false, 0, "", ""},
                         fio_hub, "Email FIO");
         }
-        for (size_t i = 0; i < std::min<size_t>(fn.handle_variants.size(), 4); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(fn.handle_variants.size(), 4); ++i) {
             ensure_node("fio_h:" + fn.handle_variants[i],
                         {"", "@" + fn.handle_variants[i], "PROBABLE HANDLE", "", "Сгенерировано из ФИО", {}, colors::NeonPurple, 12.0f, false, 0, "", "tg"},
                         fio_hub, "Ник из ФИО");
@@ -3691,7 +3766,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         ensure_node("org:" + utils::ToLowerAscii(org), std::move(on), op, "Организация");
     }
 
-    for (size_t di = 0; di < std::min<size_t>(s.dataset_hits.size(), 12); ++di) {
+    for (size_t di = 0; di < (std::min<size_t>)(s.dataset_hits.size(), 12); ++di) {
         const auto& r = s.dataset_hits[di];
         GraphNode dsn;
         dsn.label = r.dataset_name + " #" + r.record_id;
@@ -3869,7 +3944,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         if (!tree_children[u].empty()) {
             float sum = 0.0f;
             for (size_t c : tree_children[u]) sum += weight[c];
-            weight[u] = std::max(1.0f, sum);
+            weight[u] = (std::max)(1.0f, sum);
         }
     }
 
@@ -3886,7 +3961,7 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
         float cur = a0;
         const float span = a1 - a0;
         for (size_t c : kids) {
-            const float share = span * (weight[c] / std::max(1.0f, total_w));
+            const float share = span * (weight[c] / (std::max)(1.0f, total_w));
             self(self, c, cur, cur + share);
             cur += share;
         }
@@ -3946,6 +4021,95 @@ void AppGui::RebuildLinkGraph(const ScanSession& s) {
     }
 }
 
+void AppGui::RenderTopCategoryBar(float time_sec) {
+    const bool is_busy = CountRunningTasks() > 0 || web_running_.load() || misc_banner_running_.load();
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgPanel);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
+    ImGui::BeginChild("##TOP_CAT_BAR", ImVec2(0, 42.0f * ui_scale_), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const float rad = 11.5f * ui_scale_;
+    DrawRadarPulse(ImGui::GetWindowDrawList(), ImVec2(p0.x + rad + 2.0f, p0.y + 13.0f * ui_scale_), rad, time_sec, is_busy);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rad * 2.0f + 10.0f);
+
+    if (mono_font_) ImGui::PushFont(mono_font_);
+    ImGui::TextColored(colors::TextPrimary, "OSINT");
+    ImGui::SameLine(0.0f, 2.0f);
+    ImGui::TextColored(colors::NeonGreen, "//CTF");
+    if (mono_font_) ImGui::PopFont();
+
+    ImGui::SameLine(0.0f, 14.0f * ui_scale_);
+
+    struct DomainTab { AppDomain dom; const char* label; };
+    constexpr DomainTab kTabs[] = {
+        {AppDomain::Osint,     "OSINT"},
+        {AppDomain::Web,       "WEB"},
+        {AppDomain::Forensics, "FORENSICS"},
+        {AppDomain::Crypto,    "CRYPTO"},
+        {AppDomain::Misc,      "MISC / NET"},
+        {AppDomain::Config,    "CFG / LOG"}
+    };
+
+    for (size_t i = 0; i < 6; ++i) {
+        if (i > 0) ImGui::SameLine(0.0f, 5.0f * ui_scale_);
+        const bool sel = (active_domain_ == kTabs[i].dom);
+        const ImVec2 bpos = ImGui::GetCursorScreenPos();
+        if (sel) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.105f, 0.105f, 0.125f, 1.00f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.140f, 0.140f, 0.165f, 1.00f));
+            ImGui::PushStyleColor(ImGuiCol_Border, colors::NeonGreen);
+            ImGui::PushStyleColor(ImGuiCol_Text, colors::NeonGreen);
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.035f, 0.035f, 0.043f, 1.00f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.110f, 0.110f, 0.130f, 1.00f));
+            ImGui::PushStyleColor(ImGuiCol_Border, colors::BorderDim);
+            ImGui::PushStyleColor(ImGuiCol_Text, colors::TextMuted);
+        }
+        if (mono_font_) ImGui::PushFont(mono_font_);
+        const float bw = (i == 4 || i == 5 ? 104.0f : (i == 2 ? 102.0f : 82.0f)) * ui_scale_;
+        if (ImGui::Button(kTabs[i].label, ImVec2(bw, 28.0f * ui_scale_))) {
+            active_domain_ = kTabs[i].dom;
+        }
+        if (mono_font_) ImGui::PopFont();
+        ImGui::PopStyleColor(4);
+        if (sel) {
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                ImVec2(bpos.x + 2.0f, bpos.y + 25.0f * ui_scale_),
+                ImVec2(bpos.x + bw - 2.0f, bpos.y + 28.0f * ui_scale_),
+                IM_COL32(16, 232, 143, 255), 1.5f);
+        }
+    }
+
+    const float right_w = 248.0f * ui_scale_;
+    const float cur_x = ImGui::GetCursorPosX();
+    const float target_x = ImGui::GetWindowWidth() - right_w;
+    if (target_x > cur_x + 12.0f) {
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(target_x);
+    } else {
+        ImGui::SameLine();
+    }
+
+    if (active_domain_ == AppDomain::Osint) {
+        if (ImGui::SmallButton(sidebar_visible_ ? "< Панель" : "Панель >")) {
+            sidebar_visible_ = !sidebar_visible_;
+        }
+        ImGui::SameLine();
+    }
+    if (ImGui::SmallButton(show_console_ ? "Лог [-]" : "Лог [+]")) {
+        show_console_ = !show_console_;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Сброс окон")) {
+        ResetWorkspaceLayout();
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+}
+
 void AppGui::RenderFrame(float time_sec, float display_w, float display_h) {
     ReapFinishedTasks();
 
@@ -3960,7 +4124,7 @@ void AppGui::RenderFrame(float time_sec, float display_w, float display_h) {
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
     ImGui::Begin("##OSINT_ROOT", nullptr, root_flags);
     ImGui::PopStyleVar();
 
@@ -3972,19 +4136,42 @@ void AppGui::RenderFrame(float time_sec, float display_w, float display_h) {
         settings_.enable_matrix_bg,
         settings_.enable_scanlines);
 
-    RenderTopHud(time_sec);
-    if (!tasks_.empty()) {
-        RenderTaskStrip();
+    RenderTopCategoryBar(time_sec);
+    if (active_domain_ == AppDomain::Osint) {
+        RenderTopHud(time_sec);
+        if (!tasks_.empty()) {
+            RenderTaskStrip();
+        }
     }
 
-    const float console_h = show_console_ ? (160.0f * ui_scale_) : (36.0f * ui_scale_);
-    const float body_h = std::max(200.0f * ui_scale_, ImGui::GetContentRegionAvail().y - console_h - 8.0f * ui_scale_);
+    const float total_avail_h = ImGui::GetContentRegionAvail().y;
+    const float collapsed_h = 32.0f * ui_scale_;
+    float body_h = 0.0f;
+    if (show_console_) {
+        console_height_ = std::clamp(console_height_, 72.0f * ui_scale_, (std::max)(90.0f * ui_scale_, total_avail_h - 180.0f * ui_scale_));
+        body_h = (std::max)(160.0f * ui_scale_, total_avail_h - console_height_ - 9.0f * ui_scale_);
+    } else {
+        body_h = (std::max)(180.0f * ui_scale_, total_avail_h - collapsed_h - 6.0f * ui_scale_);
+    }
 
     ImGui::BeginChild("##MAIN_BODY", ImVec2(0, body_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-    RenderSidebar();
-    ImGui::SameLine();
+    if (active_domain_ == AppDomain::Osint && sidebar_visible_) {
+        const float body_w = ImGui::GetContentRegionAvail().x;
+        sidebar_width_ = std::clamp(sidebar_width_, 150.0f * ui_scale_, (std::max)(170.0f * ui_scale_, body_w - 320.0f * ui_scale_));
+        RenderSidebar();
+        ImGui::SameLine(0.0f, 0.0f);
+        DrawVSplitter("##MAIN_SIDE_SPLIT", sidebar_width_, 150.0f * ui_scale_, 320.0f * ui_scale_, body_w, body_h, 212.0f * ui_scale_);
+        ImGui::SameLine(0.0f, 0.0f);
+    }
     RenderActiveWorkspace(time_sec);
     ImGui::EndChild();
+
+    if (show_console_) {
+        float top_proxy = body_h;
+        if (DrawHSplitter("##MAIN_TERM_SPLIT", top_proxy, 160.0f * ui_scale_, 72.0f * ui_scale_, total_avail_h, 0.0f, total_avail_h - 157.0f * ui_scale_)) {
+            console_height_ = std::clamp(total_avail_h - top_proxy - 9.0f * ui_scale_, 72.0f * ui_scale_, total_avail_h - 160.0f * ui_scale_);
+        }
+    }
 
     RenderBottomConsole();
 
@@ -3992,6 +4179,7 @@ void AppGui::RenderFrame(float time_sec, float display_w, float display_h) {
 }
 
 void AppGui::RenderTopHud(float time_sec) {
+    (void)time_sec;
     const size_t running_cnt = CountRunningTasks();
     const bool is_busy = running_cnt > 0;
     auto active_t = FindActiveTask();
@@ -4008,33 +4196,12 @@ void AppGui::RenderTopHud(float time_sec) {
     }
     ScanSession snap = SnapshotDisplayedSession();
 
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.043f, 0.067f, 0.114f, 0.98f));
-    ImGui::BeginChild("##TOP_HUD", ImVec2(0, 82.0f * ui_scale_), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+    ImGui::BeginChild("##TOP_HUD", ImVec2(0, 62.0f * ui_scale_), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
 
-    ImGui::BeginChild("##HUD_BRAND", ImVec2(328.0f * ui_scale_, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-    const ImVec2 p0 = ImGui::GetCursorScreenPos();
-    const float rad = 22.0f * ui_scale_;
-    DrawRadarPulse(ImGui::GetWindowDrawList(), ImVec2(p0.x + 25.0f * ui_scale_, p0.y + 29.0f * ui_scale_), rad, time_sec, is_busy);
-
-    ImGui::SetCursorPos(ImVec2(58.0f * ui_scale_, 4.0f * ui_scale_));
-    ImGui::BeginGroup();
-    if (mono_big_font_) ImGui::PushFont(mono_big_font_);
-    ImGui::TextColored(colors::NeonGreen, "OSINT // SEARCH");
-    if (mono_big_font_) ImGui::PopFont();
-    ImGui::SameLine();
-    DrawStatusPill("v2.5 ANALYTICAL", colors::NeonCyan);
-
-    if (mono_font_) ImGui::PushFont(mono_font_);
-    std::string phase_short = phase.size() > 32 ? (phase.substr(0, 29) + "...") : phase;
-    ImGui::TextColored(cur_running ? colors::NeonGreen : colors::TextMuted, "STATE: %s", phase_short.c_str());
-    if (mono_font_) ImGui::PopFont();
-    ImGui::EndGroup();
-    ImGui::EndChild();
-
-    ImGui::SameLine(0.0f, 10.0f * ui_scale_);
-    ImGui::BeginChild("##HUD_CONTROLS", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
     const float avail_w = ImGui::GetContentRegionAvail().x;
-    const float btns_w = (is_busy ? 595.0f : 498.0f) * ui_scale_;
+    const float btns_w = (is_busy ? 565.0f : 475.0f) * ui_scale_;
     ImGui::SetNextItemWidth(std::max(140.0f * ui_scale_, avail_w - btns_w));
     bool enter_pressed = ImGui::InputTextWithHint(
         "##GLOBAL_TARGET",
@@ -4048,31 +4215,28 @@ void AppGui::RenderTopHud(float time_sec) {
     DrawStatusPill(utils::TargetKindLabel(detected).c_str(), colors::NeonCyan);
 
     ImGui::SameLine();
-    RenderCountryCombo("##HUD_COUNTRY", settings_.country, 145.0f * ui_scale_);
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Страна поиска (локальные номера без кода и региональные площадки)");
-    }
+    RenderCountryCombo("##HUD_COUNTRY", settings_.country, 138.0f * ui_scale_);
 
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.04f, 0.56f, 0.40f, 0.92f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.06f, 0.74f, 0.52f, 1.00f));
-    if (ImGui::Button("SCAN [ENTER]", ImVec2(114.0f * ui_scale_, 0.0f)) || enter_pressed) {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.05f, 0.54f, 0.35f, 0.94f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.07f, 0.72f, 0.48f, 1.00f));
+    if (ImGui::Button("SCAN [ENTER]", ImVec2(110.0f * ui_scale_, 0.0f)) || enter_pressed) {
         StartScan(TargetKind::Auto, input_buf_);
     }
     ImGui::PopStyleColor(2);
 
     if (is_busy) {
         ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.14f, 0.28f, 0.92f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.20f, 0.36f, 1.00f));
-        if (ImGui::Button("ABORT", ImVec2(82.0f * ui_scale_, 0.0f))) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.14f, 0.25f, 0.94f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.20f, 0.33f, 1.00f));
+        if (ImGui::Button("ABORT", ImVec2(76.0f * ui_scale_, 0.0f))) {
             AbortAllTasks();
         }
         ImGui::PopStyleColor(2);
     }
 
     ImGui::SameLine();
-    if (ImGui::Button("EXPORT", ImVec2(76.0f * ui_scale_, 0.0f))) {
+    if (ImGui::Button("EXPORT", ImVec2(72.0f * ui_scale_, 0.0f))) {
         if (snap.target.empty()) {
             status_toast_ = "Сначала выполните поиск";
             toast_timer_ = 2.0f;
@@ -4086,24 +4250,24 @@ void AppGui::RenderTopHud(float time_sec) {
         char overlay[64];
         std::snprintf(overlay, sizeof(overlay), "%zu / %zu", done, total);
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram, colors::NeonGreen);
-        ImGui::ProgressBar(frac, ImVec2(avail_w - 8.0f, 13.0f * ui_scale_), overlay);
+        ImGui::ProgressBar(frac, ImVec2(avail_w - 4.0f, 12.0f * ui_scale_), overlay);
         ImGui::PopStyleColor();
     } else if (!status_toast_.empty()) {
         ImGui::TextColored(colors::NeonGreen, "[OK] %s", status_toast_.c_str());
     } else {
-        ImGui::TextColored(colors::TextMuted, "Tasks: %zu  |  Sources: %zu  |  Datasets: %zu  |  Cache: %zu  |  FIO Cands: %zu",
-                           running_cnt, platforms_.size(), datasets::ListImportedDatasets().size(),
-                           datasets::GetCachedSessionCount(), snap.candidate_names.size());
+        std::string phase_short = phase.size() > 38 ? (phase.substr(0, 35) + "...") : phase;
+        ImGui::TextColored(colors::TextMuted, "STATE: %s  |  Tasks: %zu  |  Sources: %zu  |  FIO Cands: %zu",
+                           phase_short.c_str(), running_cnt, platforms_.size(), snap.candidate_names.size());
     }
-    ImGui::EndChild();
 
     ImGui::EndChild();
+    ImGui::PopStyleVar();
     ImGui::PopStyleColor();
 }
 
 void AppGui::RenderTaskStrip() {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.030f, 0.048f, 0.082f, 0.94f));
-    ImGui::BeginChild("##TASK_STRIP", ImVec2(0, 34.0f * ui_scale_), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgPanel);
+    ImGui::BeginChild("##TASK_STRIP", ImVec2(0, 32.0f * ui_scale_), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     ImGui::TextColored(colors::NeonCyan, "TASKS:");
     for (size_t i = 0; i < tasks_.size(); ++i) {
         const auto& t = tasks_[i];
@@ -4114,10 +4278,10 @@ void AppGui::RenderTaskStrip() {
         const bool is_run = t->running.load();
         ImVec4 col = is_run ? colors::NeonAmber : colors::NeonGreen;
         if (is_sel) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(col.x, col.y, col.z, 0.25f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(col.x, col.y, col.z, 0.22f));
             ImGui::PushStyleColor(ImGuiCol_Border, col);
         } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.06f, 0.10f, 0.16f, 0.8f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.06f, 0.06f, 0.075f, 0.95f));
             ImGui::PushStyleColor(ImGuiCol_Border, colors::BorderDim);
         }
         std::string lbl = "#" + std::to_string(t->id) + " " + t->target;
@@ -4127,6 +4291,7 @@ void AppGui::RenderTaskStrip() {
         if (ImGui::SmallButton(lbl.c_str())) {
             displayed_task_id_ = t->id;
             viewing_history_override_ = false;
+            active_domain_ = AppDomain::Osint;
             if (t->kind == TargetKind::Phone) active_tab_ = NavTab::PhoneIntel;
             else if (t->kind == TargetKind::Username) active_tab_ = NavTab::UserHunter;
             else if (t->kind == TargetKind::Email) active_tab_ = NavTab::EmailIntel;
@@ -4150,11 +4315,11 @@ void AppGui::RenderTaskStrip() {
 }
 
 void AppGui::RenderSidebar() {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.035f, 0.055f, 0.094f, 0.94f));
-    ImGui::BeginChild("##SIDEBAR", ImVec2(224.0f * ui_scale_, 0), ImGuiChildFlags_Borders);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgPanel);
+    ImGui::BeginChild("##SIDEBAR", ImVec2(sidebar_width_, 0), ImGuiChildFlags_Borders);
 
     if (mono_font_) ImGui::PushFont(mono_font_);
-    ImGui::TextColored(colors::NeonCyan, "// RECON");
+    ImGui::TextColored(colors::TextMuted, "// OSINT RECON");
     if (mono_font_) ImGui::PopFont();
     ImGui::Separator();
 
@@ -4173,26 +4338,25 @@ void AppGui::RenderSidebar() {
         {NavTab::LinkGraph,      "09", "LINK GRAPH"},
         {NavTab::FullNameSearch, "10", "FIO / NAME"},
         {NavTab::BreachDatasets, "11", "BREACH & DATA"},
-        {NavTab::HistoryConfig,  "12", "HISTORY & CFG"},
     };
 
     auto draw_nav_btn = [&](const NavItem& item) {
         const bool selected = (active_tab_ == item.tab);
         const ImVec2 cur_pos = ImGui::GetCursorScreenPos();
         if (selected) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.063f, 0.941f, 0.620f, 0.15f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.063f, 0.941f, 0.620f, 0.22f));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.063f, 0.941f, 0.620f, 0.45f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.063f, 0.910f, 0.560f, 0.12f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.063f, 0.910f, 0.560f, 0.18f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.063f, 0.910f, 0.560f, 0.42f));
             ImGui::PushStyleColor(ImGuiCol_Text, colors::NeonGreen);
         } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.055f, 0.082f, 0.137f, 0.35f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.095f, 0.155f, 0.245f, 0.85f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.045f, 0.045f, 0.055f, 0.55f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.115f, 0.115f, 0.140f, 0.95f));
             ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
             ImGui::PushStyleColor(ImGuiCol_Text, colors::TextPrimary);
         }
         ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.06f, 0.5f));
         std::string btn_label = std::string(item.code) + "  " + item.label;
-        if (ImGui::Button(btn_label.c_str(), ImVec2(-1.0f, 27.0f * ui_scale_))) {
+        if (ImGui::Button(btn_label.c_str(), ImVec2(-1.0f, 25.0f * ui_scale_))) {
             active_tab_ = item.tab;
         }
         ImGui::PopStyleVar();
@@ -4200,8 +4364,8 @@ void AppGui::RenderSidebar() {
         if (selected) {
             ImGui::GetWindowDrawList()->AddRectFilled(
                 ImVec2(cur_pos.x, cur_pos.y + 3.0f),
-                ImVec2(cur_pos.x + 3.5f, cur_pos.y + 24.0f * ui_scale_),
-                IM_COL32(16, 240, 158, 255),
+                ImVec2(cur_pos.x + 3.0f, cur_pos.y + 22.0f * ui_scale_),
+                IM_COL32(16, 232, 143, 255),
                 2.0f);
         }
     };
@@ -4209,7 +4373,7 @@ void AppGui::RenderSidebar() {
     for (const auto& item : recon_items) draw_nav_btn(item);
     ImGui::Spacing();
     if (mono_font_) ImGui::PushFont(mono_font_);
-    ImGui::TextColored(colors::NeonCyan, "// ANALYTICS");
+    ImGui::TextColored(colors::TextMuted, "// ANALYTICS");
     if (mono_font_) ImGui::PopFont();
     ImGui::Separator();
     for (const auto& item : analytics_items) draw_nav_btn(item);
@@ -4217,7 +4381,7 @@ void AppGui::RenderSidebar() {
     ImGui::Spacing();
     ImGui::Separator();
     if (mono_font_) ImGui::PushFont(mono_font_);
-    ImGui::TextColored(colors::NeonCyan, "// TELEMETRY");
+    ImGui::TextColored(colors::TextMuted, "// TELEMETRY");
     if (mono_font_) ImGui::PopFont();
 
     ScanSession snap = SnapshotDisplayedSession();
@@ -4230,128 +4394,130 @@ void AppGui::RenderSidebar() {
 
     ImGui::TextColored(colors::TextMuted, "Target:");
     ImGui::TextWrapped("%s", snap.target.empty() ? "<none>" : snap.target.c_str());
-    ImGui::TextColored(colors::TextMuted, "Sources: %zu", platforms_.size());
-    ImGui::TextColored(colors::NeonGreen, "Hits: %d (+%d prob)", confirmed, probable);
-    ImGui::TextColored(colors::TextMuted, "Region: %s", utils::SearchCountryLabel(settings_.country).c_str());
-    ImGui::TextColored(colors::TextMuted, "History: %zu scans", history_.size());
-    ImGui::TextColored(colors::TextMuted, "Running: %zu tasks", CountRunningTasks());
-    ImGui::TextColored(colors::TextMuted, "Threads: %d", settings_.threads);
+    ImGui::TextColored(colors::NeonGreen, "Hits: %d (+%d)", confirmed, probable);
+    ImGui::TextColored(colors::TextMuted, "History: %zu | Tasks: %zu", history_.size(), CountRunningTasks());
 
     ImGui::EndChild();
     ImGui::PopStyleColor();
 }
 
 void AppGui::RenderActiveWorkspace(float time_sec) {
-    ScanSession snap = SnapshotDisplayedSession();
-    auto t = FindActiveTask();
-    const bool cur_running = (!viewing_history_override_ && t && t->running.load());
-
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgPanel);
     ImGui::BeginChild("##WORKSPACE", ImVec2(0, 0), ImGuiChildFlags_Borders);
-    switch (active_tab_) {
-        case NavTab::FullRecon: RenderTabFullRecon(snap, cur_running); break;
-        case NavTab::PhoneIntel: RenderTabPhone(snap); break;
-        case NavTab::UserHunter: RenderTabUserHunter(snap, cur_running); break;
-        case NavTab::EmailIntel: RenderTabEmail(snap); break;
-        case NavTab::NetWhois: RenderTabNetWhois(snap); break;
-        case NavTab::PhotoIntel: RenderTabPhoto(snap, cur_running); break;
-        case NavTab::TelegramRecon: RenderTabTelegram(snap, cur_running); break;
-        case NavTab::GeoInt: RenderTabGeoInt(snap, cur_running); break;
-        case NavTab::LinkGraph: RenderTabLinkGraph(snap, time_sec); break;
-        case NavTab::FullNameSearch: RenderTabFullName(snap, cur_running); break;
-        case NavTab::BreachDatasets: RenderTabBreachDatasets(snap); break;
-        case NavTab::HistoryConfig: RenderTabHistoryConfig(); break;
+
+    if (active_domain_ == AppDomain::Web) {
+        RenderDomainWeb();
+    } else if (active_domain_ == AppDomain::Forensics) {
+        RenderDomainForensics();
+    } else if (active_domain_ == AppDomain::Crypto) {
+        RenderDomainCrypto();
+    } else if (active_domain_ == AppDomain::Misc) {
+        RenderDomainMisc();
+    } else if (active_domain_ == AppDomain::Config) {
+        RenderTabHistoryConfig();
+    } else {
+        ScanSession snap = SnapshotDisplayedSession();
+        auto t = FindActiveTask();
+        const bool cur_running = (!viewing_history_override_ && t && t->running.load());
+        switch (active_tab_) {
+            case NavTab::FullRecon: RenderTabFullRecon(snap, cur_running); break;
+            case NavTab::PhoneIntel: RenderTabPhone(snap); break;
+            case NavTab::UserHunter: RenderTabUserHunter(snap, cur_running); break;
+            case NavTab::EmailIntel: RenderTabEmail(snap); break;
+            case NavTab::NetWhois: RenderTabNetWhois(snap); break;
+            case NavTab::PhotoIntel: RenderTabPhoto(snap, cur_running); break;
+            case NavTab::TelegramRecon: RenderTabTelegram(snap, cur_running); break;
+            case NavTab::GeoInt: RenderTabGeoInt(snap, cur_running); break;
+            case NavTab::LinkGraph: RenderTabLinkGraph(snap, time_sec); break;
+            case NavTab::FullNameSearch: RenderTabFullName(snap, cur_running); break;
+            case NavTab::BreachDatasets: RenderTabBreachDatasets(snap); break;
+            case NavTab::HistoryConfig: RenderTabHistoryConfig(); break;
+        }
     }
+
     ImGui::EndChild();
+    ImGui::PopStyleColor();
 }
 
 void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
     DrawSectionHeader("01", "UNIFIED RECON COMMAND CENTER", mono_font_);
 
-    ImGui::TextWrapped(
-        "Универсальный ввод автоматически определяет тип цели: номер телефона, никнейм, @telegram, ФИО / имя, e-mail, домен/IP или путь/URL фото. "
-        "Можно запускать несколько задач одновременно — они выполняются параллельно без блокировки интерфейса.");
-    ImGui::Spacing();
+    if (ImGui::SmallButton(show_full_recon_presets_ ? "Скрыть быстрые примеры ▲" : "Быстрые примеры и модули ▼")) {
+        show_full_recon_presets_ = !show_full_recon_presets_;
+    }
+    ImGui::SameLine();
+    ImGui::TextColored(colors::TextMuted, "Потяните нижнюю границу любого блока ниже для изменения высоты.");
 
-    struct Preset { const char* label; const char* value; TargetKind kind; };
-    constexpr Preset presets[] = {
-        {"ФИО (Иван Петров)", "Иван Петров", TargetKind::FullName},
-        {"ФИО (Павел Дуров)", "Павел Дуров", TargetKind::FullName},
-        {"Username (torvalds)", "torvalds", TargetKind::Username},
-        {"Username (durov)", "durov", TargetKind::Username},
-        {"Phone RU (+7 916)", "+7 (916) 555-01-99", TargetKind::Phone},
-        {"Phone BY (+375)", "+375 (29) 555-01-44", TargetKind::Phone},
-        {"Email (octocat)", "octocat@github.com", TargetKind::Email},
-        {"Domain (github.com)", "github.com", TargetKind::DomainOrIp},
-        {"IP (8.8.8.8)", "8.8.8.8", TargetKind::DomainOrIp},
-    };
-
-    for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); ++i) {
-        if (i > 0 && i != 5) ImGui::SameLine();
-        if (ImGui::Button(presets[i].label)) {
-            std::snprintf(input_buf_, sizeof(input_buf_), "%s", presets[i].value);
-            StartScan(presets[i].kind, presets[i].value);
+    if (show_full_recon_presets_ || s.target.empty()) {
+        struct Preset { const char* label; const char* value; TargetKind kind; };
+        constexpr Preset presets[] = {
+            {"ФИО (Иван Петров)", "Иван Петров", TargetKind::FullName},
+            {"ФИО (Павел Дуров)", "Павел Дуров", TargetKind::FullName},
+            {"Username (torvalds)", "torvalds", TargetKind::Username},
+            {"Username (durov)", "durov", TargetKind::Username},
+            {"Phone RU (+7 916)", "+7 (916) 555-01-99", TargetKind::Phone},
+            {"Phone BY (+375)", "+375 (29) 555-01-44", TargetKind::Phone},
+            {"Email (octocat)", "octocat@github.com", TargetKind::Email},
+            {"Domain (github.com)", "github.com", TargetKind::DomainOrIp},
+            {"IP (8.8.8.8)", "8.8.8.8", TargetKind::DomainOrIp},
+        };
+        for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); ++i) {
+            if (i > 0 && i != 5) ImGui::SameLine();
+            if (ImGui::SmallButton(presets[i].label)) {
+                std::snprintf(input_buf_, sizeof(input_buf_), "%s", presets[i].value);
+                StartScan(presets[i].kind, presets[i].value);
+            }
         }
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Photo / Face [06]")) {
-        active_tab_ = NavTab::PhotoIntel;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("FIO / Name [10]")) {
-        active_tab_ = NavTab::FullNameSearch;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Breach & Data [11]")) {
-        active_tab_ = NavTab::BreachDatasets;
-    }
 
-    ImGui::Spacing();
     ImGui::Separator();
-    ImGui::Spacing();
 
     if (s.target.empty()) {
         if (mono_big_font_) ImGui::PushFont(mono_big_font_);
-        ImGui::TextColored(colors::NeonGreen, ">> OSINT ANALYTICAL PLATFORM READY");
+        ImGui::TextColored(colors::NeonGreen, ">> OSINT // CTF WORKSTATION READY");
         if (mono_big_font_) ImGui::PopFont();
         ImGui::Spacing();
-        const float col_w = (ImGui::GetContentRegionAvail().x - 12.0f * ui_scale_) * 0.5f;
+        const float col_w = (ImGui::GetContentRegionAvail().x - 10.0f * ui_scale_) * 0.5f;
         const float card_h = 84.0f * ui_scale_;
-        auto draw_cap_card = [&](const char* cid, const char* title, const char* desc, const ImVec4& col, NavTab dest) {
+        auto draw_cap_card = [&](const char* cid, const char* title, const char* desc, const ImVec4& col, AppDomain dom, NavTab dest) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
             ImGui::BeginChild(cid, ImVec2(col_w, card_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
             const ImVec2 wp = ImGui::GetWindowPos();
-            ImGui::GetWindowDrawList()->AddRectFilled(wp, ImVec2(wp.x + 3.5f, wp.y + card_h), ImGui::ColorConvertFloat4ToU32(col), 2.0f);
+            ImGui::GetWindowDrawList()->AddRectFilled(wp, ImVec2(wp.x + 3.0f, wp.y + card_h), ImGui::ColorConvertFloat4ToU32(col), 2.0f);
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f);
             ImGui::TextColored(col, "%s", title);
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f);
             ImGui::TextWrapped("%s", desc);
-            if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) active_tab_ = dest;
+            if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                active_domain_ = dom;
+                active_tab_ = dest;
+            }
             ImGui::EndChild();
             ImGui::PopStyleColor();
         };
-        draw_cap_card("##CAP_FIO", "10 // FIO & IDENTITY SEARCH",
-                      "Поиск по ФИО (RU/EN, опечатки, инициалы, отчества): Habr, GitHub, StackOverflow RU/EN, OpenAlex, Bluesky, Mastodon, Wikidata, Telegram.",
-                      colors::NeonGreen, NavTab::FullNameSearch);
+        draw_cap_card("##CAP_FIO", "OSINT // FIO, USER, PHONE, TG & GEOINTEL",
+                      "Поиск по ФИО, 95+ соцсетям, телефонам, утечкам, Telegram, фото и встроенному GeoIntel Vision.",
+                      colors::NeonGreen, AppDomain::Osint, NavTab::FullNameSearch);
         ImGui::SameLine();
-        draw_cap_card("##CAP_USER", "03 // USER HUNTER & CROSS-LINKS",
-                      "Поиск по 95+ площадкам (GitHub, Keybase, Gravatar, Habr, Telegram), автоизвлечение реальных ФИО из профилей и коммитов.",
-                      colors::NeonCyan, NavTab::UserHunter);
+        draw_cap_card("##CAP_WEB", "WEB // HTTP INSPECTOR, HEADERS & JWT LAB",
+                      "HTTP-клиент (GET/POST/PUT/DELETE), аудит заголовков безопасности, robots/sitemap, HTML-комментарии и JWT-верификатор.",
+                      colors::NeonCyan, AppDomain::Web, NavTab::FullRecon);
 
-        draw_cap_card("##CAP_PH", "02 // PHONE & MESSENGER INTEL",
-                      "187 стран, DEF/ABC РФ/СНГ, htmlweb.ru, проверка Telegram/WhatsApp/Viber, утечки LeakCheck и каскад к профилям.",
-                      colors::NeonAmber, NavTab::PhoneIntel);
+        draw_cap_card("##CAP_FOR", "FORENSICS // HEX, ENTROPY, CARVING & STEGO",
+                      "Сигнатуры, несоответствие расширений, график энтропии, Hex-поиск, извлечение хвоста, PNG чанки, PCAP и StegSolve LSB.",
+                      colors::NeonAmber, AppDomain::Forensics, NavTab::FullRecon);
         ImGui::SameLine();
-        draw_cap_card("##CAP_EM", "04 // EMAIL, PGP & STEALERS",
-                      "DNS/SPF/DMARC/DKIM, каталог 1 800+ инцидентов (HIBP/XposedOrNot/LeakCheck/Cavalier), Gravatar, GitHub и OpenPGP.",
-                      colors::NeonPurple, NavTab::EmailIntel);
+        draw_cap_card("##CAP_CRY", "CRYPTO // MAGIC DECODE, CIPHERS, XOR & RSA",
+                      "Base64/32/58/Hex/Bin/Morse, Magic Auto-Decode цепочки, ROT/Vigenere/XOR-анализ, MD5/SHA/HMAC и RSA-калькулятор.",
+                      colors::NeonPurple, AppDomain::Crypto, NavTab::FullRecon);
 
-        draw_cap_card("##CAP_GR", "09 // UNIFIED LINK GRAPH",
-                      "Разрешение сущностей, взаимные ссылки A <-> B, отмена объединений, BFS-путь, кластеры, фильтры достоверности и хронология.",
-                      colors::NeonGreen, NavTab::LinkGraph);
+        draw_cap_card("##CAP_MISC", "MISC / NET // PE-ELF INSPECTOR, IOC & NOTES",
+                      "Разбор заголовков и секций PE/ELF, извлечение флагов/URL/IP/хэшей из дампов, TCP-баннер и заметки CTF.",
+                      colors::NeonRed, AppDomain::Misc, NavTab::FullRecon);
         ImGui::SameLine();
-        draw_cap_card("##CAP_DS", "11 // BREACH MONITOR & DATASETS",
-                      "Мониторинг утечек, импорт CSV/JSON/SQL/TXT, SHA-256 целостность, пересечения баз и телеметрия источников.",
-                      colors::NeonRed, NavTab::BreachDatasets);
+        draw_cap_card("##CAP_GR", "OSINT // UNIFIED LINK GRAPH & DATASETS",
+                      "Интерактивный граф связей, разрешение сущностей, BFS-путь, кластеры, импорт CSV/JSON/SQL/TXT и экспорт отчётов.",
+                      colors::NeonGreen, AppDomain::Osint, NavTab::LinkGraph);
         return;
     }
 
@@ -4361,8 +4527,8 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
         else if (h.status == MatchStatus::Probable) ++prob;
     }
 
-    const float kpi_w = (ImGui::GetContentRegionAvail().x - 30.0f * ui_scale_) * 0.25f;
-    const float kpi_h = 74.0f * ui_scale_;
+    const float kpi_w = (ImGui::GetContentRegionAvail().x - 24.0f * ui_scale_) * 0.25f;
+    const float kpi_h = 88.0f * ui_scale_;
     char k1[32], k2[32], k3[32], k4[32];
     std::snprintf(k1, sizeof(k1), "%d%%", s.resolved_entity.overall_confidence_pct);
     std::snprintf(k2, sizeof(k2), "%zu", s.candidate_names.size());
@@ -4407,8 +4573,12 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
 
     if (!s.username_hits.empty()) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
-        ImGui::BeginChild("##SUMMARY_USER", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+        ImGui::BeginChild("##SUMMARY_USER", ImVec2(0, 220.0f * ui_scale_), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeY);
         ImGui::TextColored(colors::NeonGreen, "USERNAME HITS (%d confirmed, %d probable)", conf, prob);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Открыть таблицу [03 USER HUNTER]")) {
+            active_tab_ = NavTab::UserHunter;
+        }
         ImGui::Separator();
         for (size_t i = 0; i < s.username_hits.size(); ++i) {
             const auto& h = s.username_hits[i];
@@ -4425,9 +4595,6 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
             if (ImGui::SmallButton("Open")) utils::OpenUrlInBrowser(h.profile_url);
             ImGui::PopID();
         }
-        if (ImGui::Button("Открыть подробную таблицу [03 USER HUNTER]")) {
-            active_tab_ = NavTab::UserHunter;
-        }
         ImGui::EndChild();
         ImGui::PopStyleColor();
     }
@@ -4442,7 +4609,7 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
 
     if (s.has_image) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
-        ImGui::BeginChild("##SUMMARY_IMG", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+        ImGui::BeginChild("##SUMMARY_IMG", ImVec2(0, 140.0f * ui_scale_), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeY);
         ImGui::TextColored(colors::NeonGreen, "PHOTO FORENSICS: %s (%dx%d)",
                            s.image.file_name.c_str(), s.image.width, s.image.height);
         if (!s.image.uploaded_url.empty()) {
@@ -4465,7 +4632,7 @@ void AppGui::RenderTabFullRecon(const ScanSession& s, bool scanning) {
 void AppGui::RenderUnifiedEntityCard(const ScanSession& s) {
     const auto& re = s.resolved_entity;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
-    ImGui::BeginChild("##UNIFIED_ENTITY_CARD", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::BeginChild("##UNIFIED_ENTITY_CARD", ImVec2(0, 230.0f * ui_scale_), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeY);
 
     if (mono_big_font_) ImGui::PushFont(mono_big_font_);
     ImGui::TextColored(colors::NeonGreen, "ЕДИНАЯ КАРТОЧКА СУЩНОСТИ: %s", re.primary_label.c_str());
@@ -4482,7 +4649,7 @@ void AppGui::RenderUnifiedEntityCard(const ScanSession& s) {
 
     if (!re.confirmed_ids.empty()) {
         ImGui::TextColored(colors::NeonGreen, "ПОДТВЕРЖДЕННЫЕ ПУБЛИЧНЫЕ ИДЕНТИФИКАТОРЫ (%zu):", re.confirmed_ids.size());
-        const float ch = std::min(180.0f, 36.0f + static_cast<float>(re.confirmed_ids.size()) * 27.0f) * ui_scale_;
+        const float ch = (std::min)(180.0f, 36.0f + static_cast<float>(re.confirmed_ids.size()) * 27.0f) * ui_scale_;
         if (ImGui::BeginTable("##UE_CONF_TBL", 6,
                 ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
                 ImVec2(0.0f, ch))) {
@@ -4547,7 +4714,7 @@ void AppGui::RenderUnifiedEntityCard(const ScanSession& s) {
         }
         if (!re.websites.empty()) {
             std::string webs;
-            for (size_t i = 0; i < std::min<size_t>(re.websites.size(), 5); ++i) { if (i > 0) webs += " | "; webs += re.websites[i]; }
+            for (size_t i = 0; i < (std::min<size_t>)(re.websites.size(), 5); ++i) { if (i > 0) webs += " | "; webs += re.websites[i]; }
             ImGui::TextColored(colors::TextMuted, "Ресурсы: %s", webs.c_str());
         }
     }
@@ -4555,7 +4722,7 @@ void AppGui::RenderUnifiedEntityCard(const ScanSession& s) {
     if (!re.hypotheses.empty()) {
         ImGui::Spacing();
         ImGui::TextColored(colors::NeonAmber, "ПРЕДПОЛАГАЕМЫЕ СОВПАДЕНИЯ (%zu — не объединены автоматически):", re.hypotheses.size());
-        for (size_t i = 0; i < std::min<size_t>(re.hypotheses.size(), 8); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(re.hypotheses.size(), 8); ++i) {
             const auto& hp = re.hypotheses[i];
             ImGui::PushID(static_cast<int>(25500 + i));
             ImGui::TextColored(colors::NeonAmber, "[? %d%%] %s (%s) — %s", hp.confidence_pct, hp.value.c_str(), hp.source.c_str(), hp.reason.c_str());
@@ -4723,7 +4890,7 @@ void AppGui::RenderCandidateNamesCard(const ScanSession& s) {
     }
 
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f);
-    for (size_t i = 0; i < std::min<size_t>(s.candidate_names.size(), 4); ++i) {
+    for (size_t i = 0; i < (std::min<size_t>)(s.candidate_names.size(), 4); ++i) {
         if (i > 0) ImGui::SameLine();
         const auto& nc = s.candidate_names[i];
         ImGui::PushID(static_cast<int>(15800 + i));
@@ -4747,7 +4914,7 @@ void AppGui::RenderCandidateNamesCard(const ScanSession& s) {
     }
     ImGui::Separator();
 
-    const float tbl_h = std::min(180.0f, 36.0f + static_cast<float>(s.candidate_names.size()) * 27.0f) * ui_scale_;
+    const float tbl_h = (std::min)(180.0f, 36.0f + static_cast<float>(s.candidate_names.size()) * 27.0f) * ui_scale_;
     if (ImGui::BeginTable("##CAND_NAMES_TBL", 6,
             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
             ImVec2(0.0f, tbl_h))) {
@@ -4816,7 +4983,7 @@ void AppGui::RenderDatasetHitsCard(const ScanSession& s) {
     ImGui::TextColored(colors::NeonCyan, "СОВПАДЕНИЯ В ПОДКЛЮЧЕННЫХ НАБОРАХ ДАННЫХ (%zu):", s.dataset_hits.size());
     ImGui::Separator();
 
-    const float tbl_h = std::min(190.0f, 36.0f + static_cast<float>(s.dataset_hits.size()) * 26.0f) * ui_scale_;
+    const float tbl_h = (std::min)(190.0f, 36.0f + static_cast<float>(s.dataset_hits.size()) * 26.0f) * ui_scale_;
     if (ImGui::BeginTable("##DS_HITS_TBL", 7,
             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
             ImVec2(0.0f, tbl_h))) {
@@ -5009,10 +5176,12 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
         RenderCandidateNamesCard(s);
     }
 
-    const float avail_h = std::max(220.0f * ui_scale_, ImGui::GetContentRegionAvail().y);
-    const float list_w = ImGui::GetContentRegionAvail().x * 0.64f;
+    const float avail_h = (std::max)(220.0f * ui_scale_, ImGui::GetContentRegionAvail().y);
+    const float total_w = ImGui::GetContentRegionAvail().x;
+    if (user_split_left_w_ <= 10.0f) user_split_left_w_ = total_w * 0.64f;
+    user_split_left_w_ = std::clamp(user_split_left_w_, 260.0f * ui_scale_, (std::max)(280.0f * ui_scale_, total_w - 220.0f * ui_scale_));
 
-    ImGui::BeginChild("##USER_TBL_PANE", ImVec2(list_w, avail_h), ImGuiChildFlags_None);
+    ImGui::BeginChild("##USER_TBL_PANE", ImVec2(user_split_left_w_, avail_h), ImGuiChildFlags_None);
     if (ImGui::BeginTable("##USER_RESULTS", 5,
             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY)) {
         ImGui::TableSetupScrollFreeze(0, 1);
@@ -5072,7 +5241,9 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
     }
     ImGui::EndChild();
 
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, 0.0f);
+    DrawVSplitter("##USER_VSPLIT", user_split_left_w_, 260.0f * ui_scale_, 220.0f * ui_scale_, total_w, avail_h, total_w * 0.64f);
+    ImGui::SameLine(0.0f, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
     ImGui::BeginChild("##USER_INSPECTOR", ImVec2(0, avail_h), ImGuiChildFlags_Borders);
     ImGui::TextColored(colors::NeonCyan, "PROFILE INSPECTOR");
@@ -5164,7 +5335,7 @@ void AppGui::RenderTabUserHunter(const ScanSession& s, bool scanning) {
                 "Cavalier: %s",
                 s.username_stealer_summary.c_str());
         }
-        for (size_t i = 0; i < std::min<size_t>(s.username_breaches.size(), 8); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(s.username_breaches.size(), 8); ++i) {
             const auto& br = s.username_breaches[i];
             ImGui::BulletText("%s (%s)", br.source.c_str(), br.date.empty() ? "?" : br.date.c_str());
             if (!br.exposed_data.empty() && br.exposed_data != "LeakCheck Index") {
@@ -5416,7 +5587,7 @@ void AppGui::RenderTabEmail(const ScanSession& s) {
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::TextColored(colors::NeonRed, "ЖУРНАЛЫ ИНФОСТИЛЛЕРОВ CAVALIER (%zu):", e.stealer_entries.size());
-        const float st_h = std::min(165.0f, 38.0f + static_cast<float>(e.stealer_entries.size()) * 26.0f) * ui_scale_;
+        const float st_h = (std::min)(165.0f, 38.0f + static_cast<float>(e.stealer_entries.size()) * 26.0f) * ui_scale_;
         if (ImGui::BeginTable("##EMAIL_STEALERS", 5,
                 ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
                 ImVec2(0.0f, st_h))) {
@@ -5819,10 +5990,12 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
 
     ImGui::Spacing();
     const float avail_h = ImGui::GetContentRegionAvail().y;
-    const float left_w = ImGui::GetContentRegionAvail().x * 0.50f;
+    const float total_w = ImGui::GetContentRegionAvail().x;
+    if (photo_split_left_w_ <= 10.0f) photo_split_left_w_ = total_w * 0.50f;
+    photo_split_left_w_ = std::clamp(photo_split_left_w_, 240.0f * ui_scale_, (std::max)(260.0f * ui_scale_, total_w - 240.0f * ui_scale_));
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
-    ImGui::BeginChild("##PHOTO_CANVAS_PANE", ImVec2(left_w, avail_h), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("##PHOTO_CANVAS_PANE", ImVec2(photo_split_left_w_, avail_h), ImGuiChildFlags_Borders);
     ImGui::TextColored(colors::NeonCyan, "IMAGE & CROP SELECTOR (ЛКМ: выделить часть изображения)");
     ImGui::Separator();
 
@@ -5835,11 +6008,11 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
         ImGui::BulletText("Локальный поиск выделенного фрагмента на других фотографиях в выбранной папке.");
     } else {
         const ImVec2 box_sz = ImGui::GetContentRegionAvail();
-        const float max_w = std::max(64.0f, box_sz.x - 10.0f);
-        const float max_h = std::max(64.0f, box_sz.y - 36.0f);
+        const float max_w = (std::max)(64.0f, box_sz.x - 10.0f);
+        const float max_h = (std::max)(64.0f, box_sz.y - 36.0f);
         const float aspect = static_cast<float>(loaded_image_.width) / static_cast<float>(std::max(1, loaded_image_.height));
         float draw_w = max_w;
-        float draw_h = draw_w / std::max(0.05f, aspect);
+        float draw_h = draw_w / (std::max)(0.05f, aspect);
         if (draw_h > max_h) {
             draw_h = max_h;
             draw_w = draw_h * aspect;
@@ -5864,10 +6037,10 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
                 const ImVec2 m = ImGui::GetIO().MousePos;
                 float cx = std::clamp((m.x - img_p0.x) / draw_w, 0.0f, 1.0f);
                 float cy = std::clamp((m.y - img_p0.y) / draw_h, 0.0f, 1.0f);
-                crop_rect_.x0 = std::min(drag_start_norm_.x, cx);
-                crop_rect_.y0 = std::min(drag_start_norm_.y, cy);
-                crop_rect_.x1 = std::max(drag_start_norm_.x, cx);
-                crop_rect_.y1 = std::max(drag_start_norm_.y, cy);
+                crop_rect_.x0 = (std::min)(drag_start_norm_.x, cx);
+                crop_rect_.y0 = (std::min)(drag_start_norm_.y, cy);
+                crop_rect_.x1 = (std::max)(drag_start_norm_.x, cx);
+                crop_rect_.y1 = (std::max)(drag_start_norm_.y, cy);
             } else {
                 dragging_crop_ = false;
                 if ((crop_rect_.x1 - crop_rect_.x0) < 0.02f || (crop_rect_.y1 - crop_rect_.y0) < 0.02f) {
@@ -5907,7 +6080,9 @@ void AppGui::RenderTabPhoto(const ScanSession& s, bool scanning) {
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, 0.0f);
+    DrawVSplitter("##PHOTO_VSPLIT", photo_split_left_w_, 240.0f * ui_scale_, 240.0f * ui_scale_, total_w, avail_h, total_w * 0.50f);
+    ImGui::SameLine(0.0f, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
     ImGui::BeginChild("##PHOTO_RESULTS_PANE", ImVec2(0, avail_h), ImGuiChildFlags_Borders);
     ImGui::TextColored(colors::NeonCyan, "IMAGE METADATA & REVERSE SEARCH");
@@ -6321,12 +6496,12 @@ void AppGui::RenderTabTelegram(const ScanSession& s, bool scanning) {
 
 void AppGui::RenderGeoMiniMap(const GeoIntIntel& gi, float width, float height) {
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
-    const ImVec2 sz(std::max(120.0f, width), std::max(90.0f, height));
+    const ImVec2 sz(std::max(120.0f, width), (std::max)(90.0f, height));
     const ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p0, p1, IM_COL32(6, 11, 20, 245), 4.0f);
-    dl->AddRect(p0, p1, IM_COL32(30, 62, 96, 220), 4.0f);
+    dl->AddRectFilled(p0, p1, IM_COL32(4, 4, 6, 250), 4.0f);
+    dl->AddRect(p0, p1, IM_COL32(42, 42, 52, 220), 4.0f);
     dl->PushClipRect(p0, p1, true);
 
     auto project = [&](double lat, double lon) -> ImVec2 {
@@ -6776,10 +6951,12 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
 
         ImGui::Spacing();
         const float avail_h = ImGui::GetContentRegionAvail().y;
-        const float left_w = ImGui::GetContentRegionAvail().x * 0.47f;
+        const float geo_total_w = ImGui::GetContentRegionAvail().x;
+        if (geo_split_left_w_ <= 10.0f) geo_split_left_w_ = geo_total_w * 0.47f;
+        geo_split_left_w_ = std::clamp(geo_split_left_w_, 250.0f * ui_scale_, (std::max)(270.0f * ui_scale_, geo_total_w - 260.0f * ui_scale_));
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
-        ImGui::BeginChild("##GEO_LEFT_PANE", ImVec2(left_w, avail_h), ImGuiChildFlags_Borders);
+        ImGui::BeginChild("##GEO_LEFT_PANE", ImVec2(geo_split_left_w_, avail_h), ImGuiChildFlags_Borders);
         if (geo_canvas_mode_ == 1) {
             const char* hint = "Клик [1]: верх любого вертикального объекта (столб, здание, предмет)";
             if (shadow_pts_count_ == 1) hint = "Клик [2]: основание объекта (начало тени)";
@@ -6791,7 +6968,10 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
         }
         ImGui::Separator();
 
-        const float img_area_h = std::max(140.0f, avail_h - 175.0f * ui_scale_);
+        const float geo_inner_h = (std::max)(220.0f, ImGui::GetContentRegionAvail().y);
+        if (geo_img_area_h_ <= 10.0f) geo_img_area_h_ = (std::max)(140.0f, geo_inner_h - 175.0f * ui_scale_);
+        geo_img_area_h_ = std::clamp(geo_img_area_h_, 110.0f * ui_scale_, (std::max)(120.0f * ui_scale_, geo_inner_h - 95.0f * ui_scale_));
+        const float img_area_h = geo_img_area_h_;
         if (loaded_image_.rgba.empty() || !image_srv_) {
             ImGui::BeginChild("##GEO_NO_IMG", ImVec2(0, img_area_h), ImGuiChildFlags_None);
             ImGui::TextColored(colors::TextMuted, "Работает для любого места с минимальными данными (даже без EXIF/GPS):");
@@ -6802,11 +6982,11 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
             ImGui::BulletText("4) Можно вставить URL фото (https://...), задать --context / --guess или ввести текстовую зацепку.");
             ImGui::EndChild();
         } else {
-            const float max_w = std::max(64.0f, ImGui::GetContentRegionAvail().x - 8.0f);
-            const float max_h = std::max(64.0f, img_area_h - 24.0f);
+            const float max_w = (std::max)(64.0f, ImGui::GetContentRegionAvail().x - 8.0f);
+            const float max_h = (std::max)(64.0f, img_area_h - 24.0f);
             const float aspect = static_cast<float>(loaded_image_.width) / static_cast<float>(std::max(1, loaded_image_.height));
             float draw_w = max_w;
-            float draw_h = draw_w / std::max(0.05f, aspect);
+            float draw_h = draw_w / (std::max)(0.05f, aspect);
             if (draw_h > max_h) {
                 draw_h = max_h;
                 draw_w = draw_h * aspect;
@@ -6832,10 +7012,10 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
                         const ImVec2 m = ImGui::GetIO().MousePos;
                         float cx = std::clamp((m.x - img_p0.x) / draw_w, 0.0f, 1.0f);
                         float cy = std::clamp((m.y - img_p0.y) / draw_h, 0.0f, 1.0f);
-                        crop_rect_.x0 = std::min(drag_start_norm_.x, cx);
-                        crop_rect_.y0 = std::min(drag_start_norm_.y, cy);
-                        crop_rect_.x1 = std::max(drag_start_norm_.x, cx);
-                        crop_rect_.y1 = std::max(drag_start_norm_.y, cy);
+                        crop_rect_.x0 = (std::min)(drag_start_norm_.x, cx);
+                        crop_rect_.y0 = (std::min)(drag_start_norm_.y, cy);
+                        crop_rect_.x1 = (std::max)(drag_start_norm_.x, cx);
+                        crop_rect_.y1 = (std::max)(drag_start_norm_.y, cy);
                     } else {
                         dragging_crop_ = false;
                         if ((crop_rect_.x1 - crop_rect_.x0) < 0.02f || (crop_rect_.y1 - crop_rect_.y0) < 0.02f) {
@@ -6895,13 +7075,15 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
             }
         }
 
-        ImGui::Separator();
+        DrawHSplitter("##GEO_MAP_HSPLIT", geo_img_area_h_, 110.0f * ui_scale_, 90.0f * ui_scale_, geo_inner_h, 0.0f, (std::max)(140.0f, geo_inner_h - 175.0f * ui_scale_));
         const GeoIntIntel& map_gi = s.has_geoint ? s.geoint : geo_live_preview_;
         RenderGeoMiniMap(map_gi, ImGui::GetContentRegionAvail().x, ImGui::GetContentRegionAvail().y);
         ImGui::EndChild();
         ImGui::PopStyleColor();
 
-        ImGui::SameLine();
+        ImGui::SameLine(0.0f, 0.0f);
+        DrawVSplitter("##GEO_VSPLIT", geo_split_left_w_, 250.0f * ui_scale_, 260.0f * ui_scale_, geo_total_w, avail_h, geo_total_w * 0.47f);
+        ImGui::SameLine(0.0f, 0.0f);
     }
 
     const GeoIntIntel& g = s.has_geoint ? s.geoint : geo_live_preview_;
@@ -7196,7 +7378,7 @@ void AppGui::RenderTabGeoInt(const ScanSession& s, bool scanning) {
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::TextColored(colors::NeonGreen, "НАЙДЕННЫЕ ЛОКАЦИИ, ОРИЕНТИРЫ И АДРЕСА (OSM + Wikipedia) (%zu):", g.matched_places.size());
-        const float pt_h = std::min(190.0f, 36.0f + static_cast<float>(g.matched_places.size()) * 26.0f) * ui_scale_;
+        const float pt_h = (std::min)(190.0f, 36.0f + static_cast<float>(g.matched_places.size()) * 26.0f) * ui_scale_;
         if (ImGui::BeginTable("##GEO_POIS", 4,
                 ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
                 ImVec2(0.0f, pt_h))) {
@@ -7286,7 +7468,7 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
         if (ImGui::Selectable("Корень графа", graph_parent_key_.empty())) {
             graph_parent_key_.clear();
         }
-        for (size_t i = 0; i < std::min<size_t>(graph_nodes_.size(), 30); ++i) {
+        for (size_t i = 0; i < (std::min<size_t>)(graph_nodes_.size(), 30); ++i) {
             const auto& gn = graph_nodes_[i];
             if (gn.key.empty()) continue;
             ImGui::PushID(static_cast<int>(i));
@@ -7486,15 +7668,17 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
 
     const ImVec2 avail_sz = ImGui::GetContentRegionAvail();
     if (avail_sz.x < 100.0f || avail_sz.y < 80.0f) return;
-    const float canvas_w = std::max(120.0f, avail_sz.x * 0.68f);
+    if (graph_canvas_w_ <= 10.0f) graph_canvas_w_ = avail_sz.x * 0.68f;
+    graph_canvas_w_ = std::clamp(graph_canvas_w_, 220.0f * ui_scale_, (std::max)(240.0f * ui_scale_, avail_sz.x - 220.0f * ui_scale_));
+    const float canvas_w = graph_canvas_w_;
 
     const ImVec2 canvas_p0 = ImGui::GetCursorScreenPos();
     const ImVec2 canvas_sz(canvas_w, avail_sz.y);
     const ImVec2 canvas_p1(canvas_p0.x + canvas_sz.x, canvas_p0.y + canvas_sz.y);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(canvas_p0, canvas_p1, IM_COL32(5, 8, 14, 240), 6.0f);
-    dl->AddRect(canvas_p0, canvas_p1, IM_COL32(25, 45, 70, 200), 6.0f);
+    dl->AddRectFilled(canvas_p0, canvas_p1, IM_COL32(4, 4, 6, 250), 6.0f);
+    dl->AddRect(canvas_p0, canvas_p1, IM_COL32(40, 40, 50, 220), 6.0f);
     dl->PushClipRect(canvas_p0, canvas_p1, true);
 
     ImGui::InvisibleButton("##GRAPH_CANVAS", canvas_sz, ImGuiButtonFlags_MouseButtonLeft);
@@ -7569,10 +7753,10 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
                 const float ddx = pb.x - pa.x;
                 const float ddy = pb.y - pa.y;
                 const float dist = std::sqrt(ddx * ddx + ddy * ddy);
-                const int steps = std::max(4, static_cast<int>(dist / 10.0f));
+                const int steps = (std::max)(4, static_cast<int>(dist / 10.0f));
                 for (int st = 0; st < steps; st += 2) {
                     float t0 = static_cast<float>(st) / static_cast<float>(steps);
-                    float t1 = std::min(1.0f, static_cast<float>(st + 1) / static_cast<float>(steps));
+                    float t1 = (std::min)(1.0f, static_cast<float>(st + 1) / static_cast<float>(steps));
                     dl->AddLine(ImVec2(pa.x + ddx * t0, pa.y + ddy * t0),
                                 ImVec2(pa.x + ddx * t1, pa.y + ddy * t1), col, thickness);
                 }
@@ -7637,7 +7821,7 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
 
             const GraphThumb* thumb = (!n.image_path.empty()) ? GetOrCreateGraphThumb(n.image_path) : nullptr;
             if (thumb && thumb->srv) {
-                const float half = std::max(14.0f, r * 1.05f);
+                const float half = (std::max)(14.0f, r * 1.05f);
                 const ImVec2 tp0(p.x - half, p.y - half);
                 const ImVec2 tp1(p.x + half, p.y + half);
                 dl->AddRectFilled(ImVec2(tp0.x - 3.0f, tp0.y - 3.0f), ImVec2(tp1.x + 3.0f, tp1.y + 3.0f), glow, 5.0f);
@@ -7691,7 +7875,9 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
         ImGui::EndTooltip();
     }
 
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, 0.0f);
+    DrawVSplitter("##GRAPH_VSPLIT", graph_canvas_w_, 220.0f * ui_scale_, 220.0f * ui_scale_, avail_sz.x, avail_sz.y, avail_sz.x * 0.68f);
+    ImGui::SameLine(0.0f, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgCard);
     ImGui::BeginChild("##GRAPH_INSPECTOR", ImVec2(0, avail_sz.y), ImGuiChildFlags_Borders);
 
@@ -7749,10 +7935,10 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
 
                 if (!sel_node->image_path.empty()) {
                     if (const GraphThumb* thumb = GetOrCreateGraphThumb(sel_node->image_path)) {
-                        const float max_p = std::min(ImGui::GetContentRegionAvail().x - 10.0f, 175.0f * ui_scale_);
+                        const float max_p = (std::min)(ImGui::GetContentRegionAvail().x - 10.0f, 175.0f * ui_scale_);
                         const float asp = static_cast<float>(thumb->width) / static_cast<float>(std::max(1, thumb->height));
                         float pw = max_p;
-                        float ph = pw / std::max(0.2f, asp);
+                        float ph = pw / (std::max)(0.2f, asp);
                         if (ph > 135.0f * ui_scale_) { ph = 135.0f * ui_scale_; pw = ph * asp; }
                         ImGui::Image(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(thumb->srv)), ImVec2(pw, ph));
                     }
@@ -7777,7 +7963,7 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
                 if (!direct_nb.empty()) {
                     ImGui::Separator();
                     ImGui::TextColored(colors::NeonGreen, "Прямые связи (%zu):", direct_nb.size());
-                    for (size_t k = 0; k < std::min<size_t>(direct_nb.size(), 8); ++k) {
+                    for (size_t k = 0; k < (std::min<size_t>)(direct_nb.size(), 8); ++k) {
                         const auto& nb = graph_nodes_[direct_nb[k]];
                         ImGui::PushID(static_cast<int>(19000 + k));
                         if (ImGui::SmallButton(nb.label.c_str())) {
@@ -7930,7 +8116,7 @@ void AppGui::RenderTabLinkGraph(const ScanSession& s, float time_sec) {
             if (!graph_analytics_.top_nodes.empty()) {
                 ImGui::Separator();
                 ImGui::TextColored(colors::NeonCyan, "Наиболее значимые узлы:");
-                for (size_t i = 0; i < std::min<size_t>(graph_analytics_.top_nodes.size(), 6); ++i) {
+                for (size_t i = 0; i < (std::min<size_t>)(graph_analytics_.top_nodes.size(), 6); ++i) {
                     const auto& tn = graph_analytics_.top_nodes[i];
                     ImGui::PushID(static_cast<int>(19500 + i));
                     char tbuf[128];
@@ -8124,7 +8310,7 @@ void AppGui::RenderTabFullName(const ScanSession& s, bool scanning) {
     if (!fn.ranked_matches.empty()) {
         ImGui::Spacing();
         ImGui::TextColored(colors::NeonGreen, "РАНЖИРОВАННЫЕ СОВПАДЕНИЯ ПО РЕЛЕВАНТНОСТИ (%zu):", fn.ranked_matches.size());
-        const float rt_h = std::min(240.0f, 38.0f + static_cast<float>(fn.ranked_matches.size()) * 28.0f) * ui_scale_;
+        const float rt_h = (std::min)(240.0f, 38.0f + static_cast<float>(fn.ranked_matches.size()) * 28.0f) * ui_scale_;
         if (ImGui::BeginTable("##FIO_RANKED_TBL", 6,
                 ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
                 ImVec2(0.0f, rt_h))) {
@@ -8348,7 +8534,7 @@ void AppGui::RenderTabBreachDatasets(const ScanSession& s) {
             if (ds_list.empty()) {
                 ImGui::TextColored(colors::TextMuted, "Импортируйте CSV/JSON/SQL/TXT файл или загрузите Demo-базы для анализа пересечений, поиска повторов и интеграции в граф.");
             } else {
-                const float top_h = std::min(155.0f, 38.0f + static_cast<float>(ds_list.size()) * 28.0f) * ui_scale_;
+                const float top_h = (std::min)(155.0f, 38.0f + static_cast<float>(ds_list.size()) * 28.0f) * ui_scale_;
                 if (ImGui::BeginTable("##DS_LIST_TBL", 7,
                         ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
                         ImVec2(0.0f, top_h))) {
@@ -8410,7 +8596,7 @@ void AppGui::RenderTabBreachDatasets(const ScanSession& s) {
                 const auto reps = datasets::FindRepeatedIdentifiers(20);
                 if (!reps.empty()) {
                     ImGui::TextColored(colors::NeonAmber, "Повторяющиеся идентификаторы (%zu):", reps.size());
-                    for (size_t r = 0; r < std::min<size_t>(reps.size(), 6); ++r) {
+                    for (size_t r = 0; r < (std::min<size_t>)(reps.size(), 6); ++r) {
                         if (r > 0 && r % 3 != 0) ImGui::SameLine();
                         ImGui::TextColored(colors::TextMuted, "[%s x%d]", reps[r].first.c_str(), reps[r].second);
                     }
@@ -8419,7 +8605,7 @@ void AppGui::RenderTabBreachDatasets(const ScanSession& s) {
                 if (dataset_selected_idx_ >= 0 && static_cast<size_t>(dataset_selected_idx_) < ds_list.size()) {
                     const auto& cur_ds = ds_list[static_cast<size_t>(dataset_selected_idx_)];
                     const int page_size = 25;
-                    const int total_pages = std::max(1, static_cast<int>((cur_ds.records.size() + page_size - 1) / page_size));
+                    const int total_pages = (std::max)(1, static_cast<int>((cur_ds.records.size() + page_size - 1) / page_size));
                     dataset_page_ = std::clamp(dataset_page_, 0, total_pages - 1);
 
                     ImGui::Separator();
@@ -8444,7 +8630,7 @@ void AppGui::RenderTabBreachDatasets(const ScanSession& s) {
                         ImGui::TableHeadersRow();
 
                         const size_t start_r = static_cast<size_t>(dataset_page_ * page_size);
-                        const size_t end_r = std::min(cur_ds.records.size(), start_r + static_cast<size_t>(page_size));
+                        const size_t end_r = (std::min)(cur_ds.records.size(), start_r + static_cast<size_t>(page_size));
                         for (size_t ri = start_r; ri < end_r; ++ri) {
                             const auto& rec = cur_ds.records[ri];
                             ImGui::TableNextRow();
@@ -8539,6 +8725,7 @@ void AppGui::RenderTabHistoryConfig() {
                 history_override_session_ = hs;
                 viewing_history_override_ = true;
                 std::snprintf(input_buf_, sizeof(input_buf_), "%s", hs.target.c_str());
+                active_domain_ = AppDomain::Osint;
                 active_tab_ = NavTab::FullRecon;
             }
             ImGui::PopID();
@@ -8567,6 +8754,10 @@ void AppGui::RenderTabHistoryConfig() {
         status_toast_ = "Кэш запросов очищен";
         toast_timer_ = 2.0f;
     }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Сбросить размеры окон")) {
+        ResetWorkspaceLayout();
+    }
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -8591,7 +8782,7 @@ void AppGui::RenderTabHistoryConfig() {
 }
 
 void AppGui::RenderBottomConsole() {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.020f, 0.031f, 0.055f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors::BgPanel);
     ImGui::BeginChild("##BOTTOM_CONSOLE", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
 
     if (mono_font_) ImGui::PushFont(mono_font_);

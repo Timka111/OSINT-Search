@@ -4,6 +4,7 @@ project(OSINT_Search VERSION 2.0.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+add_compile_definitions(NOMINMAX)
 
 set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
 add_library(imgui_dx11 STATIC
@@ -31,6 +32,10 @@ add_library(osint_core STATIC
     src/modules/telegram_osint.cpp
     src/modules/geoint_osint.cpp
     src/modules/geointel_engine.cpp
+    src/modules/ctf_web.cpp
+    src/modules/ctf_forensics.cpp
+    src/modules/ctf_crypto.cpp
+    src/modules/ctf_misc.cpp
     src/modules/name_osint.cpp
     src/modules/dataset_intel.cpp
     src/modules/entity_resolution.cpp
@@ -77,6 +82,7 @@ add_executable(OSINT-Search WIN32
     src/main.cpp
     src/ui/cyber_theme.cpp
     src/ui/app_gui.cpp
+    src/ui/ctf_panels.cpp
     ${APP_RC_OBJ}
 )
 target_include_directories(OSINT-Search PRIVATE

@@ -1354,7 +1354,7 @@ GeoIntelProbeResult ProbeGeoIntelBackend(
         res.status_text = "Vision Endpoint доступен (" + std::to_string(hr.latency_ms) + " ms)";
         auto j = nlohmann::json::parse(hr.body, nullptr, false);
         if (j.is_object() && j.contains("data") && j["data"].is_array()) {
-            for (size_t i = 0; i < std::min<size_t>(j["data"].size(), 20); ++i) {
+            for (size_t i = 0; i < (std::min<size_t>)(j["data"].size(), 20); ++i) {
                 std::string mid = jutil::GetStr(j["data"][i], "id", 100);
                 if (!mid.empty()) res.models.push_back(mid);
             }
@@ -1391,39 +1391,42 @@ GeoIntelAnalysis AnalyzeImageWithGeoIntel(
     };
 
     if (mode == EngineMode::AutoZeroApi) {
-        std::string ollama_model;
-        if (DetectLocalOllamaVisionModel(ollama_model)) {
-            AppSettings local_cfg = settings;
-            local_cfg.geointel_mode = static_cast<int>(EngineMode::OpenAiCompatible);
-            local_cfg.geointel_endpoint = "http://127.0.0.1:11434/v1/chat/completions";
-            local_cfg.geointel_model = ollama_model;
-            local_cfg.geointel_api_key.clear();
-            auto r = AnalyzeImageWithGeoIntel(img, crop, query, local_cfg, cancel_flag);
-            r.backend_used = "Local Ollama Vision (без API // " + ollama_model + ")";
-            return r;
-        }
-        std::string lm_model;
-        if (DetectLocalLmStudioModel(lm_model)) {
-            AppSettings local_cfg = settings;
-            local_cfg.geointel_mode = static_cast<int>(EngineMode::OpenAiCompatible);
-            local_cfg.geointel_endpoint = "http://127.0.0.1:1234/v1/chat/completions";
-            local_cfg.geointel_model = lm_model;
-            local_cfg.geointel_api_key.clear();
-            auto r = AnalyzeImageWithGeoIntel(img, crop, query, local_cfg, cancel_flag);
-            r.backend_used = "Local LM Studio Vision (без API // " + lm_model + ")";
-            return r;
-        }
-        if (!api_key.empty() && IsLocalPortOpen(5000, 120)) {
-            AppSettings web_cfg = settings;
-            web_cfg.geointel_mode = static_cast<int>(EngineMode::ExternalGeoIntelWeb);
-            web_cfg.geointel_web_url = "http://127.0.0.1:5000";
-            auto r = AnalyzeImageWithGeoIntel(img, crop, query, web_cfg, cancel_flag);
-            if (r.ok) return r;
-        }
-        if (!api_key.empty()) {
-            AppSettings gem_cfg = settings;
-            gem_cfg.geointel_mode = static_cast<int>(EngineMode::NativeGemini);
-            return AnalyzeImageWithGeoIntel(img, crop, query, gem_cfg, cancel_flag);
+        const bool has_visual = (!img.rgba.empty() && img.width > 0 && img.height > 0) || !utils::Trim(query.image_url).empty();
+        if (has_visual) {
+            std::string ollama_model;
+            if (DetectLocalOllamaVisionModel(ollama_model)) {
+                AppSettings local_cfg = settings;
+                local_cfg.geointel_mode = static_cast<int>(EngineMode::OpenAiCompatible);
+                local_cfg.geointel_endpoint = "http://127.0.0.1:11434/v1/chat/completions";
+                local_cfg.geointel_model = ollama_model;
+                local_cfg.geointel_api_key.clear();
+                auto r = AnalyzeImageWithGeoIntel(img, crop, query, local_cfg, cancel_flag);
+                r.backend_used = "Local Ollama Vision (без API // " + ollama_model + ")";
+                return r;
+            }
+            std::string lm_model;
+            if (DetectLocalLmStudioModel(lm_model)) {
+                AppSettings local_cfg = settings;
+                local_cfg.geointel_mode = static_cast<int>(EngineMode::OpenAiCompatible);
+                local_cfg.geointel_endpoint = "http://127.0.0.1:1234/v1/chat/completions";
+                local_cfg.geointel_model = lm_model;
+                local_cfg.geointel_api_key.clear();
+                auto r = AnalyzeImageWithGeoIntel(img, crop, query, local_cfg, cancel_flag);
+                r.backend_used = "Local LM Studio Vision (без API // " + lm_model + ")";
+                return r;
+            }
+            if (!api_key.empty() && IsLocalPortOpen(5000, 120)) {
+                AppSettings web_cfg = settings;
+                web_cfg.geointel_mode = static_cast<int>(EngineMode::ExternalGeoIntelWeb);
+                web_cfg.geointel_web_url = "http://127.0.0.1:5000";
+                auto r = AnalyzeImageWithGeoIntel(img, crop, query, web_cfg, cancel_flag);
+                if (r.ok) return r;
+            }
+            if (!api_key.empty()) {
+                AppSettings gem_cfg = settings;
+                gem_cfg.geointel_mode = static_cast<int>(EngineMode::NativeGemini);
+                return AnalyzeImageWithGeoIntel(img, crop, query, gem_cfg, cancel_flag);
+            }
         }
         out = RunBuiltInZeroApiHeuristics(query);
         finish_time();

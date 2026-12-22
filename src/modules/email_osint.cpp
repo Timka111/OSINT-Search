@@ -746,7 +746,7 @@ void ParseLeakCheckPayload(
     if (!jutil::GetBool(j, "success", false)) return;
 
     checked_out = true;
-    found_count_out = std::max(found_count_out, static_cast<int>(jutil::GetInt(j, "found", 0)));
+    found_count_out = (std::max)(found_count_out, static_cast<int>(jutil::GetInt(j, "found", 0)));
 
     if (j.contains("fields") && j["fields"].is_array()) {
         for (const auto& f : j["fields"]) {
@@ -1136,10 +1136,10 @@ EmailIntel AnalyzeEmail(
     req_opts.cancel_flag = cancel_flag;
 
     HttpRequestOptions short_opts = req_opts;
-    short_opts.timeout_ms = std::min(settings.timeout_ms, 3000);
+    short_opts.timeout_ms = (std::min)(settings.timeout_ms, 3000);
 
     HttpRequestOptions fast_opts = req_opts;
-    fast_opts.timeout_ms = std::min(settings.timeout_ms, 2500);
+    fast_opts.timeout_ms = (std::min)(settings.timeout_ms, 2500);
 
     std::string grav_body;
     std::string grav_hash_used = out.md5_hash;

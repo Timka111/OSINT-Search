@@ -87,7 +87,7 @@ void ResolveSessionEntity(
         if (key.empty() || value.empty()) return;
         if (IsUnmerged(session, key)) {
             if (hypo_keys.insert(key).second) {
-                res.hypotheses.push_back({key, kind, value, source, url, "Объединение отменено пользователем", std::min(conf, 45)});
+                res.hypotheses.push_back({key, kind, value, source, url, "Объединение отменено пользователем", (std::min)(conf, 45)});
             }
             res.merge_history.push_back({session.timestamp, key, value, "Отменено", reason, conf, true});
             return;
@@ -303,7 +303,7 @@ void ResolveSessionEntity(
             const std::string host = NormalizeHost(site);
             if (host.empty() || IsLargeAggregatorHost(host)) continue;
             HttpRequestOptions opts;
-            opts.timeout_ms = std::min(settings.timeout_ms, 3500);
+            opts.timeout_ms = (std::min)(settings.timeout_ms, 3500);
             opts.user_agent = settings.user_agent;
             opts.cancel_flag = cancel_flag;
             HttpResponse hr = HttpGet(site, opts);

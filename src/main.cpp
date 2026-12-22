@@ -184,12 +184,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     HWND hwnd = CreateWindowW(
         wc.lpszClassName,
-        L"OSINT-Search // Cyber Recon Suite v2.0",
+        L"OSINT // CTF WORKSTATION v3.0",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        1380,
-        860,
+        1420,
+        880,
         nullptr,
         nullptr,
         wc.hInstance,
@@ -197,8 +197,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-    COLORREF caption_col = RGB(6, 9, 15);
-    COLORREF border_col = RGB(0, 229, 255);
+    COLORREF caption_col = RGB(0, 0, 0);
+    COLORREF border_col = RGB(44, 44, 54);
     DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption_col, sizeof(caption_col));
     DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border_col, sizeof(border_col));
 
@@ -284,7 +284,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             app.RenderFrame(elapsed, io.DisplaySize.x, io.DisplaySize.y);
 
             ImGui::Render();
-            const float clear_col[4] = {0.024f, 0.035f, 0.059f, 1.0f};
+            const float clear_col[4] = {0.0f, 0.0f, 0.0f, 1.0f};
             g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
             g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_col);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

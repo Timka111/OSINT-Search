@@ -823,8 +823,8 @@ struct AppSettings {
     SearchCountry country = SearchCountry::Auto;
     int threads = 12;
     int timeout_ms = 6500;
-    bool enable_matrix_bg = true;
-    bool enable_scanlines = true;
+    bool enable_matrix_bg = false;
+    bool enable_scanlines = false;
     bool enable_online_geo = true;
     bool enable_whois = true;
     bool enable_crt_sh = true;

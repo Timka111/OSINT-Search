@@ -283,7 +283,7 @@ void ExtractTmeRefsAndForwards(std::string_view html, std::string_view self_user
     while ((pos = html.find(fwd_marker, pos)) != std::string_view::npos) {
         size_t block_end = html.find("</div>", pos);
         if (block_end == std::string_view::npos) break;
-        std::string_view block = html.substr(pos, std::min<size_t>(block_end - pos, 600));
+        std::string_view block = html.substr(pos, (std::min<size_t>)(block_end - pos, 600));
         size_t href_pos = block.find("href=\"");
         std::string handle;
         if (href_pos != std::string_view::npos) {

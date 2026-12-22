@@ -1124,7 +1124,7 @@ void EnrichPhoneBreachesOnline(
     std::thread t_hw([&]() {
         if (!settings.enable_online_geo || (cancel_flag && cancel_flag->load())) return;
         HttpRequestOptions hw_opts;
-        hw_opts.timeout_ms = std::min(settings.timeout_ms, 4500);
+        hw_opts.timeout_ms = (std::min)(settings.timeout_ms, 4500);
         hw_opts.user_agent = settings.user_agent;
         hw_opts.cancel_flag = cancel_flag;
         HttpResponse hr = HttpGet("https://htmlweb.ru/geo/api.php?telcod=" + utils::UrlEncode(digits) + "&json", hw_opts);
@@ -1140,7 +1140,7 @@ void EnrichPhoneBreachesOnline(
     std::thread t_tg([&]() {
         if (cancel_flag && cancel_flag->load()) return;
         HttpRequestOptions tg_opts;
-        tg_opts.timeout_ms = std::min(settings.timeout_ms, 4000);
+        tg_opts.timeout_ms = (std::min)(settings.timeout_ms, 4000);
         tg_opts.user_agent = settings.user_agent;
         tg_opts.cancel_flag = cancel_flag;
         HttpResponse tr = HttpGet(tg_probe.url, tg_opts);
